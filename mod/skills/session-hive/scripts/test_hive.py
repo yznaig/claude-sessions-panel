@@ -2273,6 +2273,70 @@ class Asleep(unittest.TestCase):
         self.assertEqual(v['action'], 'hold')
         self.assertIn('woken 2 times in 24 hours', v['reason'])
 
+    # --- past the cap: a debrief or [new job] to a lead role's holder (e1128-03) ---
+
+    def woken_twice(self, name, short, *role):
+        """A retired session woken twice in the last day, holding (workspace, area, role) when given."""
+        sid = self.job(name, short)
+        wakes = os.path.join(self.home, '.claude', 'session-hive', 'wakes.ndjson')
+        os.makedirs(os.path.dirname(wakes), exist_ok=True)
+        with open(wakes, 'a') as f:
+            for ago in (9000, 5000):
+                f.write(json.dumps({'at': time.time() - ago, 'name': name, 'sessionId': sid, 'by': 'kid'}) + '\n')
+        if role:
+            ws, area, what = role
+            self.add_log({'at': time.time() - 4900, 'dir': 'role', 'from': name, 'fromId': sid,
+                          'workspace': ws, 'area': area, 'role': what})
+        return sid
+
+    def kit_lead(self, name='kit-lead-4', short='612bd3f7'):
+        return self.woken_twice(name, short, os.path.join(self.home, 'hire'), 'runner', 'kit-lead')
+
+    def test_a_debrief_wakes_a_kit_lead_already_woken_twice_and_an_ordinary_note_does_not(self):
+        self.kit_lead()
+        for text in ('Question: which branch?', '[keep going] the lock is free', '',
+                     'Paused from sub-session kid: waiting on the lock', 'FYI\nDebrief from sub-session kid: landed'):
+            v = self.wake('kit-lead-4', text)
+            self.assertEqual(v['action'], 'hold', text)
+            self.assertIn('woken 2 times in 24 hours', v['reason'])
+        self.assertEqual(self.spawns(), [])
+        self.assertEqual(self.wake('kit-lead-4')['action'], 'woke')
+        prompt = self.spawns()[0]['argv'][-1]
+        self.assertIn('You held the kit-lead role for runner: take it again now', prompt)
+        self.assertIn('Question: which branch?', prompt, 'the notes the cap held come with the wake')
+
+    def test_a_new_job_note_wakes_a_kit_lead_already_woken_twice(self):
+        self.kit_lead()
+        self.assertEqual(self.wake('kit-lead-4', '[new job] build the poses (e1107-40)')['action'], 'woke')
+
+    def test_a_debrief_wakes_a_desk_already_woken_twice(self):
+        self.woken_twice('desk-34', 'd8dd355a', '/work/repo', 'hire', 'desk')
+        self.assertEqual(self.wake('desk-34')['action'], 'woke')
+
+    def test_the_cap_holds_a_debrief_to_a_session_that_holds_no_lead_role(self):
+        self.woken_twice('builder-a', 'aaaa0001', os.path.join(self.home, 'hire'), 'runner', 'builder-a')
+        self.woken_twice('other-lead', 'aaaa0002', '/work/repo', 'runner', 'kit-lead')
+        self.kit_lead()
+        self.add_log({'at': time.time() - 100, 'dir': 'role', 'from': 'kit-lead-5', 'fromId': 'next-0006',
+                      'workspace': os.path.join(self.home, 'hire'), 'area': 'runner', 'role': 'kit-lead'})
+        for name in ('builder-a', 'other-lead', 'kit-lead-4'):
+            self.assertIn('woken 2 times in 24 hours', self.wake(name).get('reason', ''), name)
+        self.assertEqual(self.spawns(), [])
+
+    def test_a_burst_of_debriefs_past_the_cap_starts_a_lead_once(self):
+        self.kit_lead()
+        self.assertEqual(self.wake('kit-lead-4')['action'], 'woke')
+        v = self.wake('kit-lead-4', 'Debrief from sub-session kid-2: landed', env={'HIVE_WAKE_LIVE_SECONDS': '1'})
+        self.assertEqual(v['action'], 'hold')
+        self.assertIn('another message is waking it', v['reason'])
+        self.assertEqual(len(self.spawns()), 1)
+
+    def test_the_other_holds_still_hold_a_debrief_to_a_lead(self):
+        sid = self.kit_lead()
+        self.assertIn('80% used', self.wake('kit-lead-4', usage=80)['reason'])
+        self.snapshot([{'id': sid, 'parked': True}])
+        self.assertIn('parked in the panel', self.wake('kit-lead-4')['reason'])
+
     def test_wake_leaves_alone_what_is_not_a_retired_background_session(self):
         self.job('stopped-one', 'eeee0001', state='stopped')
         self.job('esc-one', 'eeee0002', lines=[{'type': 'user', 'message': {'content': '[Request interrupted by user]'}}])

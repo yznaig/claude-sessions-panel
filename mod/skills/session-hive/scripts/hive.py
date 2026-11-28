@@ -674,7 +674,8 @@ def asleep_sessions(reg, cwd):
 # ---------- waking a retired session ----------
 
 WAKES = os.path.join(HIVE, 'wakes.ndjson')   # one line per wake: the hive's, and auto-resume's restarts
-WAKE_PER_DAY = 2             # wakes of one session (by name) in 24 hours; then messages wait for the user (auto-resume's cap)
+WAKE_PER_DAY = 2             # wakes of one session (by name) in 24 hours; then messages wait for the user (auto-resume's cap),
+                             # except a debrief or [new job] to a lead (lead_report; Aaron, e1128-03)
 WAKE_SETTLE_SECONDS = 120    # a wake this recent is still starting: a second message waits for it instead of starting another
 WAKE_LIVE_SECONDS = float(os.environ.get('HIVE_WAKE_LIVE_SECONDS', 30))   # how long a second message waits for it
 
@@ -787,6 +788,12 @@ def moved_child(old_short, new_short):
             save_children(kids)
 
 
+def lead_report(text, session_id):
+    """Whether a message is a debrief or a `[new job]` note to a session that holds a lead role (a desk role or one on
+    LEAD_ROLES): its crew's work stops until it reads it, so WAKE_PER_DAY does not hold it."""
+    return (mark_kind(text) == 'done' or first_line(text, None).startswith(NEW_JOB)) and bool(lead_role(roles_of(session_id)))
+
+
 def cmd_wake(a):
     """Prints one JSON line for a message about to go to a session that is not live (text on stdin):
     {"action": "none"} (not a retired background session: send it as addressed), {"action": "woke", "job"} (it was
@@ -818,7 +825,8 @@ def cmd_wake(a):
     if not reason:
         held = read_lines(held_path)
         body = (UNRECORDED + '\n\n' if flagged else '') + text
-        outcome, said = claim_wake(named, sid, sender, lambda: resume_bg(st, wake_prompt(st, sender, body, held)))
+        outcome, said = claim_wake(named, sid, sender, lambda: resume_bg(st, wake_prompt(st, sender, body, held)),
+                                   limit=not lead_report(text, sid))
         if outcome == 'woke':
             if held:
                 os.replace(held_path, held_path + f'.woke-{int(time.time())}')
