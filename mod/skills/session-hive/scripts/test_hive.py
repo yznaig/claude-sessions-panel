@@ -1022,6 +1022,21 @@ class Hive(unittest.TestCase):
         self.run_hive('decide', '--workspace', '/work/repo', '--area', 'qa', '--box', 'Yes', 'ship it')
         self.assertEqual(len(self.log()), 2)
 
+    def test_agreeing_with_the_recommendation_names_no_item_unless_the_list_is_named(self):
+        for words in ('go with recs', 'go with all your recommendations', 'Yep, go with the recommendation.',
+                      'yes your rec is fine on both of those', 'Yes to all your recs', 'go with what you recommend'):
+            p = self.run_hive('decide', '--workspace', '/work/repo', '--area', 'qa', '--words', words, 'ship it',
+                              ok=False, full=True)
+            self.assertEqual((p.returncode, p.stdout), (2, ''), words)
+            self.assertIn('names no item', p.stderr)
+            self.assertIn('answering', p.stderr, 'it says how to name the list')
+        named = ('go with recs (answering desk-58 list items 1-5)',
+                 'go with all your recommendations (answering the morning list)',
+                 "go with recs on those. (answering desk-58's 10:03 report, item 22, Y118)", 'go with rec, option b on the tab')
+        for words in named:
+            self.run_hive('decide', '--workspace', '/work/repo', '--area', 'qa', '--words', words, 'ship it')
+        self.assertEqual([r['words'] for r in self.log()], list(named))
+
     def test_a_group_reply_about_forge_or_spend_records_with_a_warning(self):
         p = self.run_hive('decide', '--workspace', '/work/repo', '--area', 'forge', '--words', 'the rest are fine',
                           'send the Forge texts', full=True)

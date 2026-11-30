@@ -1,5 +1,8 @@
 # Changelog
 
+## session-trail 0.23.1 (companion mod) — 2026-11-30
+**"Go with recs" alone is not a decision** (retro 1108-c, decision e1130-11). `decide` refuses words made only of assent ("yes", "ok do it"), but its list had no "with", "recs", "your" or "recommendations", so "go with recs" and "go with all your recommendations" passed: 7 of 21 HIRE decisions in three days. Those words are on the list now. The refusal says how to record a reply to a numbered list: name the list after the words, as in `go with recs (answering desk-58's 10:03 list, items 1-5)`, which passes. 202 script tests.
+
 ## session-trail 0.23.0 (companion mod) — 2026-11-30
 **A lead hears of its crew past the 350k ceiling** (retro 1129-e05, decision e1130-11). The ceiling was text each session read about itself, and four went past it in three days (b155 at 475k). Now `over_ceiling` in `hive.py` reads the context of each live session whose debrief goes to a lead role this one holds (a desk role, or one on `LEAD_ROLES`) or that it started, and the ones at 350k or more are named where a lead looks: on its wakes (a message's delivery while idle, a prompt, its own timer's turn through the new `crew` command, and the prompt that resumes it after Claude Code retired it), in `spawn`'s answer (`overCeiling`), the spawn record and its fold line, and as a mark on the session's `peers` row. A session whose successor already started is left out; one ready to close says so. 201 script tests, 43 hook tests.
 

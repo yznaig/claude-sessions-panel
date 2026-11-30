@@ -141,7 +141,11 @@ HANDOFF_CHECK_SECONDS = 60   # it takes about a second; past this it counts as n
 MERGE_WORD = re.compile(r'\s*(?:merge|hold|open|forge-window)\s*:|\s*hold\s+#\d', re.I)   # what ship.py reads under that area
 STANDING_PATH = os.path.join('docs', 'pass-off', 'sessions', 'standing.md')   # under the workspace: generated from --standing decisions
 ASSENT = frozenset('yes yeah yep yup ok okay sure go ahead do it done approved approve agreed agree fine good sounds '
-                   'great all them everything both y please lets let us the that this and to of it'.split())
+                   'great all them everything both y please lets let us the that this and to of it '
+                   # agreeing with what was recommended names no item either (1108-c: "go with recs" was recorded)
+                   'with your you my rec recs recommend recommended recommendation recommendations suggestion '
+                   "suggestions suggested on for those these what whatever is are i i'm im sound cool perfect "
+                   'alright right going just thanks'.split())
 RISKY = re.compile(r'forge|migrat|schema|\bsend|sms|email|texting|\btext\b|\bspend|\bcost|\$\d|billing|payment', re.I)
 GROUP_REPLY = re.compile(r'\b(?:all|both|every|everything|each|the rest|rest of)\b', re.I)
 KINDS = ('errand', 'sit-down')   # what a sub-session is for: it does the job, or the user works in it
@@ -2011,7 +2015,9 @@ def check_words(words, text, area):
     tokens = re.findall(r"[A-Za-z']+|\d+|#\w+", words.lower())
     if tokens and all(t in ASSENT for t in tokens) and not re.search(r'\d', words):
         return (f'"{short(words, 60)}" names no item, so it is not a decision yet. Quote the words that name it '
-                '(its number, a PR or its subject), or use --box for a question-box answer; nothing was written.')
+                '(its number, a PR or its subject), or use --box for a question-box answer. When they answered a '
+                'numbered list, name it after their words: --words "go with recs (answering desk-58\'s 10:03 list, '
+                'items 1-5)". Nothing was written.')
     if GROUP_REPLY.search(words) and not re.search(r'\d', words) and RISKY.search(f'{text} {area}'):
         print('hive.py: warning: a group reply ("all", "both", "the rest") that names no item, on something that '
               'touches Forge, a migration, sending, spend or texting. Check he meant this one; recorded.',
