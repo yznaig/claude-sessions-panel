@@ -214,17 +214,13 @@ export const register: Register = on => {
   // to it on stdin.
   on('prompt.submit', async ($, e, next) => {
     if (headless) return next(e)
-    if (e.command) {
-      await stampSource($, e)
-      return next(e)
-    }
     if (e.origin?.kind === 'scheduled-trigger') {
       // A lead wakes on its own timer too: name its crew sessions past the hand-off ceiling.
       const crew = (await hive($, ['crew']).catch(() => '')).trim()
       await stampSource($, e)
       return next(crew ? { ...e, context: [...(e.context ?? []), crew] } : e)
     }
-    if (!isUser(e.origin)) {
+    if (e.command || !isUser(e.origin)) {
       await stampSource($, e)
       return next(e)
     }

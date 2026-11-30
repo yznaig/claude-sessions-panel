@@ -144,9 +144,9 @@ STANDING_PATH = os.path.join('docs', 'pass-off', 'sessions', 'standing.md')   # 
 ASSENT = frozenset('yes yeah yep yup ok okay sure go ahead do it done approved approve agreed agree fine good sounds '
                    'great all them everything both y please lets let us the that this and to of it '
                    # agreeing with what was recommended names no item either (1108-c: "go with recs" was recorded)
-                   'with your you my rec recs recommend recommended recommendation recommendations suggestion '
-                   "suggestions suggested on for those these what whatever is are i i'm im sound cool perfect "
-                   'alright right going just thanks'.split())
+                   'with your you rec recs recommend recommended recommendation recommendations suggestion suggestions '
+                   'on for those these what whatever is are i im ill id ive we well can as thats cool perfect alright '
+                   'going just thanks'.split())
 RISKY = re.compile(r'forge|migrat|schema|\bsend|sms|email|texting|\btext\b|\bspend|\bcost|\$\d|billing|payment', re.I)
 GROUP_REPLY = re.compile(r'\b(?:all|both|every|everything|each|the rest|rest of)\b', re.I)
 KINDS = ('errand', 'sit-down')   # what a sub-session is for: it does the job, or the user works in it
@@ -1110,6 +1110,14 @@ def over_ceiling(session_id, held=None, reg=None):
     """One line per live crew session at or past CEILING_TOKENS: the sub-sessions this one started, and those whose
     debrief goes to a lead role it holds (its predecessors' crew, and a crew session's stand-in). One whose successor
     already started is left out: its hand-off is done (1129-e05). `held`: the roles to go by (default: this session's)."""
+    try:
+        return _over_ceiling(session_id, held, reg)
+    except Exception as e:   # a wake, a spawn and a delivery go on without it
+        print(f'hive.py: the crew past the ceiling was not read ({e})', file=sys.stderr)
+        return []
+
+
+def _over_ceiling(session_id, held, reg):
     held = roles_of(session_id) if held is None else held
     ids = lambda r: (os.path.realpath(os.path.expanduser(r.get('workspace') or '')), (r.get('area') or '').lower(),
                      (r.get('role') or '').lower())
@@ -1410,7 +1418,7 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                 update_child(kid['token'], remove=True)
                 return {'action': 'refused', 'reason': note + '; then ' + said}
             update_child(kid['token'], bgId=the_id, pending=None)
-    over = over_ceiling(me.get('sessionId'), held) if me.get('sessionId') else []
+    over = over_ceiling(me.get('sessionId'), held) if desk else []   # only a lead hears of its crew
     append(LOG, {'at': time.time(), 'dir': 'spawn', 'from': my_name, 'fromId': me.get('sessionId'),
                  'workspace': os.path.abspath(me.get('cwd') or os.getcwd()), 'to': name, 'kind': kind,
                  'first': ('unattended: ' if unattended else '') + ('successor: ' if successor else '')
@@ -2014,7 +2022,7 @@ def check_words(words, text, area):
     string to refuse with, or None."""
     if not words:
         return None
-    tokens = re.findall(r"[A-Za-z']+|\d+|#\w+", words.lower())
+    tokens = re.findall(r"[A-Za-z]+|\d+|#\w+", re.sub("['\u2019]", '', words.lower()))
     if tokens and all(t in ASSENT for t in tokens) and not re.search(r'\d', words):
         return (f'"{short(words, 60)}" names no item, so it is not a decision yet. Quote the words that name it '
                 '(its number, a PR or its subject), or use --box for a question-box answer. When they answered a '
@@ -2498,7 +2506,9 @@ def context_tokens(path, tail=512 * 1024):
         except (ValueError, AttributeError):
             continue
         if isinstance(u, dict):
-            return sum(u.get(k) or 0 for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
+            total = sum(u.get(k) or 0 for k in ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'))
+            if total:   # an error row Claude Code wrote itself counts nothing
+                return total
     return None
 
 

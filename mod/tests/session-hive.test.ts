@@ -159,6 +159,8 @@ test('a timer\'s turn carries the crew past the ceiling, and collects neither no
   const w = world(on, argv => ({ stdout: sub(argv) === 'crew' ? '[session hive] Past the 350k hand-off ceiling: kid-cc (351k).' : 'x' }))
   await $.prompt.submit({ text: 'crew look', wait: false, origin: { kind: 'scheduled-trigger' } } as any)
   expect(w.calls.map(c => sub(c.argv))).toEqual(['crew'])
+  await $.prompt.submit({ text: '/crew-look', wait: false, origin: { kind: 'scheduled-trigger' }, command: { name: 'crew-look' } } as any)
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['crew', 'crew'])
   expect(w.submitted[0]).toMatchObject({ text: 'crew look', context: ['[session hive] Past the 350k hand-off ceiling: kid-cc (351k).'] })
 })
 

@@ -742,6 +742,31 @@ class Hive(unittest.TestCase):
         fold = self.run_hive('since', self_id='peer-0002')
         self.assertIn('spawn work-aa started builder: errand: Dig into the delay-notice drafts. · past the 350k ceiling: over (351k)', fold)
 
+    def test_a_parent_that_holds_no_lead_role_hears_nothing_at_spawn_either(self):
+        kids = self.crew(over=351_000)
+        kids[0]['parentId'] = 'peer-0002'
+        self.save_kids(kids)
+        self.assertNotIn('overCeiling', self.spawn('helper', who='peer-0002'))
+
+    def test_a_crew_that_cannot_be_read_stops_no_spawn_wake_or_delivery(self):
+        self.crew(over=351_000)
+        d = os.path.join(self.home, '.claude', 'projects', '-work-repo')
+        for x in ('a', 'b'):   # two transcripts of one id, one dangling: os.path.getsize raises
+            os.makedirs(os.path.join(self.home, '.claude', 'projects', x), exist_ok=True)
+            os.symlink(os.path.join(d, 'gone'), os.path.join(self.home, '.claude', 'projects', x, 'over-sid.jsonl'))
+        self.assertEqual(self.run_hive('crew'), '')
+        self.assertEqual(self.receive(sender='over')['action'], 'deliver')
+        r = self.spawn('builder')
+        self.assertEqual((r['action'], r.get('overCeiling')), ('started', None))
+        self.assertEqual(self.log()[-1]['dir'], 'spawn')
+
+    def test_an_error_row_with_no_usage_does_not_hide_a_session_past_the_ceiling(self):
+        self.crew(over=351_000)
+        with open(os.path.join(self.home, '.claude', 'projects', '-work-repo', 'over-sid.jsonl'), 'a') as f:
+            f.write(json.dumps({'type': 'assistant', 'message': {'usage': {'input_tokens': 0, 'cache_read_input_tokens': 0,
+                                                                           'cache_creation_input_tokens': 0}}}) + '\n')
+        self.assertIn('over (351k)', self.run_hive('crew'))
+
     def test_with_the_crew_under_the_ceiling_nothing_is_said(self):
         self.crew(under=349_000)
         self.assertEqual(self.run_hive('crew'), '')
@@ -1024,7 +1049,9 @@ class Hive(unittest.TestCase):
 
     def test_agreeing_with_the_recommendation_names_no_item_unless_the_list_is_named(self):
         for words in ('go with recs', 'go with all your recommendations', 'Yep, go with the recommendation.',
-                      'yes your rec is fine on both of those', 'Yes to all your recs', 'go with what you recommend'):
+                      'yes your rec is fine on both of those', 'Yes to all your recs', 'go with what you recommend',
+                      "Let's go with your recommendations", "I\u2019ll go with your recs", 'we can go with your recs',
+                      'do as you recommend'):
             p = self.run_hive('decide', '--workspace', '/work/repo', '--area', 'qa', '--words', words, 'ship it',
                               ok=False, full=True)
             self.assertEqual((p.returncode, p.stdout), (2, ''), words)
@@ -1032,7 +1059,8 @@ class Hive(unittest.TestCase):
             self.assertIn('answering', p.stderr, 'it says how to name the list')
         named = ('go with recs (answering desk-58 list items 1-5)',
                  'go with all your recommendations (answering the morning list)',
-                 "go with recs on those. (answering desk-58's 10:03 report, item 22, Y118)", 'go with rec, option b on the tab')
+                 "go with recs on those. (answering desk-58's 10:03 report, item 22, Y118)", 'go with rec, option b on the tab',
+                 'go with the right', 'go with my suggestion')
         for words in named:
             self.run_hive('decide', '--workspace', '/work/repo', '--area', 'qa', '--words', words, 'ship it')
         self.assertEqual([r['words'] for r in self.log()], list(named))

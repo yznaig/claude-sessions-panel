@@ -1,5 +1,8 @@
 # Changelog
 
+## session-trail 0.24.1 (companion mod) — 2026-11-30
+**Blind review of 0.23.0 to 0.24.0.** A crew that cannot be read never stops a wake, a spawn or a delivery; `spawn` names the crew only to a lead; a timer whose prompt is a slash command carries the crew line too; an error row with no usage no longer hides a session's real context size. `decide` reads contractions ("let's go with your recs", "I’ll go with…") as the agreement they are, and no longer refuses words that can name an option ("go with the right", "my suggestion"). 205 script tests, 45 hook tests.
+
 ## session-trail 0.24.0 (companion mod) — 2026-11-30
 **Settings hooks can tell who submitted a prompt** (decision e1130-11). A UserPromptSubmit hook's input names no source, so command-hq's away-back read a kit lead's timer prompt as the user typing and switched the moon off (11-30 00:19), and HIRE's Desk hook gave a timer the "first prompt back" block (11-29 04:21). The engine does tell a `prompt.submit` hook, and runs the settings hooks inside its `next`, so the hook now writes the origin's kind, the prompt's length and the time to `~/.claude/session-hive/prompt-source/<session id>.json` just before it. No words are kept. A failed write never holds the prompt; stamps unread for 7 days go at the next session start. Checked against a live Claude Code 2.1.332 run: the stamp is on disk 15 ms before the hook starts. 45 hook tests.
 
