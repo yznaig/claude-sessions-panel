@@ -200,7 +200,13 @@ export const register: Register = on => {
   // screens the news against what this session is doing, so the prompt goes
   // to it on stdin.
   on('prompt.submit', async ($, e, next) => {
-    if (headless || e.command || !isUser(e.origin)) return next(e)
+    if (headless || e.command) return next(e)
+    if (e.origin?.kind === 'scheduled-trigger') {
+      // A lead wakes on its own timer too: name its crew sessions past the hand-off ceiling.
+      const crew = (await hive($, ['crew']).catch(() => '')).trim()
+      return next(crew ? { ...e, context: [...(e.context ?? []), crew] } : e)
+    }
+    if (!isUser(e.origin)) return next(e)
     const read = async (args: string[], what: string, stdin = ''): Promise<string> => {
       try {
         return (await hive($, args, stdin)).trim()

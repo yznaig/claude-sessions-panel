@@ -42,6 +42,8 @@
   debrief                         for a sub-session: who gets its debrief now (its parent's role holder, else
                                   its parent); exits 1 when neither is live
   note   TEXT                     one line of fact for other sessions' folds, in place of an FYI message
+  crew                            for a lead (a desk role or HIRE's kit lead): its live crew sessions past the hand-off
+                                  ceiling; prints nothing when there is none (also in receive, since, wake, spawn)
   redirect --to NAME|ADDR         for a message about to be sent (text on stdin): when NAME handed a role to a live
                                   session, prints {"action": "redirect", "to", "text"} so it reaches the holder; else keep
   reread [--transcript FILE]      the user's typed turns and each subagent report's side findings from a session's
@@ -381,6 +383,8 @@ def peer_line(r, d, parked, cwd, moved=()):
         called = f" {parent.get('name')}" if parent.get('name') != name else ''
         kind = f"{parent['kind']} " if parent.get('kind') in KINDS else ''
         bits.append(f"{'successor' if parent.get('successor') else kind + 'sub-session'}{called} of {parent.get('parent')}")
+    if parent and d['tokens'] and d['tokens'] >= CEILING_TOKENS:
+        bits.append(f'past the {kilo(CEILING_TOKENS)} hand-off ceiling')
     if r.get('sessionId') in parked:
         bits.append('parked: never message')
     elif d['tokens'] and d['tokens'] > TOKEN_LIMIT:
@@ -760,6 +764,9 @@ def wake_prompt(st, sender, text, held):
         route = {'workspace': r.get('workspace'), 'area': r.get('area'), 'role': r.get('role')}
         out.append(f"You held the {r.get('role')} role for {r.get('area')}: take it again now, under your new id: "
                    f"`{role_command(route)}`.")
+    crew = crew_block(st['sessionId'])
+    if crew:
+        out.append(crew)
     if st.get('state') == 'blocked':
         q = st.get('needs') if isinstance(st.get('needs'), str) else ''
         out.append('You were waiting on the user' + (f' ("{short(q, 200)}")' if q else '') + ': deal with the message, '
@@ -929,7 +936,9 @@ def cmd_receive(a):
                                                        **({'unrecorded': True} if flagged else {})})
         print(json.dumps({'action': 'hold', 'reason': reason}))
     else:
-        print(json.dumps({'action': 'deliver', 'text': REMINDER + ('\n' + UNRECORDED if flagged else '') + '\n\n' + text}))
+        crew = crew_block(my_id, reg=reg) if not a.busy else None   # a lead this message wakes hears of its crew
+        print(json.dumps({'action': 'deliver', 'text': REMINDER + ('\n' + UNRECORDED if flagged else '')
+                          + ('\n' + crew if crew else '') + '\n\n' + text}))
     return 0
 
 
@@ -1089,6 +1098,55 @@ def lead_role(held):
     """The held role that lets a sub-session start its own (one level below it) and hand the role to a successor:
     the newest desk role, else the newest one on LEAD_ROLES, or None."""
     return desk_role(held) or next((r for r in held if role_key(r, LEAD_ROLES)), None)
+
+
+def over_ceiling(session_id, held=None, reg=None):
+    """One line per live crew session at or past CEILING_TOKENS: the sub-sessions this one started, and those whose
+    debrief goes to a lead role it holds (its predecessors' crew, and a crew session's stand-in). One whose successor
+    already started is left out: its hand-off is done (1129-e05). `held`: the roles to go by (default: this session's)."""
+    held = roles_of(session_id) if held is None else held
+    ids = lambda r: (os.path.realpath(os.path.expanduser(r.get('workspace') or '')), (r.get('area') or '').lower(),
+                     (r.get('role') or '').lower())
+    leads = {ids(r) for r in held if lead_role([r])}
+    kids = children()
+    handed = {k.get('successorOfId') for k in kids} - {None}
+    out = []
+    for r in (registry() if reg is None else reg).values():
+        sid = r.get('sessionId') or ''
+        if not sid or sid == session_id or sid in handed:
+            continue
+        k = parent_of(r)
+        if not k or not (k.get('parentId') == session_id or (k.get('route') and ids(k['route']) in leads)):
+            continue
+        tokens = context_tokens(transcript_of(sid))
+        if tokens and tokens >= CEILING_TOKENS:
+            name = r.get('name') or k.get('name') or sid[:8]
+            ready = (mark_of(sid) or {}).get('dir') == 'done'
+            out.append(f"{name} ({kilo(tokens)}{', ready to close' if ready else ''})")
+    return sorted(out)
+
+
+def ceiling_block(lines):
+    """What a lead reads on waking while a crew session of its is past the ceiling (None when none is)."""
+    if not lines:
+        return None
+    return (f"[session hive] Past the {kilo(CEILING_TOKENS)} hand-off ceiling: {', '.join(lines)}. At its next boundary "
+            "each hands off to a successor, whatever is left; one that is ready to close is closed instead.")
+
+
+def crew_block(session_id, held=None, reg=None):
+    """ceiling_block for a session that leads a crew (a desk role or one on LEAD_ROLES), else None."""
+    held = roles_of(session_id) if held is None else held
+    return ceiling_block(over_ceiling(session_id, held, reg)) if lead_role(held) else None
+
+
+def cmd_crew(a):
+    """Prints the ceiling block for a turn this session's own timer starts (the hook asks at each); nothing otherwise."""
+    me = find_self(registry(), a.self) or {}
+    block = crew_block(me['sessionId']) if me.get('sessionId') else None
+    if block:
+        print(block)
+    return 0
 
 
 def took_role(session_id, route, since):
@@ -1346,11 +1404,13 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                 update_child(kid['token'], remove=True)
                 return {'action': 'refused', 'reason': note + '; then ' + said}
             update_child(kid['token'], bgId=the_id, pending=None)
+    over = over_ceiling(me.get('sessionId'), held) if me.get('sessionId') else []
     append(LOG, {'at': time.time(), 'dir': 'spawn', 'from': my_name, 'fromId': me.get('sessionId'),
                  'workspace': os.path.abspath(me.get('cwd') or os.getcwd()), 'to': name, 'kind': kind,
                  'first': ('unattended: ' if unattended else '') + ('successor: ' if successor else '')
                  + (f'successor of {my_name}: ' if state and not successor else '')
-                 + (f'{kind}: ' if kind else '') + first_line(brief), **({'state': state} if state else {})})
+                 + (f'{kind}: ' if kind else '') + first_line(brief), **({'state': state} if state else {}),
+                 **({'overCeiling': over} if over else {})})
     if state and not own_open_tasks(me):   # handed off: the session that wrote the state file is done
         append(LOG, {'at': time.time(), 'dir': 'done', 'from': my_name, 'fromId': me.get('sessionId'),
                      'workspace': os.path.abspath(me.get('cwd') or os.getcwd()), 'how': f'handed off to {name}'})
@@ -1359,6 +1419,8 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         out['jobDir'] = os.path.join(HOME, '.claude', 'jobs', kid.get('bgId') or the_id)
     if state:
         out['state'] = state
+    if over:
+        out['overCeiling'] = over   # live crew sessions past the hand-off ceiling
     if checked:
         out['handoffCheck'] = checked   # what the passing check said: its notes and the successor's list
     if kind:
@@ -2395,7 +2457,9 @@ def fold_line(r):
     elif k == 'claim':
         what = f"edit {who} is about to edit {f('first', 100)} (held by {to})"
     elif k == 'spawn':
-        what = f"spawn {who} started {to}: {f('first', 100)}"
+        over = r.get('overCeiling')
+        what = (f"spawn {who} started {to}: {f('first', 100)}"
+                + (f" · past the {kilo(CEILING_TOKENS)} ceiling: {short(', '.join(over), 90)}" if over else ''))
     elif k == 'closed':
         what = f"closed {who} closed {to}, which was ready to close"
     else:
@@ -2679,9 +2743,9 @@ def cmd_since(a):
         if len(news) > FOLD_CAP:
             out.append(f'…and {len(news) - FOLD_CAP} more: `log`')
         print('\n'.join(out), flush=True)
-    nudge = handoff_nudge(me, record=a.take)
-    if nudge:
-        print(nudge, flush=True)
+    for line in (handoff_nudge(me, record=a.take), crew_block(my_id)):
+        if line:
+            print(line, flush=True)
     if a.take:   # only once the block is out
         os.makedirs(CURSORS, exist_ok=True)
         tmp = f'{path}.{os.getpid()}.tmp'
@@ -2734,12 +2798,12 @@ def main():
     for name in ('role', 'who'):
         p = sub.add_parser(name); p.add_argument('--workspace', required=True); p.add_argument('--area', required=True)
         p.add_argument('--role', required=True)
-    sub.add_parser('debrief')
+    sub.add_parser('debrief'); sub.add_parser('crew')
     p = sub.add_parser('note'); p.add_argument('text', nargs='+')
     p = sub.add_parser('since'); p.add_argument('--cwd'); p.add_argument('--take', action='store_true')
     a = ap.parse_args()
     return {'peers': cmd_peers, 'receive': cmd_receive, 'held': cmd_held, 'sent': cmd_sent, 'claim': cmd_claim,
-            'spawn': cmd_spawn, 'pickup': cmd_pickup, 'resumed': cmd_resumed, 'log': cmd_log, 'decide': cmd_decide, 'role': cmd_role, 'who': cmd_who, 'debrief': cmd_debrief,
+            'spawn': cmd_spawn, 'pickup': cmd_pickup, 'resumed': cmd_resumed, 'log': cmd_log, 'decide': cmd_decide, 'role': cmd_role, 'who': cmd_who, 'debrief': cmd_debrief, 'crew': cmd_crew,
             'check': cmd_check, 'redirect': cmd_redirect, 'wake': cmd_wake, 'reread': cmd_reread, 'done': cmd_done, 'work': cmd_work, 'close': cmd_close, 'note': cmd_note, 'since': cmd_since}[a.cmd](a)
 
 

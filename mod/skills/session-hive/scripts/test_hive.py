@@ -698,6 +698,75 @@ class Hive(unittest.TestCase):
         self.assertEqual(r['action'], 'refused', "a kit builder can't start its own")
         self.assertIn('cannot start their own unless they hold a desk role or the kit-lead role', r['reason'])
 
+    # --- sessions past the hand-off ceiling (1129-e05) ---
+
+    def grown_to(self, sid, tokens):
+        self.transcript(sid, '/work/repo', [{'type': 'assistant', 'message': {'role': 'assistant', 'content': [],
+                        'usage': {'input_tokens': tokens, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}}}])
+
+    def crew(self, **tokens):
+        """The kit lead (work-aa) and a live crew session at each of `tokens`, started by an earlier kit lead."""
+        self.run_hive('role', *self.kit_lead_role())
+        route = {'workspace': os.path.join(self.home, 'hire'), 'area': 'runner', 'role': 'kit-lead'}
+        kids = []
+        for name, n in tokens.items():
+            p = subprocess.Popen(['sleep', '60'])
+            self.addCleanup(lambda p=p: (p.kill(), p.wait()))
+            sid = f'{name}-sid'
+            self.register(p.pid, sid, name, '/work/repo')
+            self.grown_to(sid, n)
+            kids.append({'name': name, 'sessionId': sid, 'parent': 'kit-lead-0', 'parentId': 'gone-0000',
+                         'at': time.time(), 'route': route, 'kind': 'errand'})
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json'), 'w') as f:
+            json.dump(kids, f)
+        return kids
+
+    def save_kids(self, kids):
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json'), 'w') as f:
+            json.dump(kids, f)
+
+    def test_a_crew_session_past_the_ceiling_is_named_to_the_lead_and_one_under_it_is_not(self):
+        self.crew(over=351_000, under=349_000, at=350_000)
+        said = {'crew': self.run_hive('crew'), 'since': self.run_hive('since', '--take'),
+                'receive': self.receive(sender='under')['text']}
+        for where, text in said.items():
+            self.assertIn('Past the 350k hand-off ceiling: at (350k), over (351k).', text, where)
+            self.assertNotIn('under (', text, where)
+        self.assertNotIn('ceiling', self.receive('--busy', '1', sender='under')['text'], 'mid-turn, the lead is already awake')
+
+    def test_the_spawn_answer_row_and_fold_line_name_the_crew_past_the_ceiling(self):
+        self.crew(over=351_000, under=349_000)
+        self.assertEqual(self.spawn('builder')['overCeiling'], ['over (351k)'])
+        row = [r for r in self.log() if r['dir'] == 'spawn'][-1]
+        self.assertEqual(row['overCeiling'], ['over (351k)'])
+        fold = self.run_hive('since', self_id='peer-0002')
+        self.assertIn('spawn work-aa started builder: errand: Dig into the delay-notice drafts. · past the 350k ceiling: over (351k)', fold)
+
+    def test_with_the_crew_under_the_ceiling_nothing_is_said(self):
+        self.crew(under=349_000)
+        self.assertEqual(self.run_hive('crew'), '')
+        self.assertNotIn('overCeiling', self.spawn('builder'))
+        self.assertNotIn('ceiling', self.run_hive('since') + self.receive(sender='under')['text'])
+        self.assertNotIn('overCeiling', [r for r in self.log() if r['dir'] == 'spawn'][-1])
+
+    def test_the_peer_list_marks_a_crew_session_past_the_ceiling(self):
+        self.crew(over=351_000, under=349_000)
+        rows = self.run_hive('peers', self_id='peer-0002').split('\n')
+        self.assertIn('past the 350k hand-off ceiling', next(r for r in rows if r.startswith('- **over**')))
+        self.assertNotIn('ceiling', next(r for r in rows if r.startswith('- **under**')))
+
+    def test_a_crew_session_that_handed_off_is_left_out_and_one_ready_to_close_says_so(self):
+        kids = self.crew(handed=360_000, done=355_000)
+        self.save_kids(kids + [{'name': 'next', 'sessionId': 'next-sid', 'successorOfId': 'handed-sid', 'at': time.time()}])
+        self.run_hive('done', self_id='done-sid')
+        self.assertIn('ceiling: done (355k, ready to close).', self.run_hive('crew'))
+
+    def test_only_a_lead_hears_of_the_crew_and_only_of_its_own(self):
+        self.crew(over=351_000)
+        self.assertEqual(self.run_hive('crew', self_id='peer-0002'), '', 'holds no lead role')
+        self.run_hive('role', '--workspace', '/work/repo', '--area', 'hire', '--role', 'desk', self_id='peer-0002')
+        self.assertEqual(self.run_hive('crew', self_id='peer-0002'), '', "the kit lead's crew is not the Desk's")
+
     def test_a_kit_lead_role_anywhere_else_and_other_roles_do_not_lift_the_limit(self):
         self.make_peer_a_child()
         for role in (self.kit_lead_role(area='hire'), self.kit_lead_role(workspace='/work/repo'),
@@ -2120,6 +2189,7 @@ class Asleep(unittest.TestCase):
     Borrows Hive's fixtures, not its tests."""
     register, transcript, fake_claude, spawns, run_hive, log, snapshot, add_log = (
         Hive.register, Hive.transcript, Hive.fake_claude, Hive.spawns, Hive.run_hive, Hive.log, Hive.snapshot, Hive.add_log)
+    kit_lead_role, grown_to, crew = Hive.kit_lead_role, Hive.grown_to, Hive.crew
 
     def setUp(self):
         Hive.setUp(self)
@@ -2308,6 +2378,14 @@ class Asleep(unittest.TestCase):
     def test_a_new_job_note_wakes_a_kit_lead_already_woken_twice(self):
         self.kit_lead()
         self.assertEqual(self.wake('kit-lead-4', '[new job] build the poses (e1107-40)')['action'], 'woke')
+
+    def test_a_retired_lead_wakes_to_its_crew_past_the_ceiling(self):
+        self.crew(over=351_000, under=349_000)
+        sid = self.job('kit-lead-4', '612bd3f7')
+        self.add_log({'at': time.time() + 1, 'dir': 'role', 'from': 'kit-lead-4', 'fromId': sid,
+                      'workspace': os.path.join(self.home, 'hire'), 'area': 'runner', 'role': 'kit-lead'})
+        self.assertEqual(self.wake('kit-lead-4')['action'], 'woke')
+        self.assertIn('Past the 350k hand-off ceiling: over (351k).', self.spawns()[-1]['argv'][-1])
 
     def test_a_debrief_wakes_a_desk_already_woken_twice(self):
         self.woken_twice('desk-34', 'd8dd355a', '/work/repo', 'hire', 'desk')

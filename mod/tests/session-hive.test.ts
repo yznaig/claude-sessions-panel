@@ -132,6 +132,22 @@ test('a prompt from another session does not collect the waiting notes', async (
   expect(w.calls).toEqual([])
 })
 
+test('a timer\'s turn carries the crew past the ceiling, and collects neither notes nor fold', async ($, on) => {
+  const w = world(on, argv => ({ stdout: sub(argv) === 'crew' ? '[session hive] Past the 350k hand-off ceiling: kid-cc (351k).' : 'x' }))
+  await $.prompt.submit({ text: 'crew look', wait: false, origin: { kind: 'scheduled-trigger' } } as any)
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['crew'])
+  expect(w.submitted[0]).toMatchObject({ text: 'crew look', context: ['[session hive] Past the 350k hand-off ceiling: kid-cc (351k).'] })
+})
+
+test('a timer\'s turn with no crew past the ceiling, or a failed read, goes as it came', async ($, on) => {
+  let code = 0
+  const w = world(on, () => ({ exitCode: code, stdout: '' }))
+  await $.prompt.submit({ text: 'look', wait: false, origin: { kind: 'scheduled-trigger' } } as any)
+  code = 1
+  await $.prompt.submit({ text: 'look', wait: false, origin: { kind: 'scheduled-trigger' } } as any)
+  expect(w.submitted.map(s => s.context)).toEqual([undefined, undefined])
+})
+
 test('the first message carries the house rules and the peer list', async ($, on) => {
   world(on, argv => ({ stdout: sub(argv) === 'peers' ? '## Other sessions (session hive)\n- **work-bb** …' : '' }))
   const r = await $.prompt.context({ blocks: [{ name: 'currentDate', text: 'today' }] })
