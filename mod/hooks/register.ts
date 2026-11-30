@@ -93,6 +93,19 @@ async function newWork($: EngineInterface, what: string): Promise<void> {
   await hive($, ['work', '--what', what]).catch(err => $.ui.log(`session hive: mark not cleared (${err})`, { to: 'debug' }))
 }
 
+// Who submitted the prompt, for the settings hooks beneath (UserPromptSubmit), whose input carries no source: the
+// engine runs them inside `next`, so a hook reads the stamp of the prompt it was handed. `chars` ties the two.
+async function stampSource($: EngineInterface, e: { text: string; origin?: { kind: string } }): Promise<void> {
+  try {
+    const home = await $.env.get('HOME')
+    if (!home || !e.origin) return
+    const stamp = { kind: e.origin.kind, chars: (e.text ?? '').trim().length, at: await $.clock.now() }
+    await $.fs.write(`${home}/.claude/session-hive/prompt-source/${await $.session.id()}.json`, JSON.stringify(stamp) + '\n')
+  } catch (err) {
+    $.ui.log(`session hive: the prompt's source not stamped (${err})`, { to: 'debug' })
+  }
+}
+
 function isUser(origin: { kind: string } | undefined): boolean {
   return !origin || origin.kind === 'composer' || origin.kind === 'bridge'
 }
@@ -200,13 +213,21 @@ export const register: Register = on => {
   // screens the news against what this session is doing, so the prompt goes
   // to it on stdin.
   on('prompt.submit', async ($, e, next) => {
-    if (headless || e.command) return next(e)
+    if (headless) return next(e)
+    if (e.command) {
+      await stampSource($, e)
+      return next(e)
+    }
     if (e.origin?.kind === 'scheduled-trigger') {
       // A lead wakes on its own timer too: name its crew sessions past the hand-off ceiling.
       const crew = (await hive($, ['crew']).catch(() => '')).trim()
+      await stampSource($, e)
       return next(crew ? { ...e, context: [...(e.context ?? []), crew] } : e)
     }
-    if (!isUser(e.origin)) return next(e)
+    if (!isUser(e.origin)) {
+      await stampSource($, e)
+      return next(e)
+    }
     const read = async (args: string[], what: string, stdin = ''): Promise<string> => {
       try {
         return (await hive($, args, stdin)).trim()
@@ -220,6 +241,7 @@ export const register: Register = on => {
       read(['held', '--take'], 'waiting notes'),
       read(['since', '--take', '--cwd', cwd], 'since you last looked', e.text ?? ''),
     ])).filter(Boolean)
+    await stampSource($, e)   // last, so it is fresh when the settings hooks read it
     return next(blocks.length ? { ...e, context: [...(e.context ?? []), ...blocks] } : e)
   }).catch(($, e, next) => next(e))
 

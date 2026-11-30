@@ -1,5 +1,8 @@
 # Changelog
 
+## session-trail 0.24.0 (companion mod) — 2026-11-30
+**Settings hooks can tell who submitted a prompt** (decision e1130-11). A UserPromptSubmit hook's input names no source, so command-hq's away-back read a kit lead's timer prompt as the user typing and switched the moon off (11-30 00:19), and HIRE's Desk hook gave a timer the "first prompt back" block (11-29 04:21). The engine does tell a `prompt.submit` hook, and runs the settings hooks inside its `next`, so the hook now writes the origin's kind, the prompt's length and the time to `~/.claude/session-hive/prompt-source/<session id>.json` just before it. No words are kept. A failed write never holds the prompt; stamps unread for 7 days go at the next session start. Checked against a live Claude Code 2.1.332 run: the stamp is on disk 15 ms before the hook starts. 45 hook tests.
+
 ## session-trail 0.23.1 (companion mod) — 2026-11-30
 **"Go with recs" alone is not a decision** (retro 1108-c, decision e1130-11). `decide` refuses words made only of assent ("yes", "ok do it"), but its list had no "with", "recs", "your" or "recommendations", so "go with recs" and "go with all your recommendations" passed: 7 of 21 HIRE decisions in three days. Those words are on the list now. The refusal says how to record a reply to a numbered list: name the list after the words, as in `go with recs (answering desk-58's 10:03 list, items 1-5)`, which passes. 202 script tests.
 

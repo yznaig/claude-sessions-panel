@@ -6,7 +6,7 @@ import { expect, mock, test } from 'claude-code/testing'
 type Call = { argv: readonly string[]; stdin: string }
 
 function world(on: any, answer: (argv: readonly string[]) => { exitCode?: number; stdout?: string }) {
-  const w = { calls: [] as Call[], received: [] as string[], submitted: [] as { text: string; context?: readonly string[] }[], failSubmit: false, tokens: 50000, usage: 20, edits: [] as string[], sends: 0, undelivered: '' }
+  const w = { calls: [] as Call[], received: [] as string[], submitted: [] as { text: string; context?: readonly string[] }[], failSubmit: false, tokens: 50000, usage: 20, edits: [] as string[], stamps: [] as any[], stampsAtSubmit: [] as number[], sends: 0, undelivered: '' }
   on('session.id', () => ({ value: 's1' }))
   on('session.cwd', () => ({ value: '/work/repo' }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: w.tokens, window: 1000000 }, rateLimits: [{ kind: 'five_hour', percentUsed: w.usage }, { kind: 'seven_day', percentUsed: 88 }] } }))
@@ -17,7 +17,7 @@ function world(on: any, answer: (argv: readonly string[]) => { exitCode?: number
     return { value: { exitCode: a.exitCode ?? 0, stdout: a.stdout ?? '', stderr: '' } }
   })
   on('session.receive', (_: unknown, e: { text: string }) => { w.received.push(e.text); return { text: e.text } })
-  on('prompt.submit', (_: unknown, e: { text: string; context?: readonly string[] }) => { if (w.failSubmit) throw new Error('refused'); w.submitted.push({ text: e.text, context: e.context }); return { text: e.text, context: e.context } })
+  on('prompt.submit', (_: unknown, e: { text: string; context?: readonly string[] }) => { if (w.failSubmit) throw new Error('refused'); w.stampsAtSubmit.push(w.stamps.length); w.submitted.push({ text: e.text, context: e.context }); return { text: e.text, context: e.context } })
   on('prompt.context', (_: unknown, e: { blocks: readonly unknown[] }) => ({ blocks: e.blocks }))
   on('session.send', () => (w.undelivered ? { isDelivered: false, reason: w.undelivered } : (w.sends++, { isDelivered: true })))
   on('ui.log', () => ({ value: undefined }))
@@ -130,6 +130,29 @@ test('a prompt from another session does not collect the waiting notes', async (
   const w = world(on, () => ({ stdout: 'notes' }))
   await $.prompt.submit({ text: 'hi', wait: false, origin: { kind: 'peer' } } as any)
   expect(w.calls).toEqual([])
+})
+
+test('every submitted prompt leaves its source for the settings hooks beneath, before they run', async ($, on) => {
+  const w = world(on, () => ({ stdout: '' }))
+  on('env.get', (_: unknown, e: { name: string }) => ({ value: e.name === 'HOME' ? '/home/me' : undefined }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('fs.write', (_: unknown, e: { path: string; text: string }) => { w.stamps.push({ path: e.path, ...JSON.parse(e.text) }); return { value: undefined } })
+  for (const [kind, text] of [['composer', ' hello '], ['scheduled-trigger', 'crew look'], ['task-notification', '<task-notification>x'], ['peer', 'hi']] as const) {
+    await $.prompt.submit({ text, wait: false, origin: { kind } } as any)
+  }
+  await $.prompt.submit({ text: '/compact', wait: false, origin: { kind: 'composer' }, command: { name: 'compact' } } as any)
+  expect(w.stamps.map(s => s.kind)).toEqual(['composer', 'scheduled-trigger', 'task-notification', 'peer', 'composer'])
+  expect(w.stampsAtSubmit).toEqual([1, 2, 3, 4, 5])
+  expect(w.stamps[0]).toEqual({ path: '/home/me/.claude/session-hive/prompt-source/s1.json', kind: 'composer', chars: 5, at: 1000 })
+})
+
+test('a source that cannot be stamped does not hold the prompt', async ($, on) => {
+  const w = world(on, () => ({ stdout: '' }))
+  on('env.get', () => ({ value: '/home/me' }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('fs.write', () => { throw new Error('disk full') })
+  await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' } } as any)
+  expect(w.submitted[0]!.text).toBe('hello')
 })
 
 test('a timer\'s turn carries the crew past the ceiling, and collects neither notes nor fold', async ($, on) => {

@@ -118,6 +118,7 @@ NEW_JOB = '[new job]'        # a note's first line starts with this when it hand
 CONFIG = os.path.join(HIVE, 'config.json')   # optional: {"userNames": ["<the user's name>", …]}
 DECISION_ID = re.compile(r'\be\d{4}-\d+\b')    # what `decide` prints: e1113-14
 MOVED = 'Thread moved:'      # a handoff note's first line
+PROMPT_SOURCE = os.path.join(HIVE, 'prompt-source')   # <session id>.json: who submitted its last prompt (the prompt.submit hook)
 CURSORS = os.path.join(HIVE, 'cursors')   # <session id>.json: when this session last took "Since you last looked"
 FOLD_CAP = 8                 # lines in "Since you last looked"
 FOLD_FRESH_SECONDS = 48 * 3600   # how far back a session with no cursor looks
@@ -409,6 +410,7 @@ def cmd_peers(a):
     me = find_self(reg, a.self)
     my_id = me.get('sessionId') if me else None
     cwd = os.path.abspath(a.cwd or (me or {}).get('cwd') or os.getcwd())
+    prune_spawns(days=7, folder=PROMPT_SOURCE)
     parked = parked_ids()
     # `claude --bg` sessions (hive sub-sessions, runner builders) are live and reachable too.
     others = [r for r in reg.values() if r.get('sessionId') != my_id and r.get('kind', 'interactive') in ('interactive', 'bg')]
@@ -1559,9 +1561,9 @@ def withdraw(token):
     return True
 
 
-def prune_spawns(days=2):
+def prune_spawns(days=2, folder=None):
     now = time.time()
-    for f in glob.glob(os.path.join(SPAWNS, '*')):
+    for f in glob.glob(os.path.join(folder or SPAWNS, '*')):
         try:
             if now - os.path.getmtime(f) > days * 86400:
                 os.remove(f)
