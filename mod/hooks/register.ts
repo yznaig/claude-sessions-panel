@@ -41,10 +41,10 @@ let busy = false
 let headless = false
 let turn = ''   // the main loop's running turn: what "once per turn" at its end is counted by
 
-async function hive($: EngineInterface, args: string[], stdin = ''): Promise<string> {
+async function hive($: EngineInterface, args: string[], stdin = '', timeoutMs = 60000): Promise<string> {
   const script = `${$.plugin.root}/skills/session-hive/scripts/hive.py`
   const self = await $.session.id()
-  const r = await $.process.run(['python3', '-I', script, '--self', self, ...args], { stdin, timeoutMs: 60000 })
+  const r = await $.process.run(['python3', '-I', script, '--self', self, ...args], { stdin, timeoutMs })
   if (r.exitCode !== 0) throw new Error(`hive.py ${args[0]} exited ${r.exitCode}: ${r.stderr.slice(0, 300)}`)
   return r.stdout
 }
@@ -201,8 +201,9 @@ export const register: Register = on => {
     try {
       const u = await measures($)
       const tokens = u.includes('--tokens') ? ['--tokens', u[u.indexOf('--tokens') + 1]!] : []
-      const text = (await hive($, ['turn-end', '--turn', turn, ...tokens])).trim()
-      if (text) return { ...r, block: r.block ? `${r.block}\n\n${text}` : text }
+      // Ten seconds at most on every session's turn end; only hive.py's own line sends a session back.
+      const text = (await hive($, ['turn-end', '--turn', turn, ...tokens], '', 10000)).trim()
+      if (text.startsWith('[session hive]')) return { ...r, block: r.block ? `${r.block}\n\n${text}` : text }
     } catch (err) {
       $.ui.log(`session hive: the turn's end not checked (${err})`, { to: 'debug' })
     }
@@ -210,7 +211,10 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
-    if (!e.agentId) busy = false
+    if (!e.agentId) {
+      busy = false
+      turn = ''   // a Stop outside a main-loop turn is not asked about
+    }
     return next(e)
   })
 

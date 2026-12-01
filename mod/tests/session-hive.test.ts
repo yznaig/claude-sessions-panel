@@ -483,6 +483,32 @@ test("a turn's end hive.py has nothing to say about ends as it would have", asyn
   expect(w.calls.map(c => sub(c.argv))).toEqual(['turn-end'])
 })
 
+test("only hive.py's own line sends a session back, and it is asked with a ten-second limit", async ($, on) => {
+  let limit: number | undefined
+  on('session.id', () => ({ value: 's1' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 262000, window: 1000000 }, rateLimits: [] } }))
+  on('ui.log', () => ({ value: undefined }))
+  on('process.run', (_: unknown, e: { argv: readonly string[]; init?: { timeoutMs?: number } }) => { limit = e.init?.timeoutMs; return { value: { exitCode: 0, stdout: 'error: cannot read the role log', stderr: '' } } })
+  on('classic.Stop', () => ({}))
+  await startTurn($, on, 't1')
+  expect((await $.classic.Stop({ stop_hook_active: false } as any)).block).toBeUndefined()
+  expect(limit).toBe(10000)
+})
+
+test('a Stop after the main turn completed is not asked about', async ($, on) => {
+  const w = world(on, () => ({ stdout: TOLD }))
+  on('classic.Stop', () => ({}))
+  on('turn.complete', () => ({ text: '' }))
+  on('turn.start', (_: unknown, e: { turnId: string }) => ({ turnId: e.turnId }))
+  await $.turn.start({ turnId: 't1', text: 'go' } as any)
+  await $.turn.start({ turnId: 'sub-1', text: 'go', agentId: 'a1' } as any)
+  expect((await $.classic.Stop({ stop_hook_active: false } as any)).block).toBe(TOLD)
+  expect(w.calls[0]!.argv.join(' ')).toContain('--turn t1', "a subagent's turn is not the main loop's")
+  await $.turn.complete({ turnId: 't1', reason: 'answer' } as any)
+  expect((await $.classic.Stop({ stop_hook_active: false } as any)).block).toBeUndefined()
+  expect(w.calls.length).toBe(1)
+})
+
 test('a Stop that was already sent back is not asked about again, so a session that was told cannot loop', async ($, on) => {
   const w = world(on, () => ({ stdout: TOLD }))
   on('classic.Stop', () => ({}))

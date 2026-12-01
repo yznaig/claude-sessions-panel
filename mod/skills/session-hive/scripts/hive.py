@@ -161,6 +161,7 @@ TURN_END_HANDOFF = {         # (workspace, area, role): its holder is told to ha
     (os.path.expanduser('~/hire'), 'hire', 'desk'): 'docs/pass-off/sessions/session-rules.md, The Desk (e1130-88)',
 }
 TURN_ENDS = os.path.join(HIVE, 'turn-ends.ndjson')   # one line per telling: the session, the turn, its context size
+TURN_END_KEEP_SECONDS = 14 * 86400   # a telling older than this is dropped at the next one (a retro reads two weeks)
 LEAN_MCP ='{"mcpServers":{}}'   # with --strict-mcp-config: no MCP server and no connector
 HANDOFF_CHECK_SECONDS = 60   # it takes about a second; past this it counts as not run
 MERGE_WORD = re.compile(r'\s*(?:merge|hold|open|forge-window)\s*:|\s*hold\s+#\d', re.I)   # what ship.py reads under that area
@@ -1189,8 +1190,10 @@ def cmd_crew(a):
 
 def turn_end_text(tokens, role, rule, typed):
     """What a role holder on TURN_END_HANDOFF reads as its turn ends past HANDOFF_TOKENS with no successor started.
-    `typed`: seconds since the user last typed a prompt here, when known: what "at the keyboard" is judged by."""
-    last = f' (they last typed here {ago(typed)} ago)' if typed is not None else ''
+    `typed`: seconds since this session's last prompt from the user's side (`since --take` stamps it: what they
+    typed, or the brief a spawn started it with), when known: what "at the keyboard" is judged by."""
+    last = (f" (this session's last prompt from their side, typed or its starting brief, came {ago(typed)} ago)"
+            if typed is not None else '')
     return (f"[session hive] This turn is ending at {kilo(tokens)} of context, past the {kilo(HANDOFF_TOKENS)} mark, "
             f"and this session holds the {role.get('role')} role for {role.get('area')} with no successor started. "
             "Hand off now, before the turn ends: don't wait for the user's reply. The one exception: the user is at "
@@ -1222,7 +1225,13 @@ def cmd_turn_end(a):
         typed = max(0, now - at) if isinstance(at, (int, float)) and not isinstance(at, bool) else None
     except (OSError, ValueError, AttributeError):
         typed = None
-    append(TURN_ENDS, {'at': now, 'sessionId': sid, 'name': me.get('name'), 'turn': a.turn, 'tokens': tokens})
+    told = [t for t in read_lines(TURN_ENDS) if now - t.get('at', 0) < TURN_END_KEEP_SECONDS]   # old tellings retire
+    told.append({'at': now, 'sessionId': sid, 'name': me.get('name'), 'turn': a.turn, 'tokens': tokens})
+    os.makedirs(HIVE, exist_ok=True)
+    tmp = f'{TURN_ENDS}.{os.getpid()}.tmp'
+    with open(tmp, 'w') as f:
+        f.write(''.join(json.dumps(t) + '\n' for t in told))
+    os.replace(tmp, TURN_ENDS)
     print(turn_end_text(tokens, role, TURN_END_HANDOFF[role_key(role, TURN_END_HANDOFF)], typed))
     return 0
 
@@ -1333,8 +1342,11 @@ def skills_rule(state, name):
     used = m.group(1).strip().strip('*_ ') if m else ''
     if not used or used.lower().rstrip('.') == 'none':
         return f"{name} was in the middle of no skill. "
-    return (f"{name} was partway through these skills: {used}. Load each (Skill tool) and find which of its steps are "
-            "done before you carry on. ")
+    return f"{name} was partway through these skills: {used}. {SKILL_LOAD} and find which of its steps are done before you carry on. "
+
+
+SKILL_LOAD = 'Load each (Skill tool)'
+SKILL_READ = "Read each one's `SKILL.md` (`.claude/skills/<name>/`; you start without the Skill tool)"   # a lean start's
 
 
 def top_level_successor(kid):
@@ -1445,6 +1457,8 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         lean, without = lean_start(route, name, kind)   # a crew session starts without what it never uses (e1130-84)
         if lean:
             header = header.replace('\n\n## Brief\n\n', '\n' + lean_note(without) + '\n\n## Brief\n\n', 1)
+            if 'Skill' in without:   # skills_rule's line names the tool this session starts without
+                header = header.replace(SKILL_LOAD, SKILL_READ, 1)
         started = time.time()   # before the launch: a successor can take its role before `claude --bg` returns
         cwd = me.get('cwd') if os.path.isdir(me.get('cwd') or '') else os.getcwd()
         kid = {'name': name, 'parent': parent_name, 'parentId': parent_id, 'unattended': unattended,
@@ -1564,14 +1578,16 @@ def lean_flags(tools):
 def lean_note(tools):
     """What a lean session is told in its header: what it starts without, and what it does in each one's place."""
     bare = 'Skill' in tools
-    return ('You start lean (the tools and connectors your kind of session did not use are left out, so each request '
+    return ('You start lean (the tools and connectors your kind of session hardly ever uses are left out, so each request '
             f"carries less): without {', '.join(tools)}, MCP servers and connectors. In their place: a worktree by "
             '`git worktree add` under your job folder; a wait by Monitor or a `Paused` line; a page as a file in the '
-            "area's folder, named in your debrief; a question for the user in your debrief or a `Paused` line."
+            "area's folder, named in your debrief or reply; a question for the user in your debrief or a `Paused` "
+            'line, or in your own reply when you owe no debrief.'
             + (' Follow a skill by reading its `SKILL.md` (`.claude/skills/<name>/`), and do a search or a review '
                'yourself.' if bare else '')
             + ' SendMessage and the other deferred tools load through ToolSearch as before. If the brief cannot be '
-              'done without one of them, say which in your debrief; do not work around it.')
+              'done without one of them, say which (in your debrief, or to the user when you owe none); do not work '
+              'around it.')
 
 
 def launch_bg(cwd, name, prompt, flags=()):

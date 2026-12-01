@@ -880,6 +880,16 @@ class Hive(unittest.TestCase):
         self.assertTrue(header.startswith('You are **kit-lead-2**, the successor that work-bb started'))
         self.assertIn('You start lean', header)
         self.assertEqual(kid['lean'], 'crew-bare')
+        self.assertIn('or in your own reply when you owe no debrief', header, 'a role successor owes no debrief')
+
+    def test_a_lean_successor_without_the_skill_tool_is_told_to_read_the_skills_it_carries_not_to_load_them(self):
+        st = self.state('# S\n## How we work\n- x\n\nskills in use: going-to-bed (step 3 of 5)\n', name='kl.md')
+        r, argv, kid = self.lean_spawn('kit-lead-2', '--successor', '--state', st, brief='Carry on.')
+        header = argv[-1].split('## Brief')[0]
+        self.assertIn('was partway through these skills: going-to-bed (step 3 of 5).', header)
+        self.assertIn("Read each one's `SKILL.md` (`.claude/skills/<name>/`; you start without the Skill tool) and find "
+                      'which of its steps are done', header)
+        self.assertNotIn('Load each (Skill tool)', header)
 
     def test_every_other_session_starts_as_before(self):
         plain = lambda name: ['--bg', '-n', name, '--']
@@ -2083,7 +2093,18 @@ class Hive(unittest.TestCase):
         os.makedirs(cursors)
         with open(os.path.join(cursors, 'me-0001.json'), 'w') as f:
             json.dump({'offset': 0, 'at': time.time() - 190}, f)
-        self.assertIn('answers your question (they last typed here 3 min ago); then end the turn', self.turn_end(262_000))
+        self.assertIn("answers your question (this session's last prompt from their side, typed or its starting brief, "
+                      'came 3 min ago); then end the turn', self.turn_end(262_000))
+
+    def test_tellings_older_than_two_weeks_leave_the_turn_end_file_at_the_next_one(self):
+        self.hold('me-0001', 'work-aa')
+        path = os.path.join(self.home, '.claude', 'session-hive', 'turn-ends.ndjson')
+        with open(path, 'w') as f:
+            f.write(json.dumps({'at': time.time() - 15 * 86400, 'sessionId': 'old-1', 'turn': 'a', 'tokens': 260_000}) + '\n')
+            f.write(json.dumps({'at': time.time() - 86400, 'sessionId': 'old-2', 'turn': 'b', 'tokens': 260_000}) + '\n')
+        self.assertIn('Hand off now', self.turn_end(262_000))
+        with open(path) as f:
+            self.assertEqual([json.loads(l)['sessionId'] for l in f], ['old-2', 'me-0001'])
 
     def test_a_session_told_at_turn_end_is_not_told_again_in_that_turn_and_is_in_the_next(self):
         self.hold('me-0001', 'work-aa')
@@ -2106,6 +2127,13 @@ class Hive(unittest.TestCase):
         with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json'), 'w') as f:
             json.dump([{'name': 'desk-next', 'sessionId': 'next-sid', 'successorOfId': 'me-0001', 'at': time.time()}], f)
         self.assertEqual(self.turn_end(262_000, turn='t3'), '', 'its hand-off is under way')
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'turn-ends.ndjson')) as f:
+            self.assertEqual([json.loads(l)['turn'] for l in f], ['t2'], 'a session not told leaves no line')
+
+    def test_a_desk_at_exactly_250k_is_told(self):
+        self.hold('me-0001', 'work-aa')
+        self.assertEqual(self.turn_end(100_000, flag=249_999), '')
+        self.assertIn('Hand off now', self.turn_end(100_000, turn='t2', flag=250_000))
 
     def test_only_the_holder_of_hires_desk_role_is_told_at_turn_end(self):
         self.assertEqual(self.turn_end(262_000), '', 'no role')
@@ -2118,6 +2146,8 @@ class Hive(unittest.TestCase):
         self.add_log({'at': time.time(), 'dir': 'role', 'from': 'work-aa', 'fromId': 'me-0001', 'area': 'hire',
                       'role': 'desk', 'workspace': os.path.join(self.home, 'hire')})
         self.assertEqual(self.turn_end(262_000, turn='t2', who='peer-0002'), '', 'the role moved on')
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'turn-ends.ndjson')) as f:
+            self.assertEqual([json.loads(l)['sessionId'] for l in f], ['peer-0002'], 'only the one telling is written')
 
     def test_a_successor_must_name_its_skills_in_use_or_none_and_its_header_says_to_reload_them(self):
         self.assertIn('has no `skills in use: …` line',
