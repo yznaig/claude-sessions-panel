@@ -138,6 +138,23 @@ HANDOFF_CHECKS = {           # (workspace, area, role): the check a holder's suc
 LEAD_ROLES = {               # (workspace, area, role): besides a desk role, a holder may start its own as a sub-session
     (os.path.expanduser('~/hire'), 'runner', 'kit-lead'),   # the runner kit's crew (e1125-07; role text e1124-37)
 }
+# A lean start (e1130-84): crew sessions start without the tools and connectors they never use, which every request
+# of the session would otherwise carry. Measured on real `claude --bg` sessions in ~/hire (11-30): 56.1k tokens at
+# the first request as before, 35.1k without LEAN_TOOLS and connectors, 24.4k also without Skill and Agent. Use over
+# 11-20 to 11-30: builders call Skill (blind-review, 115 of 198) and Agent (190 of 198); triage called Skill once and
+# Agent twice in 89; kit leads neither in 25. Deferred tools (SendMessage, Cron, Monitor, TodoWrite) stay: they cost
+# a name until ToolSearch loads them.
+LEAN_TOOLS = ('Artifact', 'ArtifactComments', 'ArtifactData', 'Workflow', 'EnterWorktree', 'ExitWorktree',
+              'AskUserQuestion', 'SendFeedback', 'ScheduleWakeup', 'ReportFindings', 'DesignSync', 'RemoteTrigger')
+LEAN_BARE = LEAN_TOOLS + ('Skill', 'Agent')
+LEAN_START = {               # (workspace, area, role) a session's debrief goes to or that it takes over: by its name
+    (os.path.expanduser('~/hire'), 'runner', 'kit-lead'): (
+        (re.compile(r'kit-lead-'), 'crew-bare', LEAN_BARE),
+        (re.compile(r'runner-triage-'), 'crew-bare', LEAN_BARE),
+        (re.compile(r'runner-builder-'), 'crew', LEAN_TOOLS),
+    ),
+}
+LEAN_MCP = '{"mcpServers":{}}'   # with --strict-mcp-config: no MCP server and no connector
 HANDOFF_CHECK_SECONDS = 60   # it takes about a second; past this it counts as not run
 MERGE_WORD = re.compile(r'\s*(?:merge|hold|open|forge-window)\s*:|\s*hold\s+#\d', re.I)   # what ship.py reads under that area
 STANDING_PATH = os.path.join('docs', 'pass-off', 'sessions', 'standing.md')   # under the workspace: generated from --standing decisions
@@ -1378,10 +1395,14 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                       f"`python3 -I {script} done` when that is finished too. "
                       "You cannot start sub-sessions of your own, except a successor when you run out of room."
                       "\n\n## Brief\n\n")
+        lean, without = lean_start(route, name, kind)   # a crew session starts without what it never uses (e1130-84)
+        if lean:
+            header = header.replace('\n\n## Brief\n\n', '\n' + lean_note(without) + '\n\n## Brief\n\n', 1)
         started = time.time()   # before the launch: a successor can take its role before `claude --bg` returns
         cwd = me.get('cwd') if os.path.isdir(me.get('cwd') or '') else os.getcwd()
         kid = {'name': name, 'parent': parent_name, 'parentId': parent_id, 'unattended': unattended,
-               'at': started, 'cwd': me.get('cwd'), 'route': route, 'successor': successor, 'kind': kind}
+               'at': started, 'cwd': me.get('cwd'), 'route': route, 'successor': successor, 'kind': kind,
+               **({'lean': lean} if lean else {})}
         if state:
             kid.update(state=state, successorOf=my_name, successorOfId=me.get('sessionId'),
                        **({'transcript': before} if before else {}))
@@ -1393,7 +1414,7 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
             kid['token'] = secrets_token()
             kid['pending'] = True   # holds the name while the tab opens, outside the lock
         else:
-            bg_id, said = launch_bg(cwd, name, header + brief)
+            bg_id, said = launch_bg(cwd, name, header + brief, lean_flags(without))
             if not bg_id:
                 return {'action': 'refused', 'reason': said}
             kid['bgId'] = bg_id
@@ -1439,6 +1460,8 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         out['handoffCheck'] = checked   # what the passing check said: its notes and the successor's list
     if kind:
         out['kind'] = kind
+    if lean and where == 'background':
+        out['lean'] = lean   # it started without the tools its kind never uses (LEAN_START)
     if message_as and message_as != name:
         out['messageAs'] = message_as   # the name Claude Code knows the tab by: SendMessage reaches it there
     if note:
@@ -1477,13 +1500,41 @@ def update_child(token, remove=False, **fields):
         save_children(kids)
 
 
-def launch_bg(cwd, name, prompt):
-    """`claude --bg`: returns (its id, None) or (None, why it did not start)."""
+def lean_start(route, name, kind=None):
+    """(label, the tools it starts without) for a session that starts lean, else (None, ()): its route (the role its
+    debrief goes to, or that it takes over) is on LEAN_START and its name opens as one of that role's crew does. A
+    sit-down never starts lean: the user works in it."""
+    key = role_key(route, LEAN_START) if route and kind != 'sit-down' else None
+    return next(((label, tools) for pattern, label, tools in LEAN_START.get(key, ()) if pattern.match(name)),
+                (None, ()))
+
+
+def lean_flags(tools):
+    """The `claude` flags of a lean start, before `--`: each takes one value, so nothing reads the prompt as its."""
+    return ['--disallowedTools', ','.join(tools), '--strict-mcp-config', '--mcp-config', LEAN_MCP] if tools else []
+
+
+def lean_note(tools):
+    """What a lean session is told in its header: what it starts without, and what it does in each one's place."""
+    bare = 'Skill' in tools
+    return ('You start lean (the tools and connectors your kind of session did not use are left out, so each request '
+            f"carries less): without {', '.join(tools)}, MCP servers and connectors. In their place: a worktree by "
+            '`git worktree add` under your job folder; a wait by Monitor or a `Paused` line; a page as a file in the '
+            "area's folder, named in your debrief; a question for the user in your debrief or a `Paused` line."
+            + (' Follow a skill by reading its `SKILL.md` (`.claude/skills/<name>/`), and do a search or a review '
+               'yourself.' if bare else '')
+            + ' SendMessage and the other deferred tools load through ToolSearch as before. If the brief cannot be '
+              'done without one of them, say which in your debrief; do not work around it.')
+
+
+def launch_bg(cwd, name, prompt, flags=()):
+    """`claude --bg`: returns (its id, None) or (None, why it did not start). `flags` go before `--` (a lean start's);
+    Claude Code keeps them as the job's respawn flags, so a respawn and `resume_bg` start it the same way."""
     import subprocess
     try:
         # no stdin: `claude --bg` appends what it reads there to the prompt, and a brief given as `< file` is still
         # readable from the start of the file, so the session got its brief twice
-        p = subprocess.run([CLAUDE, '--bg', '-n', name, '--', prompt], cwd=cwd, stdin=subprocess.DEVNULL,
+        p = subprocess.run([CLAUDE, '--bg', '-n', name, *flags, '--', prompt], cwd=cwd, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, f'claude --bg did not start: {e}'

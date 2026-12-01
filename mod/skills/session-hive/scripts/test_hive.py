@@ -807,7 +807,7 @@ class Hive(unittest.TestCase):
         self.run_hive('role', *self.kit_lead_role(), self_id='peer-0002')
         r = self.spawn('kit-lead-2', '--successor', who='peer-0002', brief='Carry on from the state file.')
         self.assertEqual(r['action'], 'started')
-        header = self.spawns()[0]['argv'][4].split('## Brief')[0]
+        header = self.spawns()[0]['argv'][-1].split('## Brief')[0]   # after `--`: a kit lead starts lean (e1130-84)
         self.assertIn('the successor that work-bb started to take over its kit-lead role for runner', header)
         self.assertIn(f"role --workspace {os.path.join(self.home, 'hire')} --area runner --role kit-lead", header)
         self.assertIn('you owe it no debrief', header)
@@ -830,6 +830,99 @@ class Hive(unittest.TestCase):
         self.assertEqual(owes.returncode, 1)
         self.assertIn("kit-lead-2 is work-bb's successor, so it owes work-bb no debrief", owes.stderr)
         self.assertEqual(self.spawn('late', who='peer-0002')['action'], 'refused', 'the lift went with the role')
+
+    # --- a lean start (e1130-84): the kit's crew starts without the tools and connectors it never uses ---
+
+    LEAN = ['Artifact', 'ArtifactComments', 'ArtifactData', 'Workflow', 'EnterWorktree', 'ExitWorktree',
+            'AskUserQuestion', 'SendFeedback', 'ScheduleWakeup', 'ReportFindings', 'DesignSync', 'RemoteTrigger']
+
+    def lean_spawn(self, name, *flags, **kw):
+        """Spawn `name` from the kit lead (work-bb): (the answer, the launch's argv, its children.json entry)."""
+        self.make_peer_a_child()
+        self.run_hive('role', *self.kit_lead_role(), self_id='peer-0002')
+        r = self.spawn(name, *flags, who='peer-0002', **kw)
+        self.assertEqual(r['action'], 'started', r)
+        return r, self.spawns()[-1]['argv'], [k for k in self.children_file() if k['name'] == name][0]
+
+    def test_the_kit_leads_triage_starts_without_the_unused_tools_skills_agents_and_connectors(self):
+        r, argv, kid = self.lean_spawn('runner-triage-1130a')
+        self.assertEqual(argv[:3], ['--bg', '-n', 'runner-triage-1130a'])
+        self.assertEqual(argv[3:8], ['--disallowedTools', ','.join(self.LEAN + ['Skill', 'Agent']),
+                                     '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'])
+        self.assertEqual(argv[8], '--', 'the prompt is never read as a value of a flag')
+        self.assertEqual(len(argv), 10)
+        header, brief = argv[9].split('## Brief')
+        self.assertTrue(header.startswith('You are **runner-triage-1130a**, an errand sub-session'), 'the brief opening is unchanged')
+        self.assertIn('You start lean', header)
+        self.assertIn('without Artifact, ArtifactComments', header)
+        self.assertIn('Skill, Agent, MCP servers and connectors', header)
+        self.assertIn('Follow a skill by reading its `SKILL.md`', header)
+        self.assertIn('SendMessage and the other deferred tools load through ToolSearch as before', header)
+        self.assertIn('Dig into the delay-notice drafts.', brief)
+        self.assertEqual((r['lean'], kid['lean']), ('crew-bare', 'crew-bare'))
+
+    def test_the_kit_leads_builder_keeps_skills_and_agents(self):
+        r, argv, kid = self.lean_spawn('runner-builder-a240')
+        self.assertEqual(argv[3:9], ['--disallowedTools', ','.join(self.LEAN), '--strict-mcp-config', '--mcp-config',
+                                     '{"mcpServers":{}}', '--'])
+        self.assertNotIn('Skill', argv[4].split(','), 'a builder runs blind-review')
+        self.assertNotIn('Agent', argv[4].split(','))
+        header = argv[9].split('## Brief')[0]
+        self.assertIn('You start lean', header)
+        self.assertNotIn('SKILL.md', header)
+        self.assertEqual((r['lean'], kid['lean']), ('crew', 'crew'))
+
+    def test_the_kit_leads_successor_starts_lean_too(self):
+        r, argv, kid = self.lean_spawn('kit-lead-2', '--successor', brief='Carry on from the state file.')
+        self.assertEqual(argv[3:5], ['--disallowedTools', ','.join(self.LEAN + ['Skill', 'Agent'])])
+        self.assertEqual(argv[5:9], ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--'])
+        header = argv[9].split('## Brief')[0]
+        self.assertTrue(header.startswith('You are **kit-lead-2**, the successor that work-bb started'))
+        self.assertIn('You start lean', header)
+        self.assertEqual(kid['lean'], 'crew-bare')
+
+    def test_every_other_session_starts_as_before(self):
+        plain = lambda name: ['--bg', '-n', name, '--']
+        r, argv, kid = self.lean_spawn('helper')                      # the kit lead's, but no crew name
+        self.assertEqual((argv[:4], len(argv)), (plain('helper'), 5))
+        self.assertNotIn('lean', r)
+        self.assertNotIn('lean', kid)
+        self.assertNotIn('You start lean', argv[4])
+        r = self.spawn('runner-triage-x', '--kind', 'sit-down', who='peer-0002')   # the user works in a sit-down
+        self.assertEqual(r['action'], 'started', r)
+        argv = self.spawns()[-1]['argv']
+        self.assertEqual((argv[:4], len(argv)), (plain('runner-triage-x'), 5))
+        self.assertNotIn('lean', r)
+        r = self.spawn('runner-triage-9')                             # a crew name from a session with no lead role
+        argv = self.spawns()[-1]['argv']
+        self.assertEqual((argv[:4], len(argv)), (plain('runner-triage-9'), 5))
+        self.assertNotIn('You start lean', argv[4])
+
+    def test_a_desks_sub_session_with_a_crew_name_starts_as_before(self):
+        self.make_peer_a_child()
+        self.run_hive('role', *self.DESK_ROLE, self_id='peer-0002')
+        self.assertEqual(self.spawn('runner-builder-a1', who='peer-0002')['action'], 'started')
+        argv = self.spawns()[-1]['argv']
+        self.assertEqual((argv[:4], len(argv)), (['--bg', '-n', 'runner-builder-a1', '--'], 5))
+
+    def test_a_kit_lead_role_in_another_workspace_starts_no_lean_crew(self):
+        self.make_peer_a_child()
+        self.run_hive('role', *self.DESK_ROLE, self_id='peer-0002')     # may start its own; holds another kit-lead too
+        self.run_hive('role', *self.kit_lead_role(workspace='/work/repo'), self_id='peer-0002')
+        self.assertEqual(self.spawn('runner-triage-2', who='peer-0002')['action'], 'started')
+        self.assertEqual(len(self.spawns()[-1]['argv']), 5)
+
+    def test_a_builder_that_ran_out_of_room_hands_its_lean_start_to_its_stand_in(self):
+        r, argv, kid = self.lean_spawn('runner-builder-a240')
+        p = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.register(p.pid, 'kid-0005', 'runner-builder-a240', '/work/repo')
+        r = self.spawn('runner-builder-a240b', '--successor', who='kid-0005', brief='Finish the landing.')
+        self.assertEqual(r['action'], 'started', r)
+        argv = self.spawns()[-1]['argv']
+        self.assertEqual(argv[3:5], ['--disallowedTools', ','.join(self.LEAN)])
+        self.assertIn("to carry on runner-builder-a240's brief, which ran out of room", argv[-1])
+        self.assertEqual(r['lean'], 'crew')
 
     def test_a_desk_role_handed_on_takes_the_lift_with_it(self):
         self.make_peer_a_child()
@@ -2341,6 +2434,22 @@ class Asleep(unittest.TestCase):
         self.assertTrue(prompt.endswith('Debrief from sub-session kid: landed, 12 tests pass'))
         woke = [r for r in self.log() if r.get('dir') == 'woke']
         self.assertEqual((woke[0]['to'], woke[0]['toId'], woke[0]['job']), ('desk-34', sid, 'abcd1234'))
+
+    def test_a_lean_session_is_woken_with_the_flags_it_started_with(self):
+        sid = self.job('runner-builder-a240', 'beef0001')
+        path = os.path.join(self.home, '.claude', 'jobs', 'beef0001', 'state.json')
+        with open(path) as f:
+            st = json.load(f)
+        lean = ['--disallowedTools', 'Artifact,Workflow', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']
+        st['respawnFlags'] = ['-n', 'runner-builder-a240', *lean, '--model', 'opus']   # as Claude Code records a lean start
+        with open(path, 'w') as f:
+            json.dump(st, f)
+        self.assertEqual(self.wake('runner-builder-a240', usage=20)['action'], 'woke')
+        argv = self.spawns()[-1]['argv']
+        self.assertEqual(argv[:3], ['--bg', '--resume', sid])
+        self.assertEqual(argv[3:14], ['-n', 'runner-builder-a240', *lean, '--model', 'opus', '--permission-mode', 'auto'])
+        self.assertEqual(argv[14], '--', 'the prompt is never read as a value of a flag')
+        self.assertEqual(len(argv), 16)
 
     def test_a_woken_session_is_told_to_take_its_role_again_and_reads_the_notes_that_waited(self):
         sid = self.job('desk-34', 'd8dd355a')
