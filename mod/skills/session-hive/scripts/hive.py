@@ -1481,7 +1481,9 @@ def launch_bg(cwd, name, prompt):
     """`claude --bg`: returns (its id, None) or (None, why it did not start)."""
     import subprocess
     try:
-        p = subprocess.run([CLAUDE, '--bg', '-n', name, '--', prompt], cwd=cwd,
+        # no stdin: `claude --bg` appends what it reads there to the prompt, and a brief given as `< file` is still
+        # readable from the start of the file, so the session got its brief twice
+        p = subprocess.run([CLAUDE, '--bg', '-n', name, '--', prompt], cwd=cwd, stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, f'claude --bg did not start: {e}'
@@ -2400,6 +2402,15 @@ def side_findings(report):
     return flags, [l for l in section if l.strip()]
 
 
+def queued_text(rec):
+    """The words the user typed while the session was busy: Claude Code keeps those in an attachment row, never as a
+    user turn of their own. None for anything else (a peer's message and a task notification queue the same way)."""
+    q = rec.get('attachment') or {}
+    if rec.get('type') != 'attachment' or q.get('type') != 'queued_command' or (q.get('origin') or {}).get('kind') != 'human':
+        return None
+    return human_text({'message': {'content': q.get('prompt')}})
+
+
 def cmd_reread(a):
     """Print the user's typed turns, whole, from a session's transcript, then the side findings of every subagent
     report it received. The first brief a spawn gave it is not the user's and is left out (named)."""
@@ -2416,8 +2427,10 @@ def cmd_reread(a):
     for r in rows:
         if r.get('type') == 'user' and (r.get('origin') or {}).get('kind') == 'human':
             t = human_text(r)
-            if t:
-                turns.append((r.get('timestamp') or '', t))
+        else:
+            t = queued_text(r)
+        if t:
+            turns.append((r.get('timestamp') or '', t))
     brief = turns[0] if turns and BRIEF_OPENING.match(turns[0][1]) else None
     typed = turns[1:] if brief else turns
     out = [f"# The user's own turns in {os.path.basename(path)}: {len(typed)}"

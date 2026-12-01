@@ -1,5 +1,8 @@
 # Changelog
 
+## session-trail 0.24.2 (companion mod) — 2026-11-30
+**Two hand-off faults** (HIRE handoff retro 11-30). A brief given to `spawn` as `< file` reached the new session twice: `claude --bg` inherited the file as its stdin and read it again (431 of 431 such spawns, none of 71 piped ones), so `launch_bg` now gives it no stdin, as the resume path already did. `reread` printed only user turns, and what the user types while a session is busy is kept as a `queued_command` attachment, so 19 such messages in 10 days never reached a successor, a "going to bed" order among them; they print now, in order. 207 script tests.
+
 ## session-trail 0.24.1 (companion mod) — 2026-11-30
 **Blind review of 0.23.0 to 0.24.0.** A crew that cannot be read never stops a wake, a spawn or a delivery; `spawn` names the crew only to a lead; a timer whose prompt is a slash command carries the crew line too; an error row with no usage no longer hides a session's real context size. `decide` reads contractions ("let's go with your recs", "I’ll go with…") as the agreement they are, and no longer refuses words that can name an option ("go with the right", "my suggestion"). 205 script tests, 45 hook tests.
 

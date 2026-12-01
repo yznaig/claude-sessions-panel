@@ -50,7 +50,8 @@ class Hive(unittest.TestCase):
                     '    if s == "sleep": time.sleep(5)\n'
                     '    print(json.dumps({"is_error": False, "structured_output": json.loads(s)}))\n'
                     '    sys.exit(0)\n'
-                    f'open({self.spawned!r}, "a").write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd()}}) + "\\n")\n'
+                    f'open({self.spawned!r}, "a").write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd(), '
+                    '"stdin": os.path.realpath("/proc/self/fd/0")}) +"\\n")\n'
                     'if "-n" in sys.argv: print("backgrounded · abcd1234 · " + sys.argv[sys.argv.index("-n") + 1])\n')
         os.chmod(path, 0o755)
         return path
@@ -2182,6 +2183,32 @@ class Hive(unittest.TestCase):
         self.assertNotIn('Group one checked', out)
         self.assertNotIn('Prerequisites: none', out)
         self.assertNotIn('Nothing was edited', out)
+
+    def test_reread_prints_what_the_user_typed_while_the_session_was_busy(self):
+        def queued(prompt, kind):
+            return {'type': 'attachment', 'timestamp': '2026-11-20T21:52:00Z', 'attachment': {
+                'type': 'queued_command', 'commandMode': 'prompt', 'prompt': prompt, 'origin': {'kind': kind}}}
+        rows = self.digest_rows()
+        rows[2:2] = [queued('going to bed, keep it moving', 'human'), queued('Debrief from sub-session x', 'peer'),
+                     queued([{'type': 'text', 'text': 'and drop item 4'}], 'human'),
+                     queued('a watch ended', 'task-notification')]
+        out = self.run_hive('reread', '--transcript', self.write_transcript('old-0000', rows))
+        self.assertIn(': 4 (the opening brief', out)
+        self.assertLess(out.index('take a pause'), out.index('going to bed, keep it moving'))
+        self.assertLess(out.index('and drop item 4'), out.index('continue. I am here now'))
+        self.assertNotIn('Debrief from sub-session x', out)
+        self.assertNotIn('a watch ended', out)
+
+    def test_a_brief_given_as_a_file_is_not_left_on_the_new_sessions_stdin(self):
+        brief =os.path.join(self.home, 'brief.md')
+        with open(brief, 'w') as f:
+            f.write('Check the release notes.')
+        env = dict(os.environ, HOME=self.home, HIVE_CLAUDE=self.fake_claude())
+        with open(brief) as f:
+            p = subprocess.run([sys.executable, '-I', HIVE, '--self', 'me-0001', 'spawn', '--kind', 'errand',
+                                '--name', 'notes'], stdin=f, capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.spawns()[0]['stdin'], '/dev/null', p.stdout)
 
     def test_reread_needs_a_transcript(self):
         p = self.run_hive('reread', ok=False, full=True)
