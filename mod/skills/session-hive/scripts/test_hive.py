@@ -2056,6 +2056,69 @@ class Hive(unittest.TestCase):
         self.assertIn('past the 250k mark', self.at_tokens(255_000, '--take'))
         self.assertIn('past the 250k mark', self.at_tokens(256_000, '--take'), 'each prompt past 250k')
 
+    def turn_end(self, tokens, turn='t1', who='me-0001', flag=None):
+        """What `turn-end` prints for a session whose transcript stands at `tokens` (or that the hook says is at `flag`)."""
+        self.transcript(who, '/work/repo', [{'type': 'assistant', 'message': {'usage': {
+            'input_tokens': 10, 'cache_read_input_tokens': tokens}}}])
+        return self.run_hive('turn-end', '--turn', turn, *(['--tokens', str(flag)] if flag else []), self_id=who).strip()
+
+    def hold(self, who, name, role='desk', area='hire', workspace=None):
+        self.add_log({'at': time.time() - 60, 'dir': 'role', 'from': name, 'fromId': who, 'area': area, 'role': role,
+                      'workspace': workspace or os.path.join(self.home, 'hire')})
+
+    def test_hires_desk_past_250k_is_told_at_turn_end_to_hand_off_now_with_the_exception_named(self):
+        self.hold('me-0001', 'work-aa')
+        said = self.turn_end(262_000)
+        self.assertTrue(said.startswith('[session hive] This turn is ending at 262k of context, past the 250k mark'), said)
+        self.assertIn('holds the desk role for hire with no successor started', said)
+        self.assertIn("Hand off now, before the turn ends: don't wait for the user's reply", said)
+        self.assertIn('The one exception: the user is at the keyboard and one word from them answers your question', said)
+        self.assertIn('`spawn --successor --state <file> --name <name>`', said)
+        self.assertIn('docs/pass-off/sessions/session-rules.md, The Desk (e1130-88)', said)
+        self.assertNotIn('last typed here', said, 'no prompt of the user on record')
+
+    def test_the_turn_end_telling_says_how_long_ago_the_user_typed_here(self):
+        self.hold('me-0001', 'work-aa')
+        cursors = os.path.join(self.home, '.claude', 'session-hive', 'cursors')
+        os.makedirs(cursors)
+        with open(os.path.join(cursors, 'me-0001.json'), 'w') as f:
+            json.dump({'offset': 0, 'at': time.time() - 190}, f)
+        self.assertIn('answers your question (they last typed here 3 min ago); then end the turn', self.turn_end(262_000))
+
+    def test_a_session_told_at_turn_end_is_not_told_again_in_that_turn_and_is_in_the_next(self):
+        self.hold('me-0001', 'work-aa')
+        self.assertIn('Hand off now', self.turn_end(262_000, turn='t1'))
+        self.assertEqual(self.turn_end(263_000, turn='t1'), '', 'the same turn, sent back once already')
+        self.assertEqual(self.turn_end(264_000, turn='t1'), '')
+        self.assertIn('Hand off now', self.turn_end(265_000, turn='t2'), 'once per turn: the next one too')
+        self.assertEqual(self.turn_end(265_000, turn='t2'), '')
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'turn-ends.ndjson')) as f:
+            told = [json.loads(l) for l in f]
+        self.assertEqual([(t['sessionId'], t['turn'], t['tokens']) for t in told],
+                         [('me-0001', 't1', 262_010), ('me-0001', 't2', 265_010)])
+
+    def test_a_desk_under_250k_or_with_its_successor_started_is_not_told_at_turn_end(self):
+        self.hold('me-0001', 'work-aa')
+        self.assertEqual(self.turn_end(249_000), '')
+        self.assertEqual(self.turn_end(300_000, flag=249_000), '', "the hook's figure is the one read")
+        self.assertIn('ending at 251k', self.turn_end(100_000, turn='t2', flag=251_000))
+        os.makedirs(os.path.join(self.home, '.claude', 'session-hive'), exist_ok=True)
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json'), 'w') as f:
+            json.dump([{'name': 'desk-next', 'sessionId': 'next-sid', 'successorOfId': 'me-0001', 'at': time.time()}], f)
+        self.assertEqual(self.turn_end(262_000, turn='t3'), '', 'its hand-off is under way')
+
+    def test_only_the_holder_of_hires_desk_role_is_told_at_turn_end(self):
+        self.assertEqual(self.turn_end(262_000), '', 'no role')
+        self.hold('me-0001', 'work-aa', role='kit-lead', area='runner')
+        self.hold('me-0001', 'work-aa', workspace='/work/repo')
+        self.assertEqual(self.turn_end(262_000), '', "HIRE's kit lead, and another workspace's Desk")
+        self.hold('peer-0002', 'work-bb')
+        self.assertEqual(self.turn_end(262_000), '', 'another session holds the role')
+        self.assertIn('Hand off now', self.turn_end(262_000, who='peer-0002'))
+        self.add_log({'at': time.time(), 'dir': 'role', 'from': 'work-aa', 'fromId': 'me-0001', 'area': 'hire',
+                      'role': 'desk', 'workspace': os.path.join(self.home, 'hire')})
+        self.assertEqual(self.turn_end(262_000, turn='t2', who='peer-0002'), '', 'the role moved on')
+
     def test_a_successor_must_name_its_skills_in_use_or_none_and_its_header_says_to_reload_them(self):
         self.assertIn('has no `skills in use: …` line',
                       self.spawn('next', '--successor', '--state', self.state('# S\n## How we work\n- x\n', name='a.md'))['reason'])

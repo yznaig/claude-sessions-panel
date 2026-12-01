@@ -452,3 +452,71 @@ test('a background command, a commit, a PR and a Monitor or Agent are new work; 
   expect(works).toEqual(['a background command: Run the tests', 'git -C /work/repo commit', 'gh pr create', 'a background Monitor', 'a background Agent'])
   expect(w.edits).toEqual(['Bash', 'Bash', 'Bash', 'Bash', 'Monitor', 'Agent'])
 })
+
+// A turn's end (e1130-88): hive.py `turn-end` words what sends a Desk past 250k back to hand off; the hook asks
+// once per Stop that was not already sent back, with the turn's id and the context size.
+const TOLD = '[session hive] This turn is ending at 262k of context, past the 250k mark: hand off now'
+
+async function startTurn($: any, on: any, turnId: string): Promise<void> {
+  on('turn.start', (_: unknown, e: { turnId: string }) => ({ turnId: e.turnId }))
+  await $.turn.start({ turnId, text: 'go' } as any)
+}
+
+test("a turn's end asks hive.py with the turn and the context size, and what it prints sends the session back", async ($, on) => {
+  const w = world(on, argv => ({ stdout: sub(argv) === 'turn-end' ? TOLD + '\n' : '' }))
+  w.tokens = 262000
+  on('classic.Stop', () => ({}))
+  await startTurn($, on, 't7')
+  const r = await $.classic.Stop({ stop_hook_active: false } as any)
+  expect(r.block).toBe(TOLD)
+  const asked = w.calls.filter(c => sub(c.argv) === 'turn-end')
+  expect(asked.length).toBe(1)
+  expect(asked[0]!.argv.join(' ')).toContain('turn-end --turn t7 --tokens 262000')
+})
+
+test("a turn's end hive.py has nothing to say about ends as it would have", async ($, on) => {
+  const w = world(on, () => ({ stdout: '' }))
+  on('classic.Stop', () => ({}))
+  await startTurn($, on, 't1')
+  const r = await $.classic.Stop({ stop_hook_active: false } as any)
+  expect(r.block).toBeUndefined()
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['turn-end'])
+})
+
+test('a Stop that was already sent back is not asked about again, so a session that was told cannot loop', async ($, on) => {
+  const w = world(on, () => ({ stdout: TOLD }))
+  on('classic.Stop', () => ({}))
+  await startTurn($, on, 't1')
+  const r = await $.classic.Stop({ stop_hook_active: true } as any)
+  expect(r.block).toBeUndefined()
+  expect(w.calls).toEqual([])
+})
+
+test("another hook's block keeps its words, with the hand-off beneath; a Stop that ends the session is left alone", async ($, on) => {
+  const w = world(on, () => ({ stdout: TOLD }))
+  let beneath: Record<string, unknown> = { block: 'Capture the insight first.' }
+  on('classic.Stop', () => beneath)
+  await startTurn($, on, 't1')
+  expect((await $.classic.Stop({ stop_hook_active: false } as any)).block).toBe('Capture the insight first.\n\n' + TOLD)
+  beneath = { preventContinuation: true, stopReason: 'done' }
+  const r = await $.classic.Stop({ stop_hook_active: false } as any)
+  expect(r.block).toBeUndefined()
+  expect(w.calls.length).toBe(1)
+})
+
+test("a turn's end with no turn seen (the module reloaded mid-turn), a failed check, or a headless run ends the turn", async ($, on) => {
+  const w = world(on, () => ({ exitCode: 1 }))
+  on('classic.Stop', () => ({}))
+  on('turn.start', (_: unknown, e: { turnId: string }) => ({ turnId: e.turnId }))
+  on('env.get', (_: unknown, e: { name?: string; key?: string }) => ({ value: (e.name ?? e.key) === 'CLAUDE_CODE_ENTRYPOINT' ? 'sdk-cli' : '/home/me' }))
+  on('session.surfaces', () => ({ value: [] }))
+  on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
+  expect((await $.classic.Stop({ stop_hook_active: false } as any)).block).toBeUndefined()
+  expect(w.calls).toEqual([])
+  await $.turn.start({ turnId: 't1', text: 'go' } as any)
+  expect((await $.classic.Stop({ stop_hook_active: false } as any)).block).toBeUndefined()
+  expect(w.calls.length).toBe(1)
+  await $.session.start({ cwd: '/work/repo', surface: null, isInteractive: false })
+  expect((await $.classic.Stop({ stop_hook_active: false } as any)).block).toBeUndefined()
+  expect(w.calls.length).toBe(1)
+})

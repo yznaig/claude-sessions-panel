@@ -39,6 +39,7 @@ async function vscodeShows($: EngineInterface): Promise<boolean> {
 
 let busy = false
 let headless = false
+let turn = ''   // the main loop's running turn: what "once per turn" at its end is counted by
 
 async function hive($: EngineInterface, args: string[], stdin = ''): Promise<string> {
   const script = `${$.plugin.root}/skills/session-hive/scripts/hive.py`
@@ -183,9 +184,30 @@ export const register: Register = on => {
   })
 
   on('turn.start', async ($, e, next) => {
-    if (!e.agentId) busy = true
+    if (!e.agentId) {
+      busy = true
+      turn = e.turnId
+    }
     return next(e)
   })
+
+  // A turn's end: the holder of HIRE's desk role past 250k with no successor started is sent back once to hand
+  // off (hive.py `turn-end` decides and words it; e1130-88). A Stop that was already sent back, by this or any
+  // other hook, is left alone, and hive.py answers once per turn, so a session that was told is never told in a
+  // loop. A failed check lets the turn end.
+  on('classic.Stop', async ($, e, next) => {
+    const r = await next(e)
+    if (headless || e.stop_hook_active || !turn || r.preventContinuation) return r
+    try {
+      const u = await measures($)
+      const tokens = u.includes('--tokens') ? ['--tokens', u[u.indexOf('--tokens') + 1]!] : []
+      const text = (await hive($, ['turn-end', '--turn', turn, ...tokens])).trim()
+      if (text) return { ...r, block: r.block ? `${r.block}\n\n${text}` : text }
+    } catch (err) {
+      $.ui.log(`session hive: the turn's end not checked (${err})`, { to: 'debug' })
+    }
+    return r
+  }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
     if (!e.agentId) busy = false

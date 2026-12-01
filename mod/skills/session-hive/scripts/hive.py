@@ -44,7 +44,10 @@
   note   TEXT                     one line of fact for other sessions' folds, in place of an FYI message
   crew                            for a lead (a desk role or HIRE's kit lead): its live crew sessions past the hand-off
                                   ceiling; prints nothing when there is none (also in receive, since, wake, spawn)
-  redirect --to NAME|ADDR         for a message about to be sent (text on stdin): when NAME handed a role to a live
+  turn-end --turn ID [--tokens N] for the Stop hook, at each turn's end: what sends the holder of HIRE's desk role
+                                  (TURN_END_HANDOFF) back to hand off when the turn ends past 250k with no successor
+                                  started, naming the rule's exception; nothing otherwise, and once per turn
+  redirect --to NAME|ADDR        for a message about to be sent (text on stdin): when NAME handed a role to a live
                                   session, prints {"action": "redirect", "to", "text"} so it reaches the holder; else keep
   reread [--transcript FILE]      the user's typed turns and each subagent report's side findings from a session's
                                   transcript (a successor's spawn record names its predecessor's): its first step
@@ -154,7 +157,11 @@ LEAN_START = {               # (workspace, area, role) a session's debrief goes 
         (re.compile(r'runner-builder-'), 'crew', LEAN_TOOLS),
     ),
 }
-LEAN_MCP = '{"mcpServers":{}}'   # with --strict-mcp-config: no MCP server and no connector
+TURN_END_HANDOFF = {         # (workspace, area, role): its holder is told to hand off as a turn ends past HANDOFF_TOKENS (e1130-88)
+    (os.path.expanduser('~/hire'), 'hire', 'desk'): 'docs/pass-off/sessions/session-rules.md, The Desk (e1130-88)',
+}
+TURN_ENDS = os.path.join(HIVE, 'turn-ends.ndjson')   # one line per telling: the session, the turn, its context size
+LEAN_MCP ='{"mcpServers":{}}'   # with --strict-mcp-config: no MCP server and no connector
 HANDOFF_CHECK_SECONDS = 60   # it takes about a second; past this it counts as not run
 MERGE_WORD = re.compile(r'\s*(?:merge|hold|open|forge-window)\s*:|\s*hold\s+#\d', re.I)   # what ship.py reads under that area
 STANDING_PATH = os.path.join('docs', 'pass-off', 'sessions', 'standing.md')   # under the workspace: generated from --standing decisions
@@ -1177,6 +1184,46 @@ def cmd_crew(a):
     block = crew_block(me['sessionId']) if me.get('sessionId') else None
     if block:
         print(block)
+    return 0
+
+
+def turn_end_text(tokens, role, rule, typed):
+    """What a role holder on TURN_END_HANDOFF reads as its turn ends past HANDOFF_TOKENS with no successor started.
+    `typed`: seconds since the user last typed a prompt here, when known: what "at the keyboard" is judged by."""
+    last = f' (they last typed here {ago(typed)} ago)' if typed is not None else ''
+    return (f"[session hive] This turn is ending at {kilo(tokens)} of context, past the {kilo(HANDOFF_TOKENS)} mark, "
+            f"and this session holds the {role.get('role')} role for {role.get('area')} with no successor started. "
+            "Hand off now, before the turn ends: don't wait for the user's reply. The one exception: the user is at "
+            f"the keyboard and one word from them answers your question{last}; then end the turn as you were. To "
+            "hand off: commit, write the state file, `spawn --successor --state <file> --name <name>`, and tell the "
+            f"user in one line. The rule: {rule}. Said once per turn.")
+
+
+def cmd_turn_end(a):
+    """For the Stop hook, at each turn's end: prints what sends a role holder on TURN_END_HANDOFF back to hand off
+    (past HANDOFF_TOKENS, no successor started), else nothing. Nothing a second time for one turn: the telling is
+    written down first, so a session that was told is never sent back again by it."""
+    me = find_self(registry(), a.self) or {}
+    sid = me.get('sessionId')
+    if not sid or not a.turn:
+        return 0
+    tokens = a.tokens or context_tokens(transcript_of(sid))
+    if not tokens or tokens < HANDOFF_TOKENS:
+        return 0
+    role = next((r for r in roles_of(sid) if role_key(r, TURN_END_HANDOFF)), None)
+    if not role or any(k.get('successorOfId') == sid for k in children()):
+        return 0
+    if any(t.get('sessionId') == sid and t.get('turn') == a.turn for t in read_lines(TURN_ENDS)):
+        return 0
+    now = time.time()
+    try:
+        with open(cursor_path(sid)) as f:
+            at = json.load(f).get('at')
+        typed = max(0, now - at) if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+    except (OSError, ValueError, AttributeError):
+        typed = None
+    append(TURN_ENDS, {'at': now, 'sessionId': sid, 'name': me.get('name'), 'turn': a.turn, 'tokens': tokens})
+    print(turn_end_text(tokens, role, TURN_END_HANDOFF[role_key(role, TURN_END_HANDOFF)], typed))
     return 0
 
 
@@ -2881,11 +2928,12 @@ def main():
         p = sub.add_parser(name); p.add_argument('--workspace', required=True); p.add_argument('--area', required=True)
         p.add_argument('--role', required=True)
     sub.add_parser('debrief'); sub.add_parser('crew')
+    p = sub.add_parser('turn-end'); p.add_argument('--turn', required=True); p.add_argument('--tokens', type=int)
     p = sub.add_parser('note'); p.add_argument('text', nargs='+')
     p = sub.add_parser('since'); p.add_argument('--cwd'); p.add_argument('--take', action='store_true')
     a = ap.parse_args()
     return {'peers': cmd_peers, 'receive': cmd_receive, 'held': cmd_held, 'sent': cmd_sent, 'claim': cmd_claim,
-            'spawn': cmd_spawn, 'pickup': cmd_pickup, 'resumed': cmd_resumed, 'log': cmd_log, 'decide': cmd_decide, 'role': cmd_role, 'who': cmd_who, 'debrief': cmd_debrief, 'crew': cmd_crew,
+            'spawn': cmd_spawn, 'pickup': cmd_pickup, 'resumed': cmd_resumed, 'log': cmd_log, 'decide': cmd_decide, 'role': cmd_role, 'who': cmd_who, 'debrief': cmd_debrief, 'crew': cmd_crew, 'turn-end': cmd_turn_end,
             'check': cmd_check, 'redirect': cmd_redirect, 'wake': cmd_wake, 'reread': cmd_reread, 'done': cmd_done, 'work': cmd_work, 'close': cmd_close, 'note': cmd_note, 'since': cmd_since}[a.cmd](a)
 
 
