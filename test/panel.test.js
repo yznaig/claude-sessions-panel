@@ -305,6 +305,20 @@ withHarness('a kit crew session (builder, triage, kit lead) leaves no row in Rem
   same(h.state.rows.filter(r => r.dismissed).map(r => r.id).sort(), [t.id, k.id, m.id].sort(), 'an empty list cuts none');
 });
 
+withHarness('right-click X: remove every ready-to-close crew session at once; one that took up work again, or not crew, stays', async h => {
+  const names = { b: 'runner-builder-a1', t: 'runner-triage-1202a', k: 'kit-lead-40', w: 'runner-builder-a2', m: 'merges-deploys-1202' };
+  const s = Object.fromEntries(Object.entries(names).map(([n, regName]) => [n, h.session(n, { regName })]));
+  h.start();
+  for (const n of ['b', 't', 'k', 'w', 'm']) h.hiveMark(n, 'done', { how: 'final debrief' });
+  h.step();
+  for (const n of ['b', 't', 'k', 'w', 'm']) eq(h.row(n).attention, 'closable', n);
+  eq(h.row('b').crew, true); eq(h.row('m').crew, false);
+  s.w.set('busy'); // picked up new work since the panel drew its menu
+  await h.send({ type: 'dismissCrew', ids: ['b', 't', 'k', 'w', 'm'].map(n => s[n].id) });
+  same(h.order().sort(), ['m', 'w'], 'the three cut, the busy builder and the ordinary session stay');
+  eq(h.row('b'), undefined, 'not in Removed either');
+});
+
 withHarness('Removed clears after the configured hours', async h => {
   h.config.removedClearHours = 1;
   const a = h.session('a');

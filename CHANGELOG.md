@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.36.0 — 2026-12-02
+**Clear the crew in one go** (asked for by Aaron, 12-02). Ready-to-close builders, triage and kit leads stay piled up as a picture of the night's work; right-click any ✕ and pick **Remove all N ready-to-close builders, triage and kit leads** to remove and stop them together. The panel sends the ones on the tab it shows; the extension checks each again and leaves any that took up new work since. Rows now say whether they are crew (`crew`, from `claudeSessions.noRemovedList`).
+
+**The X can't hit the wrong session** (asked for by Aaron, 12-02). The list redraws whenever a session changes, so a row could slide under the pointer just as you clicked its neighbour's ✕. Now the list holds still while the pointer is on a ✕ or ↩, and the held update lands the moment it leaves. A removed row fades where it stands and ignores a second click; the list closes up once you move off, so a double click can't take the next row too. Any pointer move off an X, or the panel losing focus, ends the hold. Checked in a headless browser against the real `panel.js`: a row turning ready at the top while aiming leaves the list as it was, the click removes the aimed session, the second click sends nothing, the list redraws on leaving. 156 tests.
+
 ## 0.35.0 — 2026-12-01
 **A kit's builders, triage and kit leads leave no row in Removed** (asked for by Aaron, 12-01). These start many times a day, so Removed filled with them and the sessions worth finding again were hard to spot. Now a session whose registry name or title starts with `runner-builder-`, `runner-triage-` or `kit-lead-` (case ignored) is cut from the panel when you remove it or when it closes itself; any already in Removed go at the next refresh. New activity in one still brings it back, as for any removed session. The list is the new setting `claudeSessions.noRemovedList`; an empty list cuts none. 155 tests.
 

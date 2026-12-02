@@ -737,12 +737,12 @@ class SessionList {
       if (!shown(f.entry.cwd)) continue;
       rows.push(this.offlineRow(f.entry, false, marks));
     }
-    // Sessions started many times a day (a kit's builders, triage, kit leads) leave no row in Removed:
-    // removing one cuts it from the panel. New activity still brings it back.
+    // Sessions started many times a day (a kit's builders, triage, kit leads: the crew) leave no row in
+    // Removed: removing one cuts it from the panel. New activity still brings it back.
     const starts = this.noRemovedList();
     const cut = (Array.isArray(starts) ? starts : NO_REMOVED_LIST).map(s => String(s).toLowerCase()).filter(Boolean);
-    const gone = x => x.dismissed && [x.handle, x.name].some(n => n && cut.some(s => n.toLowerCase().startsWith(s)));
-    for (let i = rows.length - 1; i >= 0; i--) if (gone(rows[i])) rows.splice(i, 1);
+    for (const x of rows) x.crew = [x.handle, x.name].some(n => n && cut.some(s => n.toLowerCase().startsWith(s)));
+    for (let i = rows.length - 1; i >= 0; i--) if (rows[i].dismissed && rows[i].crew) rows.splice(i, 1);
     const rank = x => (x.attention === 'waiting' ? 0 : x.attention === 'ready' ? 1 : x.attention === 'relayed' ? 1.5 : x.attention === 'closable' ? 1.75 : x.status === 'busy' || x.status === 'watching' ? 2 : x.closed ? 4 : 3);
     // Ready sessions queue in the order they became ready, the first one on top.
     const readyAt = x => (x.attention === 'ready' ? this.readyAt.get(x.id) || x.since : 0);

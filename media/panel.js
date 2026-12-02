@@ -163,6 +163,31 @@
     items.push('-', { label: removeLabel(r), run: () => post({ type: 'dismiss', id: r.id }) });
     openMenu(x, y, items);
   }
+  // Ready-to-close crew sessions on this tab: a kit's builders, triage and kit leads whose final
+  // debrief is in. They pile up overnight; right-click any X to clear them in one go.
+  const crewToClose = () => (state ? state.rows.filter(r => r.crew && r.attention === 'closable' && !r.dismissed && (r.folder || '') === state.viewFolder) : []);
+  function xMenu(r, x, y) {
+    const crew = crewToClose();
+    const items = [{ label: removeLabel(r), run: () => post({ type: 'dismiss', id: r.id }) }];
+    if (crew.length) items.push('-', { label: `Remove all ${crew.length} ready-to-close builders, triage and kit leads`, run: () => post({ type: 'dismissCrew', ids: crew.map(c => c.id) }) });
+    openMenu(x, y, items);
+  }
+
+  // ---- aiming at an X: the list holds still ----
+  // While the pointer is on a row's ✕ or ↩, updates wait, so the row can't slide out from under the
+  // click and take another session's place; they land the moment the pointer leaves. A clicked row
+  // fades where it is and closes up only once you move off, so a second click can't hit the next one.
+  let aim = null; // { id, gone }
+  let held = false;
+  function aimAt(id) { aim = { id, gone: false }; }
+  function release() {
+    aim = null;
+    if (held) { held = false; render(); }
+  }
+  window.addEventListener('blur', release);
+  // A safety net: any move that isn't over an X ends the aim, even if its mouseleave was missed.
+  document.addEventListener('mousemove', ev => { if (aim && !(ev.target.closest && ev.target.closest('.row .x'))) release(); });
+
   function folderMenu(f, x, y) {
     openMenu(x, y, [
       { label: 'Rename…', run: () => post({ type: 'renameFolder', folder: f }) },
@@ -260,8 +285,17 @@
       d.addEventListener('dragstart', ev => { ev.dataTransfer.setData(DRAG_TYPE, r.id); ev.dataTransfer.effectAllowed = 'move'; closeMenu(); });
     }
     const x = el('button', 'x', r.dismissed ? '↩' : '✕');
-    x.title = r.dismissed ? 'Bring back' : removeLabel(r);
-    x.addEventListener('click', ev => { ev.stopPropagation(); post({ type: r.dismissed ? 'restore' : 'dismiss', id: r.id }); });
+    x.title = r.dismissed ? 'Bring back' : removeLabel(r) + (crewToClose().length ? '\nRight-click: remove every ready-to-close builder, triage and kit lead' : '');
+    if (aim && aim.gone && aim.id === r.id) d.classList.add('leaving');
+    x.addEventListener('mouseenter', () => aimAt(r.id));
+    x.addEventListener('mouseleave', release);
+    x.addEventListener('click', ev => {
+      ev.stopPropagation();
+      if (d.classList.contains('leaving')) return; // already on its way out
+      if (!r.dismissed) { d.classList.add('leaving'); if (aim && aim.id === r.id) aim.gone = true; }
+      post({ type: r.dismissed ? 'restore' : 'dismiss', id: r.id });
+    });
+    if (!r.dismissed) x.addEventListener('contextmenu', ev => { ev.preventDefault(); ev.stopPropagation(); xMenu(r, ev.clientX, ev.clientY); });
     d.appendChild(x);
     // Under the name: what it was asked and where it stands (written by a small model after each
     // turn), then your note. Each is a line as wide as the row; the row grows to hold them.
@@ -357,6 +391,8 @@
 
   function render() {
     if (!state) return;
+    if (search.open) aim = null;
+    if (aim) { held = true; return; } // aiming at an X: hold still until the pointer leaves
     const live = state.rows.filter(r => !r.dismissed);
     const gone = state.rows.filter(r => r.dismissed);
     const shown = live.filter(r => (r.folder || '') === state.viewFolder);

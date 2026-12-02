@@ -280,6 +280,7 @@ class Provider {
       case 'color': list.act({ type: 'color', id: m.id, color: m.color }); break;
       case 'note': list.act({ type: 'note', id: m.id, text: m.text }); break;
       case 'dismiss': await this.remove(m.id); break;
+      case 'dismissCrew': this.removeCrew(m.ids); break;
       case 'sleep': await this.sleep(m.id); break;
       case 'toggleAway': this.setAway(!readAway().away, 'moon'); break;
       case 'toggleAll': this.toggleAll(); return;
@@ -523,6 +524,17 @@ class Provider {
       stop = pick === STOP_AND_REMOVE;
     }
     this.list.act({ type: 'dismiss', id, stop });
+  }
+
+  // Right-click the X → remove every ready-to-close crew session you see (builders, triage, kit
+  // leads) at once. Each is checked again here: one that took up new work since stays.
+  removeCrew(ids) {
+    if (this.look) this.look();
+    const rows = new Map(this.list.rows(true).map(r => [r.id, r]));
+    for (const id of Array.isArray(ids) ? ids : []) {
+      const r = rows.get(id);
+      if (r && r.crew && r.attention === 'closable' && !r.dismissed && !this.list.stopRisk(id)) this.list.act({ type: 'dismiss', id, stop: true });
+    }
   }
 
   // Put to sleep (right-click): stops the process to free its memory and leaves the row where it is,
