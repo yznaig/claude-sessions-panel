@@ -334,6 +334,8 @@ class SessionList {
     // id -> the turn (its start time) whose reply turned the row green. Until you open it, a turn the
     // session starts itself (its command finishing, another session's message) keeps it green.
     this.readyTurn = new Map(carried ? carried.readyTurn || [] : []);
+    // id -> when the row last turned green, so ready rows queue in the order they became ready.
+    this.readyAt = new Map(carried ? carried.readyAt || [] : []);
     this.autoClosed = new Set(store.get(KEYS.autoClosed, []));      // "<id>:<closedAt>" already moved once
     this.regs = [];
     this.liveIds = new Set(live.map(r => r.sessionId));
@@ -363,7 +365,7 @@ class SessionList {
   running() { return this.regs; }
 
   handOver() {
-    return { prevStatus: [...this.prevStatus], attention: [...this.attention], greenTurn: [...this.greenTurn], readyTurn: [...this.readyTurn], ...this.saved.handOver() };
+    return { prevStatus: [...this.prevStatus], attention: [...this.attention], greenTurn: [...this.greenTurn], readyTurn: [...this.readyTurn], readyAt: [...this.readyAt], ...this.saved.handOver() };
   }
 
   entryOf(r, now) {
@@ -439,7 +441,7 @@ class SessionList {
         // its command, or one that only launched the command, stays gray.
         const was = this.attention.get(id);
         this.attention.set(id, 'ready');
-        if (was !== 'ready') this.readyTurn.set(id, t.turnAt);
+        if (was !== 'ready') { this.readyTurn.set(id, t.turnAt); this.readyAt.set(id, this.now()); }
         if (status === 'watching') this.greenTurn.set(id, t.turnAt);
         this.restore(id);
         // A filed session's ready is a quiet dot on its tab; one that reported to the Desk, or is
@@ -452,7 +454,7 @@ class SessionList {
     }
     for (const r of regs) if (this.attention.get(r.sessionId) === 'ready') this.asleep.markReady(r.sessionId, r.pid);
     for (const id of [...this.prevStatus.keys()]) {
-      if (!seen.has(id)) { this.prevStatus.delete(id); this.attention.delete(id); this.greenTurn.delete(id); this.readyTurn.delete(id); }
+      if (!seen.has(id)) { this.prevStatus.delete(id); this.attention.delete(id); this.greenTurn.delete(id); this.readyTurn.delete(id); this.readyAt.delete(id); }
     }
     this.firstLoad = false;
     this.regs = regs;
@@ -598,7 +600,7 @@ class SessionList {
         if (reg && (reg.status === 'busy' || reg.status === 'watching')) break; // it turns green by itself when done
         const now = this.attention.get(a.id);
         if (now === 'ready') this.attention.delete(a.id);
-        else if (!now) this.attention.set(a.id, 'ready');
+        else if (!now) { this.attention.set(a.id, 'ready'); this.readyAt.set(a.id, this.now()); }
         break;
       }
       // The X: off the list, and with `stop` its process ended too.
@@ -731,9 +733,9 @@ class SessionList {
       rows.push(this.offlineRow(f.entry, false, marks));
     }
     const rank = x => (x.attention === 'waiting' ? 0 : x.attention === 'ready' ? 1 : x.attention === 'relayed' ? 1.5 : x.attention === 'closable' ? 1.75 : x.status === 'busy' || x.status === 'watching' ? 2 : x.closed ? 4 : 3);
-    // Ready sessions: the one that takes least of your time first.
-    const minutes = x => (x.cost ? x.cost.minutes : 0);
-    rows.sort((a, b) => rank(a) - rank(b) || minutes(a) - minutes(b) || b.since - a.since);
+    // Ready sessions queue in the order they became ready, the first one on top.
+    const readyAt = x => (x.attention === 'ready' ? this.readyAt.get(x.id) || x.since : 0);
+    rows.sort((a, b) => rank(a) - rank(b) || readyAt(a) - readyAt(b) || b.since - a.since);
     return rows;
   }
 }

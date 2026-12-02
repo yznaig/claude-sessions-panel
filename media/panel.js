@@ -404,7 +404,7 @@
     for (const r of shown) list.appendChild(row(r));
     if (costed.length > 1) {
       const total = costed.reduce((n, r) => n + r.cost.minutes, 0);
-      list.appendChild(el('div', 'costsum', `${costed.length} ready · about ${Math.max(1, Math.round(total))} min of you · shortest first`));
+      list.appendChild(el('div', 'costsum', `${costed.length} ready · about ${Math.max(1, Math.round(total))} min of you · first ready on top`));
     }
     dismissedEl.replaceChildren();
     if (state.showDismissed && gone.length) {

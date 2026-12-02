@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.34.0 — 2026-12-01
+**Ready rows queue in the order they became ready** (asked for by Aaron, 12-01). Green rows sorted by their time chip, shortest first, so a quick reply that arrived late jumped ahead of one that had waited longest. Now the row that turned green first is on top and each new one joins below; a starred row joins at the bottom when starred. The time is kept per row and carried through ↻ Reload Panel; a row with none (after a window restart) uses when its session went idle. The chips and the total under the list stay; the total now says "first ready on top". 154 tests.
+
 ## session-trail 0.25.0 (companion mod) — 2026-11-30
 **The kit's crew starts lean** (HIRE handoff retro 11-30, decision e1130-84). Every session in `~/hire` carried about 56k tokens before its brief, on every request, and the runner kit's triage, builder and kit-lead sessions used almost none of the tools and no connector behind it (287 triage and builder sessions: 2 artifacts, no connector call). Now `spawn` starts a background session whose debrief goes to a role on the new `LEAN_START` list (HIRE's kit lead) and whose name opens as one of its crew does with `--disallowedTools … --strict-mcp-config --mcp-config '{"mcpServers":{}}'`: builders without twelve tools and every connector, triage and kit leads also without Skill and Agent. Measured on real `claude --bg` sessions with one prompt: 56,055 tokens at the first request as before, 35,108 for a builder, 24,434 for triage. Its header says what is left out and what to do instead; a restart and the hive's wake keep the flags (Claude Code stores them as the job's respawn flags). A sit-down never starts lean.
 

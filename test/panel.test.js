@@ -98,14 +98,25 @@ withHarness('a window with no folder shows every session', { noFolder: true }, h
   same(h.order().sort(), ['a', 'b']);
 });
 
-withHarness('order: needs you, ready (quickest first), running, idle, closed', h => {
+withHarness('order: needs you, ready (first ready on top), running, idle, closed', h => {
   const long = h.session('long', { status: 'busy', transcript: [L.user('go'), L.text(words(900))] });
   const quick = h.session('quick', { status: 'busy', transcript: [L.user('go'), L.text(words(20))] });
   h.session('wait', { status: 'waiting' }); h.session('run', { status: 'busy' }); h.session('idle');
   h.session('done', { transcript: [L.user('wrap'), L.skill('anything-left'), L.stamped('Good to close.', h.now)] });
   h.start();
-  long.set('idle'); quick.set('idle'); h.step();
-  same(h.order(), ['wait', 'quick', 'long', 'run', 'idle', 'done']);
+  long.set('idle'); h.step();
+  quick.set('idle'); h.step();
+  same(h.order(), ['wait', 'long', 'quick', 'run', 'idle', 'done'], 'the longer reply was ready first, so it stays on top');
+});
+
+withHarness('order: a starred row joins the ready queue at the bottom, and the queue survives Reload Panel', async h => {
+  const a = h.session('a', { status: 'busy' }); const s = h.session('s');
+  h.start(); h.step();
+  a.set('idle'); h.step();
+  await h.send({ type: 'mark', id: s.id }); h.step();
+  same(h.order(), ['a', 's'], 'starred after a turned green, though s went idle earlier');
+  h.reload();
+  same(h.order(), ['a', 's']);
 });
 
 withHarness('badge counts sessions that need you and unfiled ready ones', async h => {
