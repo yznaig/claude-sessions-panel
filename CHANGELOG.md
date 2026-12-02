@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.35.0 — 2026-12-01
+**A kit's builders, triage and kit leads leave no row in Removed** (asked for by Aaron, 12-01). These start many times a day, so Removed filled with them and the sessions worth finding again were hard to spot. Now a session whose registry name or title starts with `runner-builder-`, `runner-triage-` or `kit-lead-` (case ignored) is cut from the panel when you remove it or when it closes itself; any already in Removed go at the next refresh. New activity in one still brings it back, as for any removed session. The list is the new setting `claudeSessions.noRemovedList`; an empty list cuts none. 155 tests.
+
 ## 0.34.0 — 2026-12-01
 **Ready rows queue in the order they became ready** (asked for by Aaron, 12-01). Green rows sorted by their time chip, shortest first, so a quick reply that arrived late jumped ahead of one that had waited longest. Now the row that turned green first is on top and each new one joins below; a starred row joins at the bottom when starred. The time is kept per row and carried through ↻ Reload Panel; a row with none (after a window restart) uses when its session went idle. The chips and the total under the list stay; the total now says "first ready on top". 154 tests.
 

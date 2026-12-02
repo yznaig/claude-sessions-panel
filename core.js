@@ -802,6 +802,7 @@ function start(host) {
     store: context.globalState, transcripts, procs, scope, now: () => Date.now(),
     hive: new HiveLog(path.join(os.homedir(), '.claude', 'session-hive')),
     autoColors: () => cfg().get('autoColors'),
+    noRemovedList: () => cfg().get('noRemovedList'),
     removedClearMs: () => (cfg().get('removedClearHours') || 12) * 3600e3,
     autoCloseMs: () => { const h = cfg().get('autoCloseHours'); return (typeof h === 'number' && h >= 0 ? h : 4) * 3600e3; },
     live: readRegistry(), ended: () => readRegistry(true), parkedJob: jobs.parkedJob,

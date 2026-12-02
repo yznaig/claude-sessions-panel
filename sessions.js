@@ -12,7 +12,8 @@
 // It touches no VS Code and no files itself. `store` is VS Code's globalState (get/update, shared by
 // every window); `transcripts` reads Claude Code's transcripts (transcript.js); `procs` checks and
 // stops session processes (procs.js); `hive` reads the session-hive log: whom a session reported to, the role it took (hivelog.js, optional);
-// `autoColors` gives the rules for automatic dot colors (autocolor.js; undefined = the built-in ones); `scope` says which sessions are this window's (window.js); `now`
+// `autoColors` gives the rules for automatic dot colors (autocolor.js; undefined = the built-in ones); `noRemovedList` the
+// name starts of sessions that leave no row in Removed when you remove them (undefined = the built-in ones); `scope` says which sessions are this window's (window.js); `now`
 // is the clock. Each saved concern has one owner below: Removed, Saved (the list that survives a
 // restart), Folders, Asleep (sessions the panel stopped), Kept (never auto-close), and the
 // auto-closed record.
@@ -61,6 +62,9 @@ const byId = (a, b) => (a.id < b.id ? -1 : 1);
 // ---- Removed: sessions you took off the list, and when -------------------------------------
 // It does not outlive VS Code: on a restart only removals of sessions still running are kept.
 // Saved as [id, removedAt]; versions before 0.7.0 saved bare ids, counted as removed now.
+// Same list as the claudeSessions.noRemovedList default.
+const NO_REMOVED_LIST = ['runner-builder-', 'runner-triage-', 'kit-lead-'];
+
 class Removed {
   constructor(store, { liveIds, carried, now }) {
     this.store = store;
@@ -313,11 +317,12 @@ class Notes {
 // ---- the list ---------------------------------------------------------------------------------
 
 class SessionList {
-  constructor({ store, transcripts, procs, hive, autoColors, scope, now, removedClearMs, autoCloseMs, live, ended, parkedJob }, carried) {
+  constructor({ store, transcripts, procs, hive, autoColors, noRemovedList, scope, now, removedClearMs, autoCloseMs, live, ended, parkedJob }, carried) {
     this.hive = hive || null;
     // A background session Claude Code retired after an hour at its prompt (jobs.js): kept, as asleep.
     this.parkedJob = parkedJob || (() => null);
     this.autoColors = autoColors || (() => undefined);
+    this.noRemovedList = noRemovedList || (() => undefined);
     this.store = store;
     this.transcripts = transcripts;
     this.procs = procs;
@@ -732,6 +737,12 @@ class SessionList {
       if (!shown(f.entry.cwd)) continue;
       rows.push(this.offlineRow(f.entry, false, marks));
     }
+    // Sessions started many times a day (a kit's builders, triage, kit leads) leave no row in Removed:
+    // removing one cuts it from the panel. New activity still brings it back.
+    const starts = this.noRemovedList();
+    const cut = (Array.isArray(starts) ? starts : NO_REMOVED_LIST).map(s => String(s).toLowerCase()).filter(Boolean);
+    const gone = x => x.dismissed && [x.handle, x.name].some(n => n && cut.some(s => n.toLowerCase().startsWith(s)));
+    for (let i = rows.length - 1; i >= 0; i--) if (gone(rows[i])) rows.splice(i, 1);
     const rank = x => (x.attention === 'waiting' ? 0 : x.attention === 'ready' ? 1 : x.attention === 'relayed' ? 1.5 : x.attention === 'closable' ? 1.75 : x.status === 'busy' || x.status === 'watching' ? 2 : x.closed ? 4 : 3);
     // Ready sessions queue in the order they became ready, the first one on top.
     const readyAt = x => (x.attention === 'ready' ? this.readyAt.get(x.id) || x.since : 0);
@@ -740,4 +751,4 @@ class SessionList {
   }
 }
 
-module.exports = { SessionList, NOTE_MAX };
+module.exports = { SessionList, NOTE_MAX, NO_REMOVED_LIST };

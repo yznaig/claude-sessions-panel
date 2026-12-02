@@ -293,6 +293,18 @@ withHarness('a removed session comes back on new activity, even after it left th
   same(h.order().sort(), ['a', 'b', 'c']);
 });
 
+withHarness('a kit crew session (builder, triage, kit lead) leaves no row in Removed; others do; the list is a setting', async h => {
+  const b = h.session('b', { regName: 'runner-builder-a245' }); const t = h.session('t', { regName: 'Runner-Triage-1201q' });
+  const k = h.session('k', { regName: 'kit-lead-36' }); const m = h.session('m', { regName: 'merges-deploys-1201' });
+  h.start();
+  for (const s of [b, t, k, m]) await h.send({ type: 'dismiss', id: s.id });
+  same(h.state.rows.map(r => r.id), [m.id], 'only the ordinary session is in Removed');
+  b.set('busy'); h.step();
+  same(h.order(), ['b'], 'new activity still brings one back');
+  h.config.noRemovedList = []; h.step();
+  same(h.state.rows.filter(r => r.dismissed).map(r => r.id).sort(), [t.id, k.id, m.id].sort(), 'an empty list cuts none');
+});
+
 withHarness('Removed clears after the configured hours', async h => {
   h.config.removedClearHours = 1;
   const a = h.session('a');
