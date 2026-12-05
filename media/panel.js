@@ -190,6 +190,8 @@
 
   function folderMenu(f, x, y) {
     openMenu(x, y, [
+      { label: 'Hive areas…', run: () => post({ type: 'folderAreas', folder: f }) },
+      '-',
       { label: 'Rename…', run: () => post({ type: 'renameFolder', folder: f }) },
       { label: 'Delete… (its sessions go back to Main)', run: () => post({ type: 'deleteFolder', folder: f }) },
     ]);
@@ -369,7 +371,12 @@
     t.appendChild(el('span', 'count', String(inIt.length)));
     const want = inIt.some(r => r.attention === 'waiting') ? 'waiting' : inIt.some(r => r.attention === 'ready') ? 'ready' : '';
     if (want && !on) t.appendChild(el('span', 'tdot ' + want));
-    t.title = folder ? 'Right-click to rename or delete. Drop a session here to file it.' : 'Sessions not in any folder. Drop a session here to unfile it.';
+    const areas = folder && state.folderAreas ? state.folderAreas[folder] || [] : [];
+    t.title = folder
+      ? (areas.length ? `Files hive area${areas.length > 1 ? 's' : ''} ${areas.join(', ')}: sessions working there come here by themselves.\n` : '')
+        + 'Right-click for hive areas, rename or delete. Drop a session here to file it.'
+      : 'Sessions not in any folder. Drop a session here to unfile it.';
+    if (areas.length) t.classList.add('areas');
     t.addEventListener('click', () => post({ type: 'showFolder', folder }));
     if (folder) {
       t.addEventListener('contextmenu', ev => { ev.preventDefault(); ev.stopPropagation(); folderMenu(folder, ev.clientX, ev.clientY); });
@@ -401,8 +408,15 @@
     tabs.appendChild(tab('', live));
     for (const f of state.folders) tabs.appendChild(tab(f, live));
     const add = el('button', 'tab add', '+');
-    add.title = 'New folder';
+    add.title = 'New folder (right-click: a folder for a hive area)';
     add.addEventListener('click', () => post({ type: 'newFolder' }));
+    add.addEventListener('contextmenu', ev => {
+      ev.preventDefault(); ev.stopPropagation();
+      openMenu(ev.clientX, ev.clientY, [
+        { label: 'New folder…', run: () => post({ type: 'newFolder' }) },
+        { label: 'New folder from hive area…', run: () => post({ type: 'newFolderFromArea' }) },
+      ]);
+    });
     tabs.appendChild(add);
     bar.appendChild(tabs);
     bar.appendChild(el('span', 'spacer'));

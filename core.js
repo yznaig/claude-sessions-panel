@@ -25,6 +25,18 @@ const RISK = {
 // The tab each window shows: a folder's name, or '' for Main (the unfiled sessions).
 const VIEW_FOLDER_KEY = 'claudeSessions.viewFolder';
 
+const NO_AREAS = 'Claude Sessions: no hive areas yet. An area shows up here once a session takes a role in it (hive.py role).';
+// A quick-pick row for a hive area: its name, workspace, who holds roles there, and the folder it files into.
+function areaItem(a, folder) {
+  const ago = Math.max(0, Math.round((Date.now() - a.last) / 60e3));
+  const when = ago < 60 ? `${ago} min ago` : ago < 48 * 60 ? `${Math.round(ago / 60)} h ago` : `${Math.round(ago / 1440)} days ago`;
+  const elsewhere = a.folder && a.folder !== folder ? ` · now in folder "${a.folder}"` : '';
+  return {
+    label: a.area, description: path.basename(a.workspace) + elsewhere,
+    detail: `${a.holders.map(h => `${h.role}: ${h.from}`).join(' · ')} · last role taken ${when}`,
+    picked: !!folder && a.folder === folder, a,
+  };
+}
 function cfg() { return vscode.workspace.getConfiguration('claudeSessions'); }
 function sessionsDir() { return cfg().get('sessionsDir') || path.join(os.homedir(), '.claude', 'sessions'); }
 
@@ -189,7 +201,7 @@ class Provider {
   }
 
   // VS Code's input box: webviews cannot open prompts of their own.
-  askFolderName(title, value) {
+  askFolderName(title, value, renaming) {
     const list = this.list;
     return vscode.window.showInputBox({
       title, value, prompt: 'Folder name',
@@ -199,7 +211,7 @@ class Provider {
         if (n.length > 40) return 'Keep it under 40 characters';
         if (/^main$/i.test(n)) return 'Main is the list of sessions not in any folder';
         // Read on each keystroke: another window may add a folder while the box is open.
-        if (n !== value && list.folderNames.some(f => f.toLowerCase() === n.toLowerCase())) return 'There is already a folder by that name';
+        if ((!renaming || n !== value) && list.folderNames.some(f => f.toLowerCase() === n.toLowerCase())) return 'There is already a folder by that name';
         return null;
       },
     }).then(v => (v === undefined ? undefined : v.trim()));
@@ -218,7 +230,7 @@ class Provider {
         break;
       }
       case 'renameFolder': {
-        const name = await this.askFolderName(`Rename folder "${m.folder}"`, m.folder);
+        const name = await this.askFolderName(`Rename folder "${m.folder}"`, m.folder, true);
         if (!name || name === m.folder) return;
         list.act({ type: 'renameFolder', name: m.folder, to: name });
         if (this.viewFolder === m.folder) this.showFolder(name);
@@ -235,7 +247,56 @@ class Provider {
         if (this.viewFolder === m.folder) this.showFolder('');
         break;
       }
+      // Area folders (e1205-14): which hive areas a folder files.
+      case 'folderAreas': {
+        const known = list.knownAreas();
+        if (!known.length) { vscode.window.showInformationMessage(NO_AREAS); return; }
+        const picked = await vscode.window.showQuickPick(known.map(a => areaItem(a, m.folder)), {
+          canPickMany: true, title: `Hive areas for folder "${m.folder}"`,
+          placeHolder: 'Sessions that take a role in a ticked area, or are started by one, file themselves here',
+        });
+        if (!picked) return;
+        list.act({ type: 'setAreas', name: m.folder, areas: picked.map(i => ({ workspace: i.a.workspace, area: i.a.area })) });
+        break;
+      }
+      case 'newFolderFromArea': {
+        const known = list.knownAreas();
+        if (!known.length) { vscode.window.showInformationMessage(NO_AREAS); return; }
+        const pick = await vscode.window.showQuickPick(known.map(a => areaItem(a, '')), { title: 'New folder from a hive area', placeHolder: 'Pick the area; its sessions file themselves in the new folder' });
+        if (!pick) return;
+        await this.folderForArea(pick.a, true);
+        break;
+      }
     }
+  }
+
+  // A new folder that files hive area `a`, named in an input box (the area's name to start).
+  async folderForArea(a, show) {
+    const list = this.list;
+    const taken = n => list.folderNames.some(f => f.toLowerCase() === n.toLowerCase());
+    let start = a.area;
+    for (let i = 2; taken(start) && i < 10; i++) start = `${a.area}-${i}`;
+    const name = await this.askFolderName(`Folder for hive area "${a.area}"`, start);
+    if (!name) return false;
+    list.act({ type: 'addFolder', name });
+    list.act({ type: 'setAreas', name, areas: [...list.areasOf(name), { workspace: a.workspace, area: a.area }] });
+    if (show) this.showFolder(name);
+    return true;
+  }
+
+  // A hive area first taken since the panel began offering (e1205-15): asked once, in one window.
+  async offerArea() {
+    if (this.offering || cfg().get('offerAreaFolders') === false) return;
+    const a = this.list.newAreaOffer();
+    if (!a) return;
+    this.offering = true;
+    try {
+      const who = a.holders.map(h => `${h.from} (${h.role})`).join(', ');
+      const pick = await vscode.window.showInformationMessage(
+        `Claude Sessions: new hive area "${a.area}" (${path.basename(a.workspace) || 'no workspace'}${who ? ', ' + who : ''}). Give it a folder? Its sessions would file themselves there.`,
+        'Make folder', 'Not this one');
+      if (pick === 'Make folder' && await this.folderForArea(a, false)) this.push();
+    } finally { this.offering = false; }
   }
 
   // The moon (away.js): you're away for a long stretch. Clicking a session, or its star, means you're back.
@@ -286,7 +347,7 @@ class Provider {
       case 'toggleAll': this.toggleAll(); return;
       case 'toggleDismissed': this.showDismissed = !this.showDismissed; break;
       case 'ready': break;
-      case 'showFolder': case 'move': case 'newFolder': case 'renameFolder': case 'deleteFolder':
+      case 'showFolder': case 'move': case 'newFolder': case 'renameFolder': case 'deleteFolder': case 'folderAreas': case 'newFolderFromArea':
         await this.onFolderMessage(m); break;
       case 'search': await this.find(m.q, m.all); return;
       case 'ask': await this.ask(m.q, m.all); return;
@@ -579,6 +640,7 @@ class Provider {
       void this.view.webview.postMessage({
         type: 'state', rows, showAll: this.showAll, showDismissed: this.showDismissed,
         folders, viewFolder: this.viewFolder,
+        folderAreas: Object.fromEntries(folders.map(f => [f, this.list.areasOf(f).map(a => `${a.area} (${path.basename(a.workspace)})`)])),
         soundOn: !!cfg().get('sound.enabled'), now: Date.now(), away: readAway(),
         window: (vscode.workspace.workspaceFolders || []).map(f => path.basename(f.uri.fsPath)).join(', ') || 'no folder',
       });
@@ -837,7 +899,7 @@ function start(host) {
   subs.push({ dispose: () => provider.detach() });
 
   let timer = null;
-  const tick = () => { look(); provider.push(); };
+  const tick = () => { look(); provider.push(); void provider.offerArea(); };
   const schedule = () => { if (timer) clearTimeout(timer); timer = setTimeout(tick, 150); };
 
   tick();

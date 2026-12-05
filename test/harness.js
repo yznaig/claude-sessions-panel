@@ -38,6 +38,8 @@ const vscodeStub = {
     showErrorMessage: () => {},
     setStatusBarMessage() {},
     showInformationMessage: async (msg, ...rest) => { current.told.push(msg); return current.pick; },
+    // `quickPick(items, options)` answers; every call is kept in quickPicks.
+    showQuickPick: async (items, o) => { current.quickPicks.push({ items, o }); return current.quickPick ? current.quickPick(items, o) : undefined; },
     showTextDocument: async doc => { current.opened.push(doc); },
     createTerminal: o => { const t = { ...o, sent: [], show() {}, sendText(x) { t.sent.push(x); } }; current.terminals.push(t); return t; },
     createQuickPick() { throw new Error('not in tests'); },
@@ -183,6 +185,8 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
     this.told = [];
     this.opened = [];
     this.pick = undefined;
+    this.quickPick = null;
+    this.quickPicks = [];
     this.terminals = [];
     this.bgStopWorks = true;
     this.confirm = 'Delete';

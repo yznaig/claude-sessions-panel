@@ -2,7 +2,7 @@
   "name": "claude-sessions-panel",
   "displayName": "Claude Sessions",
   "description": "A bottom-panel tab listing your live Claude Code sessions: running, response ready (green), needs an answer (blue). Click to focus the session. Plus a Usage view: the current usage windows of every Claude Code and Codex login on the machine.",
-  "version": "0.36.0",
+  "version": "0.37.0",
   "publisher": "yznaig",
   "license": "MIT",
   "author": "yznaig",
@@ -184,6 +184,11 @@
           "default": ["runner-builder-", "runner-triage-", "kit-lead-"],
           "items": { "type": "string" },
           "description": "Sessions whose name starts with one of these leave no row in Removed when you remove them: they are cut from the panel. For sessions started many times a day. New activity in one still brings it back. Case doesn't matter."
+        },
+        "claudeSessions.offerAreaFolders": {
+          "type": "boolean",
+          "default": true,
+          "description": "When a session takes a role in a hive area no session had a role in before, offer once to make that area a folder (its sessions then file themselves there). Folders file areas either way: right-click a folder tab → Hive areas…"
         },
         "claudeSessions.autoColors": {
           "type": "array",

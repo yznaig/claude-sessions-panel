@@ -641,6 +641,97 @@ withHarness('folders: rename and delete', async h => {
   same(h.state.folders, []); eq(h.row('a').folder, ''); eq(h.row('b').folder, ''); eq(h.state.viewFolder, '');
 });
 
+// ---- area folders (e1205-14..16): a folder files hive areas --------------------
+
+// Ticks the areas named in `want` (and only those) in the Hive areas… pick.
+const tick = want => items => items.filter(i => want.includes(i.label));
+
+withHarness('area folders: a role in a ticked area, or a starter in one, files a session; others stay; your move wins', async h => {
+  const b = h.session('local-stack-1', { status: 'busy' }); const kid = h.session('ls-helper'); h.session('plain'); const other = h.session('runner-x');
+  h.start();
+  h.hive({ dir: 'role', from: 'local-stack-1', fromId: b.id, workspace: h.proj, area: 'local-stack', role: 'builder' });
+  h.hive({ dir: 'role', from: 'runner-x', fromId: other.id, workspace: h.proj, area: 'runner', role: 'builder' });
+  h.hiveChild('ls-helper', 'local-stack-1');
+  h.answers.push('Catalyst'); await h.send({ type: 'newFolder' });
+  h.quickPick = tick(['local-stack']); await h.send({ type: 'folderAreas', folder: 'Catalyst' });
+  const pick = h.quickPicks.at(-1);
+  same(pick.items.map(i => i.label).sort(), ['local-stack', 'runner']); eq(pick.o.canPickMany, true);
+  h.step();
+  eq(h.row('local-stack-1').folder, 'Catalyst', 'its own role');
+  eq(h.row('ls-helper').folder, 'Catalyst', 'started by a session working there');
+  eq(h.row('plain').folder, ''); eq(h.row('runner-x').folder, '', 'an area the folder does not file');
+  same(h.state.folderAreas, { Catalyst: ['local-stack (proj)'] });
+  // Quiet like any folder: its ready is a dot on the tab, not a sound or the badge.
+  b.set('idle'); h.step();
+  eq(h.row('local-stack-1').attention, 'ready'); same(h.takeSounds(), []); eq(h.badge, 0);
+  // Moved out by hand: it stays out.
+  await h.send({ type: 'move', id: b.id, folder: '' }); h.step(); h.step();
+  eq(h.row('local-stack-1').folder, '', 'your move wins');
+  // A new session taking a role there later comes in by itself.
+  const late = h.session('local-stack-2'); h.step();
+  h.hive({ dir: 'role', from: 'local-stack-2', fromId: late.id, workspace: h.proj, area: 'Local-Stack', role: 'builder' });
+  h.step();
+  eq(h.row('local-stack-2').folder, 'Catalyst', 'the case of the area name does not count');
+  h.restart();
+  eq(h.row('local-stack-2').folder, 'Catalyst'); eq(h.row('local-stack-1').folder, '', 'kept through a restart');
+});
+
+withHarness('area folders: an area files into one folder; rename keeps it, delete drops it; same name in another workspace is another area', async h => {
+  const a = h.session('a'); const c = h.session('c');
+  h.start();
+  h.hive({ dir: 'role', from: 'a', fromId: a.id, workspace: h.proj, area: 'docs', role: 'builder' });
+  h.hive({ dir: 'role', from: 'c', fromId: c.id, workspace: h.other, area: 'docs', role: 'builder' });
+  h.answers.push('One'); await h.send({ type: 'newFolder' });
+  h.answers.push('Two'); await h.send({ type: 'newFolder' });
+  h.quickPick = items => items.filter(i => i.a.workspace === h.proj); await h.send({ type: 'folderAreas', folder: 'One' });
+  h.quickPick = items => items.filter(i => i.a.workspace === h.proj); await h.send({ type: 'folderAreas', folder: 'Two' });
+  same(h.state.folderAreas, { One: [], Two: ['docs (proj)'] }, 'given to Two, taken from One');
+  h.step(); eq(h.row('a').folder, 'Two'); eq(h.row('c').folder, '', 'docs in another workspace');
+  h.answers.push('Docs'); await h.send({ type: 'renameFolder', folder: 'Two' });
+  same(h.state.folderAreas.Docs, ['docs (proj)']);
+  h.confirm = 'Delete'; await h.send({ type: 'deleteFolder', folder: 'Docs' });
+  h.step(); eq(h.row('a').folder, ''); eq(h.state.folderAreas.Docs, undefined);
+  h.quickPick = () => undefined; await h.send({ type: 'folderAreas', folder: 'One' });
+  same(h.state.folderAreas, { One: [] }, 'a cancelled pick changes nothing');
+});
+
+withHarness('area folders: New folder from hive area names it after the area and files its sessions', async h => {
+  h.start();
+  await h.send({ type: 'newFolderFromArea' });
+  assert.match(h.told.at(-1), /no hive areas yet/);
+  const a = h.session('a');
+  h.hive({ dir: 'role', from: 'a', fromId: a.id, workspace: h.proj, area: 'local-stack', role: 'builder' });
+  h.step();
+  h.quickPick = items => items[0]; h.answers.push('local-stack');
+  await h.send({ type: 'newFolderFromArea' });
+  same(h.state.folders, ['local-stack']); eq(h.state.viewFolder, 'local-stack');
+  h.step(); eq(h.row('a').folder, 'local-stack');
+});
+
+withHarness('area folders: a new area is offered once; one there before the panel looked is not', async h => {
+  const old = h.session('old'); const b = h.session('b');
+  h.hive({ dir: 'role', from: 'old', fromId: old.id, workspace: h.proj, area: 'runner', role: 'kit-lead' });
+  h.start(); h.step(); await h.pause(20);
+  eq(h.told.filter(t => /new hive area/.test(t)).length, 0, 'areas from before are not offered');
+  h.advance(60e3);
+  h.hive({ dir: 'role', from: 'b', fromId: b.id, workspace: h.proj, area: 'local-stack', role: 'builder' });
+  h.pick = 'Make folder'; h.answers.push('local-stack');
+  h.step(); await h.until(() => h.state.folders.includes('local-stack'), 'the offered folder');
+  assert.match(h.told.at(-1), /new hive area "local-stack" \(proj, b \(builder\)\)/);
+  h.step(); eq(h.row('b').folder, 'local-stack'); eq(h.state.viewFolder, '', 'the view stays where you are');
+  h.step(); await h.pause(20);
+  eq(h.told.filter(t => /new hive area/.test(t)).length, 1, 'asked once');
+  // Not this one: never asked again; the setting turns the offer off.
+  h.advance(60e3); h.pick = 'Not this one';
+  h.hive({ dir: 'role', from: 'b', fromId: b.id, workspace: h.proj, area: 'other', role: 'builder' });
+  h.step(); await h.pause(20); h.step(); await h.pause(20);
+  eq(h.told.filter(t => /new hive area/.test(t)).length, 2);
+  h.config.offerAreaFolders = false; h.advance(60e3);
+  h.hive({ dir: 'role', from: 'old', fromId: old.id, workspace: h.proj, area: 'third', role: 'builder' });
+  h.step(); await h.pause(20);
+  eq(h.told.filter(t => /new hive area/.test(t)).length, 2, 'off by the setting');
+});
+
 withHarness('folders: removing takes a session out; bringing it back puts it on Main', async h => {
   const a = h.session('a');
   h.start();

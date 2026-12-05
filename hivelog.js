@@ -2,7 +2,8 @@
 // - whom a session reported to since a given time, counting only the Desk (by name, or the session
 //   holding the desk role) and the session that started it (children.json). A ready session that
 //   reported there is answered there, so the panel shows it apart from replies waiting for you.
-// - the role a session took (area and role, like runner/builder), for its automatic dot color.
+// - the role a session took (area and role, like runner/builder), for its automatic dot color, and
+//   the area it works in (its own role, or the one of the session that started it), for area folders.
 // - a session's ready-to-close mark: its latest `done`, `paused` or `cleared` record. A sub-session's
 //   final debrief (refused while a background task it started is open) or `hive.py done` writes `done`;
 //   the paused form writes `paused`; new work writes `cleared`.
@@ -12,6 +13,9 @@
 //   hive.reportedTo(sessionId, sinceMs) -> the Desk or parent it reported to at or after sinceMs, or null
 //   hive.keepsRow(sessionId) -> true for a sit-down sub-session that has not sent its final debrief
 //   hive.roleOf(sessionId) -> { area, role } it last took, or null
+//   hive.areaOf(sessionId, name) -> { workspace, area } the session works in, or null: the area of the role
+//     it last took, else the area its sub-session record routes to, else its starter's, up the chain
+//   hive.areas() -> every area some session took a role in: { workspace, area, first, last, holders }, newest first
 //   hive.markOf(sessionId) -> { kind: 'done' | 'paused', what, at } while one holds, or null
 'use strict';
 const fs = require('fs');
@@ -20,12 +24,16 @@ const path = require('path');
 const KEEP = 20; // messages remembered per session: only the latest turn's matter
 const MARKS = new Set(['done', 'paused', 'cleared']);
 const MARK_HINT = /"dir": ?"(?:done|paused|cleared)"/;
+const CHAIN = 6; // starters followed up from a sub-session with no role of its own
+// One key per area: the same name in two workspaces is two areas; the case of the name doesn't count.
+const areaKey = (workspace, area) => (workspace || '') + '\0' + String(area || '').toLowerCase();
 
 class HiveLog {
   constructor(dir) {
     this.dir = dir;
     this.reset();
     this.parents = new Map(); // sub-session name -> the session that started it
+    this.routes = new Map();  // sub-session name -> the area its debrief goes to: { workspace, area }
     this.sitDowns = [];       // sit-down sub-sessions: { sessionId, bgId }
     this.kidsStamp = null;
   }
@@ -34,7 +42,9 @@ class HiveLog {
     this.tail = '';
     this.sent = new Map();  // session id -> [{ at, to, from }], oldest first
     this.desks = new Map(); // workspace + area -> who holds the desk role there
-    this.roles = new Map(); // session id -> { area, role } it last took
+    this.roles = new Map(); // session id -> { workspace, area, role } it last took
+    this.named = new Map(); // session name -> { workspace, area } of the role it last took
+    this.areaList = new Map(); // areaKey -> { workspace, area, first, last, holders: Map role -> name }
     this.marks = new Map(); // session id -> its latest done, paused or cleared record
   }
 
@@ -62,11 +72,13 @@ class HiveLog {
     if (stamp !== this.kidsStamp) {
       this.kidsStamp = stamp;
       this.parents = new Map();
+      this.routes = new Map();
       this.sitDowns = [];
       try {
         for (const k of JSON.parse(fs.readFileSync(kids, 'utf8'))) {
           if (!k || !k.name || !k.parent) continue;
           this.parents.set(k.name, k.parent);
+          if (k.route && k.route.area) this.routes.set(k.name, { workspace: String(k.route.workspace || ''), area: String(k.route.area) });
           if (k.kind === 'sit-down') this.sitDowns.push({ sessionId: k.sessionId || '', bgId: k.bgId || '' });
         }
       } catch { /* none */ }
@@ -87,7 +99,17 @@ class HiveLog {
       const was = this.marks.get(r.fromId);
       if (!was || at >= was.at) this.marks.set(r.fromId, { kind: r.dir, what: String(r.what || ''), at });
     } else if (r.dir === 'role' && r.from) {
-      if (r.fromId) this.roles.set(r.fromId, { area: String(r.area || ''), role: String(r.role || '') });
+      const ws = String(r.workspace || ''), area = String(r.area || ''), role = String(r.role || '');
+      if (r.fromId) this.roles.set(r.fromId, { workspace: ws, area, role });
+      if (area) {
+        const at = (r.at || 0) * 1000;
+        this.named.set(String(r.from), { workspace: ws, area });
+        const k = areaKey(ws, area);
+        const a = this.areaList.get(k) || { workspace: ws, area, first: at, last: at, holders: new Map() };
+        a.last = Math.max(a.last, at);
+        a.holders.set(role, String(r.from));
+        this.areaList.set(k, a);
+      }
       const key = (r.workspace || '') + '\0' + (r.area || '');
       if (r.role === 'desk') this.desks.set(key, String(r.from));
       else if (this.desks.get(key) === r.from) this.desks.delete(key);
@@ -123,8 +145,31 @@ class HiveLog {
 
   roleOf(sessionId) {
     this.refresh();
-    return this.roles.get(sessionId) || null;
+    const r = this.roles.get(sessionId);
+    return r ? { area: r.area, role: r.role } : null;
+  }
+
+  areaOf(sessionId, name) {
+    this.refresh();
+    const own = this.roles.get(sessionId);
+    if (own && own.area) return { workspace: own.workspace, area: own.area };
+    if (!name) return null;
+    if (this.named.has(name)) return this.named.get(name);
+    if (this.routes.has(name)) return this.routes.get(name);
+    let n = name;
+    for (let i = 0; i < CHAIN; i++) {
+      n = this.parents.get(n);
+      if (!n) return null;
+      if (this.named.has(n)) return this.named.get(n);
+    }
+    return null;
+  }
+
+  areas() {
+    this.refresh();
+    return [...this.areaList.values()].sort((a, b) => b.last - a.last)
+      .map(a => ({ workspace: a.workspace, area: a.area, first: a.first, last: a.last, holders: [...a.holders].map(([role, from]) => ({ role, from })) }));
   }
 }
 
-module.exports = { HiveLog };
+module.exports = { HiveLog, areaKey };

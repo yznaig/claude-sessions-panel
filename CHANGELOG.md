@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.37.0 — 2026-12-05
+**Area folders** (asked for by Aaron, 12-05; decisions e1205-14, e1205-15, e1205-16). Work in its own hive area (the local Catalyst build runs as area `local-stack`) filled Main with its sessions. Now a folder can take hive areas: right-click its tab → **Hive areas…**, or right-click **+** → **New folder from hive area…**. A session in Main that took a role in one of them, or was started by one that did, moves in by itself; one you move yourself stays put. When a session takes a role in a brand-new area, the panel offers once to make it a folder (setting `claudeSessions.offerAreaFolders`). Area folders are quiet like other folders. `hivelog.js` gains `areaOf` and `areas`. 160 tests.
+
 ## 0.36.0 — 2026-12-02
 **Clear the crew in one go** (asked for by Aaron, 12-02). Ready-to-close builders, triage and kit leads stay piled up as a picture of the night's work; right-click any ✕ and pick **Remove all N ready-to-close builders, triage and kit leads** to remove and stop them together. The panel sends the ones on the tab it shows; the extension checks each again and leaves any that took up new work since. Rows now say whether they are crew (`crew`, from `claudeSessions.noRemovedList`).
 

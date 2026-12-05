@@ -4,7 +4,11 @@
 //   const list = new SessionList({ store, transcripts, procs, hive, autoColors, scope, now, removedClearMs, autoCloseMs, live, ended }, carried)
 //   list.observe(registry, trail) -> sounds to play ('ready' | 'waiting'), for this window's sessions only;
 //   also stops sessions quiet for autoCloseMs
-//   list.act({ type, id, folder, name, to, stop })   ack | mark | keep | dismiss | restore | move | addFolder | renameFolder | deleteFolder
+//   list.act({ type, id, folder, name, to, stop, areas })   ack | mark | keep | dismiss | restore | move | addFolder | renameFolder | deleteFolder | setAreas
+//   list.knownAreas() -> the hive's areas, newest first, each with the folder it files into ('' = none)
+//   list.areasOf(folder) -> the hive areas a folder files ([{ workspace, area }])
+//   list.newAreaOffer() -> a hive area first taken since the panel started offering, with no folder and
+//     not offered before (marked offered as it is returned), or null
 //   list.stopRisk(id) -> 'working' | 'waiting' | null: what removing it with stop would cut off
 //   list.rows(showAll) -> the rows to show, in order
 //   list.handOver() -> what a Reload Panel passes to the next copy as `carried`
@@ -23,6 +27,7 @@
 'use strict';
 const path = require('path');
 const { autoColor } = require('./autocolor');
+const { areaKey } = require('./hivelog');
 
 const KEYS = {
   removed: 'claudeSessions.dismissed',
@@ -156,6 +161,11 @@ class Saved {
 // ---- Folders: your folders and the sessions filed in them ------------------------------------
 // Shared by every window, so read fresh before each use. Each filed session keeps a copy of its row,
 // so it shows even when no window lists it.
+// A folder may file hive areas (e1205-14): a session working in one of them (hivelog.areaOf) files
+// itself there from Main, unless you moved it yourself (`moved`: then it stays where you put it).
+// `offered`: areas the new-area offer has asked about; `offerSince`: areas first taken before it are
+// never offered (set on the first look, so installing doesn't ask about every area there is).
+const MOVED_CAP = 2000, OFFERED_CAP = 500;
 class Folders {
   constructor(store) { this.store = store; this.load(); }
   load() {
@@ -163,8 +173,42 @@ class Folders {
     this.names = (Array.isArray(f.names) ? f.names : []).filter(n => typeof n === 'string' && n);
     const filed = (Array.isArray(f.filed) ? f.filed : []).filter(x => Array.isArray(x) && x[1] && x[1].entry && this.names.includes(x[1].folder));
     this.filed = new Map(filed); // id -> { folder, entry }
+    this.areas = new Map(); // folder -> [{ workspace, area }]
+    for (const [name, list] of Object.entries(f.areas && typeof f.areas === 'object' ? f.areas : {})) {
+      if (this.names.includes(name) && Array.isArray(list)) this.areas.set(name, list.filter(a => a && a.area));
+    }
+    this.moved = new Set(Array.isArray(f.moved) ? f.moved : []);
+    this.offered = new Set(Array.isArray(f.offered) ? f.offered : []);
+    this.offerSince = typeof f.offerSince === 'number' ? f.offerSince : null;
   }
-  save() { void this.store.update(KEYS.folders, { names: this.names, filed: [...this.filed] }); }
+  save() {
+    void this.store.update(KEYS.folders, {
+      names: this.names, filed: [...this.filed], areas: Object.fromEntries(this.areas),
+      moved: [...this.moved].slice(-MOVED_CAP), offered: [...this.offered].slice(-OFFERED_CAP), offerSince: this.offerSince,
+    });
+  }
+  // The folder that files this area, or ''.
+  folderFor(a) {
+    if (!a || !a.area) return '';
+    const k = areaKey(a.workspace, a.area);
+    for (const [name, list] of this.areas) if (list.some(x => areaKey(x.workspace, x.area) === k)) return name;
+    return '';
+  }
+  // An area files into one folder: giving it to this one takes it from any other.
+  setAreas(name, list) {
+    this.load();
+    if (!this.names.includes(name)) return;
+    const mine = (Array.isArray(list) ? list : []).filter(a => a && a.area).map(a => ({ workspace: String(a.workspace || ''), area: String(a.area) }));
+    const keys = new Set(mine.map(a => areaKey(a.workspace, a.area)));
+    for (const [n, l] of [...this.areas]) {
+      const rest = l.filter(a => !keys.has(areaKey(a.workspace, a.area)));
+      if (rest.length) this.areas.set(n, rest); else this.areas.delete(n);
+    }
+    if (mine.length) this.areas.set(name, mine); else this.areas.delete(name);
+    for (const k of keys) this.offered.add(k);
+    this.save();
+  }
+  markMoved(id) { this.load(); this.moved.delete(id); this.moved.add(id); this.save(); }
   of(id) { const f = this.filed.get(id); return f ? f.folder : ''; }
   count(name) { this.load(); return [...this.filed.values()].filter(f => f.folder === name).length; }
   add(name) { this.load(); if (this.names.includes(name)) return; this.names.push(name); this.save(); }
@@ -174,12 +218,14 @@ class Folders {
     if (i < 0 || this.names.includes(to)) return;
     this.names[i] = to;
     for (const f of this.filed.values()) if (f.folder === from) f.folder = to;
+    if (this.areas.has(from)) { this.areas.set(to, this.areas.get(from)); this.areas.delete(from); }
     this.save();
   }
   // Returns the sessions it held, as [id, entry].
   remove(name) {
     this.load();
     this.names = this.names.filter(n => n !== name);
+    this.areas.delete(name);
     const out = [];
     for (const [id, f] of [...this.filed]) if (f.folder === name) { this.filed.delete(id); out.push([id, f.entry]); }
     this.save();
@@ -472,9 +518,42 @@ class SessionList {
     const isGhost = (id, e) => now - (e.since || e.startedAt || 0) > GHOST_MS && !this.transcripts.readTranscript({ sessionId: id, cwd: e.cwd }).file;
     this.saved.rebuild({ live, liveIds: this.liveIds, isRemoved: id => this.removed.has(id), isClosed, isGhost, now });
     this.folders.track(live.map(x => x.entry), this.liveIds, isClosed);
+    this.fileByArea(regs, now);
     for (const pid of this.asleep.tidy(regs, now, id => this.saved.listed.has(id) || !!this.folders.of(id) || this.removed.has(id))) this.stuck.set(pid, now);
     this.autoClose(trail, now);
     return sounds;
+  }
+
+  // ---- area folders (e1205-14) ----
+  // A session in Main working in an area some folder files goes there: a running one, or a stopped
+  // one still listed. Never one you moved yourself, a removed one, or one closed ("Good to close").
+  fileByArea(regs, now) {
+    if (!this.hive || !this.hive.areaOf) return;
+    if (!this.folders.areas.size) return;
+    const tryFile = (id, name, entry, cwd) => {
+      if (!entry || this.folders.of(id) || this.folders.moved.has(id) || this.removed.has(id)) return;
+      const folder = this.folders.folderFor(this.hive.areaOf(id, name));
+      if (!folder || this.closedAt(id, cwd)) return;
+      this.folders.file(id, folder, entry);
+    };
+    for (const r of regs) tryFile(r.sessionId, r.name || '', this.saved.entry(r.sessionId) || this.entryOf(r, now), r.cwd);
+    for (const [id, e] of [...this.saved.listed]) if (!this.liveIds.has(id)) tryFile(id, e.handle || '', e, e.cwd);
+  }
+  knownAreas() {
+    if (!this.hive || !this.hive.areas) return [];
+    this.folders.load();
+    return this.hive.areas().map(a => ({ ...a, folder: this.folders.folderFor(a) }));
+  }
+  areasOf(folder) { this.folders.load(); return this.folders.areas.get(folder) || []; }
+  newAreaOffer() {
+    if (!this.hive || !this.hive.areas) return null;
+    this.folders.load();
+    if (this.folders.offerSince === null) { this.folders.offerSince = this.now(); this.folders.save(); return null; }
+    const a = this.hive.areas().find(x => x.first > this.folders.offerSince && !this.folders.offered.has(areaKey(x.workspace, x.area)) && !this.folders.folderFor(x));
+    if (!a) return null;
+    this.folders.offered.add(areaKey(a.workspace, a.area));
+    this.folders.save();
+    return a;
   }
 
   // ---- stopping ----
@@ -612,6 +691,7 @@ class SessionList {
       case 'dismiss': this.dismiss(a.id); if (a.stop) this.stop(this.reg(a.id)); break;
       case 'restore': this.restore(a.id); break;
       case 'move': {
+        this.folders.markMoved(a.id); // yours now: area folders leave it where you put it
         if (a.folder) {
           this.folders.load();
           const was = this.folders.filed.get(a.id);
@@ -625,6 +705,7 @@ class SessionList {
       case 'addFolder': this.folders.add(a.name); break;
       case 'renameFolder': this.folders.rename(a.name, a.to); break;
       case 'deleteFolder': for (const [id, entry] of this.folders.remove(a.name)) this.toMain(id, entry); break;
+      case 'setAreas': this.folders.setAreas(a.name, a.areas); break;
     }
   }
 
