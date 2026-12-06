@@ -157,6 +157,20 @@ LEAN_START = {               # (workspace, area, role) a session's debrief goes 
         (re.compile(r'runner-builder-'), 'crew', LEAN_TOOLS),
     ),
 }
+# A crew login (e1205-42): a LEAN_START route may name a login chooser, a command that, given the new session's name,
+# prints the config folder it starts in (a ~/.claude-* folder signed in to another account), or nothing for the
+# default. The workspace owns the rule (HIRE's kit reads its accounts' readings); the hive only runs it at spawn.
+LOGIN_CHOOSERS = {
+    (os.path.expanduser('~/hire'), 'runner', 'kit-lead'): (
+        'python3', '-I', os.path.expanduser('~/hire/docs/pass-off/runner/kit/crew_login.py')),
+}
+LOGIN_CHOOSER_SECONDS = 5
+DEFAULT_CONFIG = os.path.join(HOME, '.claude')
+# Claude Code keeps its peer list (ListAgents) and each session's messaging key in <config folder>/sessions, so
+# sessions in two config folders can't see or message each other. A crew folder's `sessions` is this one, linked.
+SHARED_REGISTRY = os.path.join(DEFAULT_CONFIG, 'sessions')
+READINGS = os.path.join(HIVE, 'usage')   # <config folder name>.json: a login's latest five-hour and weekly readings
+READING_FRESH_SECONDS = 30 * 60          # an older reading says nothing about whether to wake a session on that login
 TURN_END_HANDOFF = {         # (workspace, area, role): its holder is told to hand off as a turn ends past HANDOFF_TOKENS (e1130-88)
     (os.path.expanduser('~/hire'), 'hire', 'desk'): 'docs/pass-off/sessions/session-rules.md, The Desk (e1130-88)',
 }
@@ -492,7 +506,7 @@ def cmd_peers(a):
                        f"{parent.get('parent')} no debrief, so send the debrief your brief asks for before you hand "
                        "off.")
         if parent and parent.get('bgId'):
-            jobs = os.path.join(HOME, '.claude', 'jobs', parent['bgId'])
+            jobs = job_dir(parent['bgId'], parent.get('config'))
             out.append(f"Your job folder is `{jobs}`: scratch files go in `{jobs}/tmp`; anything the user should keep "
                        'goes in the work\'s own folder, not there.')
         if parent and parent.get('state'):
@@ -500,7 +514,14 @@ def cmd_peers(a):
                        f"its work: its state file is `{parent['state']}`, and its How-we-work block binds you too.")
         for m in moved.get(me.get('name'), [])[-3:]:
             out.append(f'A thread moved out of this session: {short(m, 120)}. Leave it to the session holding it now.')
-    if a.week is not None and a.week >= WEEK_WARNING:
+    login = my_login(me) if me else None
+    record_reading(login, week=a.week)
+    if login:   # a crew login: its usage is another account's, so say whose reading this is
+        tilde = login.replace(HOME, '~', 1)
+        out.append(f'This session runs on the login in `{tilde}`: '
+                   + (f'its weekly usage window is {a.week:g}% used.' if a.week is not None
+                      else 'no weekly usage reading for it yet.'))
+    elif a.week is not None and a.week >= WEEK_WARNING:
         out.append(f'The weekly usage window is {a.week:g}% used: keep messages to other sessions to what matters.')
     if not shown:
         out.append('\nNo other live sessions in this workspace.')
@@ -765,13 +786,10 @@ def resume_bg(st, prompt):
         pass
     if mode and '--permission-mode' not in flags:
         flags += ['--permission-mode', mode]
-    env = dict(os.environ)
+    env = login_env(config_of(t))   # its own folder; a waker's crew folder never carries over
     for k, v in (st.get('providerEnv') or {}).items():
         if isinstance(v, str) and not k.startswith('CLAUDE_'):
             env.setdefault(k, v)
-    config = t.split('/projects/')[0] if '/projects/' in t else ''
-    if config and os.path.abspath(config) != os.path.join(HOME, '.claude'):
-        env['CLAUDE_CONFIG_DIR'] = config
     try:
         p = subprocess.run([CLAUDE, '--bg', '--resume', st['sessionId'], *flags, '--', prompt], cwd=st.get('cwd'),
                            env=env, capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
@@ -849,12 +867,18 @@ def cmd_wake(a):
     sid = st['sessionId']
     reason = None
     tokens = context_tokens(st.get('linkScanPath')) if isinstance(st.get('linkScanPath'), str) else None
+    # The five-hour gate reads the login the woken session runs on: the sender's own reading when it is the same
+    # login, else that login's kept reading (none fresh: no gate). A crew session's usage is another account's.
+    mine, theirs = my_login(me), config_of(st.get('linkScanPath'))
+    record_reading(mine, five=a.usage)
+    five = a.usage if mine == theirs else five_hour_of(theirs)
     if sid in parked_ids():
         reason = 'it is parked in the panel'
     elif tokens and tokens > TOKEN_LIMIT and not first_line(text).startswith((KEEP_GOING, NEW_JOB)):
         reason = f'it is long ({kilo(tokens)} tokens)'
-    elif a.usage is not None and a.usage >= USAGE_LIMIT:
-        reason = f'the five-hour usage window is {a.usage:g}% used'
+    elif five is not None and five >= USAGE_LIMIT:
+        reason = (f'the five-hour usage window is {five:g}% used' if mine == theirs else
+                  f"the five-hour usage window of its login ({login_key(theirs)}) is {five:g}% used")
     elif not os.path.isdir(st.get('cwd') or ''):
         reason = f"its folder is gone ({st.get('cwd')})"
     flagged = unrecorded_approval(text)
@@ -943,6 +967,7 @@ def cmd_receive(a):
     my_id, my_name = me.get('sessionId', a.self or '?'), me.get('name', a.self or '?')
     sender = a.sender or 'unknown'
     now = time.time()
+    record_reading(my_login(me), five=a.usage)
     hour = [r for r in read_lines(LOG) if r.get('to') == my_name and r.get('from') == sender
             and r.get('dir') == 'in' and r.get('action') == 'deliver' and now - r.get('at', 0) < 3600]
     reason = None
@@ -1471,14 +1496,19 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         # nobody is at the window to sit down in it.
         tab = (kind == 'sit-down' and os.environ.get('HIVE_SPAWN') != 'bg' and since is None
                and panel_for(cwd))
+        config, login_note = None, None
         if tab:
             kid['token'] = secrets_token()
             kid['pending'] = True   # holds the name while the tab opens, outside the lock
         else:
-            bg_id, said = launch_bg(cwd, name, header + brief, lean_flags(without))
+            if lean:   # a crew session: its route's login chooser may place it in a crew folder (e1205-42)
+                config, login_note = choose_login(route, name)
+            bg_id, said = launch_bg(cwd, name, header + brief, lean_flags(without), config)
             if not bg_id:
                 return {'action': 'refused', 'reason': said}
             kid['bgId'] = bg_id
+            if config:
+                kid['config'] = config
         save_children(kids + [kid])
     where, note, the_id, message_as = 'background', None, kid.get('bgId'), None
     if kind == 'sit-down' and since is not None:
@@ -1506,13 +1536,18 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                  'first': ('unattended: ' if unattended else '') + ('successor: ' if successor else '')
                  + (f'successor of {my_name}: ' if state and not successor else '')
                  + (f'{kind}: ' if kind else '') + first_line(brief), **({'state': state} if state else {}),
-                 **({'overCeiling': over} if over else {})})
+                 **({'overCeiling': over} if over else {}), **({'config': config} if config else {}),
+                 **({'loginNote': login_note} if login_note else {})})
     if state and not own_open_tasks(me):   # handed off: the session that wrote the state file is done
         append(LOG, {'at': time.time(), 'dir': 'done', 'from': my_name, 'fromId': me.get('sessionId'),
                      'workspace': os.path.abspath(me.get('cwd') or os.getcwd()), 'how': f'handed off to {name}'})
     out = {'action': 'started', 'name': name, 'where': where, 'id': the_id}
     if kid.get('bgId') or (where == 'background' and the_id):
-        out['jobDir'] = os.path.join(HOME, '.claude', 'jobs', kid.get('bgId') or the_id)
+        out['jobDir'] = os.path.join(config or DEFAULT_CONFIG, 'jobs', kid.get('bgId') or the_id)
+    if config:
+        out['configDir'] = config   # the crew login its route's chooser picked
+    elif login_note:
+        out['loginNote'] = login_note   # the chooser ran and the session started in the default folder: why
     if state:
         out['state'] = state
     if over:
@@ -1590,15 +1625,151 @@ def lean_note(tools):
               'around it.')
 
 
-def launch_bg(cwd, name, prompt, flags=()):
+def config_of(transcript):
+    """The config folder a transcript lives under (…/<folder>/projects/…), or None for the default ~/.claude or
+    when the path says nothing."""
+    t = transcript if isinstance(transcript, str) else ''
+    config = t.split('/projects/')[0] if '/projects/' in t else ''
+    return os.path.abspath(config) if config and os.path.abspath(config) != DEFAULT_CONFIG else None
+
+
+def config_of_job(job, session_id=''):
+    """A background job's config folder (None for the default): from its session's transcript, as `resume_bg` reads
+    it, else from whichever ~/.claude* folder keeps the job."""
+    found = config_of(transcript_of(session_id)) if session_id else None
+    if found or not job:
+        return found
+    for d in sorted(glob.glob(os.path.join(HOME, '.claude*', 'jobs', job))):
+        return config_of(os.path.dirname(os.path.dirname(d)) + '/projects/')
+    return None
+
+
+def my_login(me):
+    """This session's config folder, None for the default: from its transcript, else from CLAUDE_CONFIG_DIR (the hook
+    runs hive.py with the session's environment; a session's first hook can run before its transcript exists)."""
+    found = config_of(transcript_of(me.get('sessionId') or '')) if me and me.get('sessionId') else None
+    env = os.environ.get('CLAUDE_CONFIG_DIR')
+    return found or (config_of(env.rstrip('/') + '/projects/') if env else None)
+
+
+def login_key(config):
+    return os.path.basename(config or DEFAULT_CONFIG)
+
+
+def record_reading(config, five=None, week=None):
+    """Keep a login's latest readings (READINGS/<folder name>.json): a session on another login reads them to decide
+    whether to wake a session on this one. Never fails the command it rides on."""
+    if five is None and week is None:
+        return
+    path = os.path.join(READINGS, login_key(config) + '.json')
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+        rec = rec if isinstance(rec, dict) else {}
+    except (OSError, ValueError):
+        rec = {}
+    now = time.time()
+    if five is not None:
+        rec.update(fiveHour=five, fiveHourAt=now)
+    if week is not None:
+        rec.update(week=week, weekAt=now)
+    try:
+        os.makedirs(READINGS, exist_ok=True)
+        with open(path + '.tmp', 'w') as f:
+            json.dump(rec, f)
+        os.replace(path + '.tmp', path)
+    except OSError:
+        pass
+
+
+def five_hour_of(config, now=None):
+    """A login's five-hour reading if one under READING_FRESH_SECONDS old was kept, else None."""
+    try:
+        with open(os.path.join(READINGS, login_key(config) + '.json')) as f:
+            rec = json.load(f)
+        at, five = rec.get('fiveHourAt'), rec.get('fiveHour')
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(five, (int, float)) or not isinstance(at, (int, float)):
+        return None
+    return five if (now or time.time()) - at < READING_FRESH_SECONDS else None
+
+
+def login_env(config):
+    """This process's environment for a `claude` run in `config` (None: the default folder). Without one,
+    CLAUDE_CONFIG_DIR is removed, so a crew session's folder never reaches a session it did not place there."""
+    env = dict(os.environ)
+    env.pop('CLAUDE_CONFIG_DIR', None)
+    if config:
+        env['CLAUDE_CONFIG_DIR'] = config
+    return env
+
+
+def job_dir(job, config=None):
+    """Where a background job's folder is: whichever ~/.claude* folder keeps it, else under `config`."""
+    for d in sorted(glob.glob(os.path.join(HOME, '.claude*', 'jobs', job))):
+        return d
+    return os.path.join(config or DEFAULT_CONFIG, 'jobs', job)
+
+
+def login_folder(path):
+    """(folder, None) when `path` names a config folder a crew session may start in, else (None, why not): one
+    existing directory directly under ~ called .claude-<name>, not the default, whose `sessions` is the shared
+    registry. A folder with no `sessions` yet gets the link; one with its own is refused (ListAgents and SendMessage
+    there would see none of the other sessions), and the reason says how to link it."""
+    lines = (path or '').strip().splitlines()
+    if len(lines) != 1:
+        return None, 'the login chooser printed more than one line'
+    folder = os.path.abspath(os.path.expanduser(lines[0].strip()))
+    if os.path.dirname(folder) != HOME or not re.fullmatch(r'\.claude-[A-Za-z0-9._-]+', os.path.basename(folder)):
+        return None, f'the login chooser named {short(folder, 80)}, not a ~/.claude-* folder'
+    if not os.path.isdir(folder) or os.path.islink(folder) or os.path.realpath(folder) == os.path.realpath(DEFAULT_CONFIG):
+        return None, f'{folder} is not a folder of its own'
+    sessions = os.path.join(folder, 'sessions')
+    if not os.path.lexists(sessions):
+        try:
+            os.symlink(SHARED_REGISTRY, sessions)
+        except OSError as e:
+            return None, f'{sessions} could not be linked to {SHARED_REGISTRY}: {e.strerror}'
+    if os.path.realpath(sessions) != os.path.realpath(SHARED_REGISTRY):
+        return None, (f'{sessions} is not {SHARED_REGISTRY}, so a session there could not list or message the others; '
+                      f'move it aside and link it once: `mv {sessions} {sessions}.own && ln -s {SHARED_REGISTRY} '
+                      f'{sessions}`')
+    return folder, None
+
+
+def choose_login(route, name):
+    """(config folder, None) when `route`'s login chooser places the new session `name` in a crew folder, else
+    (None, why not), or (None, None) when the route has no chooser. Fails to the default: a chooser that fails,
+    takes longer than LOGIN_CHOOSER_SECONDS, prints nothing or prints a folder login_folder refuses."""
+    import subprocess
+    cmd = LOGIN_CHOOSERS.get(role_key(route, LOGIN_CHOOSERS) if route else None)
+    if not cmd:
+        return None, None
+    try:
+        p = subprocess.run([*cmd, name], cwd=HOME, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=LOGIN_CHOOSER_SECONDS, env=login_env(None))
+    except subprocess.TimeoutExpired:
+        return None, f'the login chooser took longer than {LOGIN_CHOOSER_SECONDS:g} s'
+    except OSError as e:
+        return None, f'the login chooser did not run: {e.strerror}'
+    if p.returncode != 0:
+        return None, f'the login chooser exited {p.returncode}'
+    if not p.stdout.strip():
+        return None, 'the login chooser named no folder'
+    return login_folder(p.stdout)
+
+
+def launch_bg(cwd, name, prompt, flags=(), config=None):
     """`claude --bg`: returns (its id, None) or (None, why it did not start). `flags` go before `--` (a lean start's);
-    Claude Code keeps them as the job's respawn flags, so a respawn and `resume_bg` start it the same way."""
+    Claude Code keeps them as the job's respawn flags, so a respawn and `resume_bg` start it the same way. `config`:
+    the crew folder its login chooser picked; without one it starts in the default folder, whatever this one's."""
     import subprocess
     try:
         # no stdin: `claude --bg` appends what it reads there to the prompt, and a brief given as `< file` is still
         # readable from the start of the file, so the session got its brief twice
         p = subprocess.run([CLAUDE, '--bg', '-n', name, *flags, '--', prompt], cwd=cwd, stdin=subprocess.DEVNULL,
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=60, env=login_env(config))
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, f'claude --bg did not start: {e}'
     said = (p.stdout + p.stderr).strip()
@@ -2040,9 +2211,10 @@ def stop_session(target):
     import signal, subprocess
     if target.get('kind') == 'bg':
         job = target.get('jobId') or str(target.get('sessionId', ''))[:8]
-        try:
+        try:   # in the job's own config folder: `claude stop` finds a job only through its folder's daemon
             p = subprocess.run([CLAUDE, 'stop', job], cwd=target.get('cwd') if os.path.isdir(target.get('cwd') or '')
-                               else HOME, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+                               else HOME, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                               env=login_env(config_of_job(job, target.get('sessionId') or '')))
         except (OSError, subprocess.TimeoutExpired) as e:
             return f'claude stop {job} failed: {e}'
         return None if p.returncode == 0 else f'claude stop {job} failed: ' + short((p.stdout + p.stderr).strip(), 160)
@@ -2335,8 +2507,12 @@ def cmd_role(a):
               "working through subagents; check the area's git log before replacing it. Role recorded.", file=sys.stderr)
     append(LOG, {'at': time.time(), 'dir': 'role', **stamp_of(me, a), 'workspace': workspace_arg(a.workspace),
                  'area': label(a.area, 60, 'area'), 'role': label(a.role, 40, 'role')})
+    moved = 0
     if held and held.get('fromId') and held['fromId'] != me.get('sessionId') and not roles_of(held['fromId']):
-        forward_held(held, me)   # the replaced holder holds no role now: its waiting mail is the new holder's
+        moved = forward_held(held, me)   # the replaced holder holds no role now: its waiting mail is the new holder's
+    print(f"{me.get('name')} holds the {label(a.role, 40, 'role')} role for {label(a.area, 60, 'area')} in "
+          f"{workspace_arg(a.workspace)}" + (f'; {moved} message(s) held for {held.get("from")} now wait for you'
+                                             if moved else '') + '.')
     return 0
 
 
@@ -2575,7 +2751,18 @@ def cmd_note(a):
         print('note: say what the fact is', file=sys.stderr)
         return 2
     me = writer(a)
+    # A debrief or paused line left as a note (when SendMessage could not reach the lead) marks the session as the
+    # message would have, with the same open-task check, so its parent can still close it.
+    kind = mark_kind(text)
+    tasks = own_open_tasks(me) if kind == 'done' else []
+    if tasks:
+        print(refusal(tasks, 'this debrief note', me.get('name') or '<name>'), file=sys.stderr)
+        return 1
     append(LOG, {'at': time.time(), 'dir': 'note', **stamp_of(me, a), 'text': text})
+    if kind == 'done':
+        set_mark(me, a, 'done', how='debrief note')
+    elif kind == 'paused':
+        mark_sent(me, a, text, to=None)
     return 0
 
 

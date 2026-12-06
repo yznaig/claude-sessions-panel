@@ -51,7 +51,7 @@ class Hive(unittest.TestCase):
                     '    print(json.dumps({"is_error": False, "structured_output": json.loads(s)}))\n'
                     '    sys.exit(0)\n'
                     f'open({self.spawned!r}, "a").write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd(), '
-                    '"stdin": os.path.realpath("/proc/self/fd/0")}) +"\\n")\n'
+                    '"stdin": os.path.realpath("/proc/self/fd/0"), "config": os.environ.get("CLAUDE_CONFIG_DIR")}) +"\\n")\n'
                     'if "-n" in sys.argv: print("backgrounded · abcd1234 · " + sys.argv[sys.argv.index("-n") + 1])\n')
         os.chmod(path, 0o755)
         return path
@@ -70,7 +70,8 @@ class Hive(unittest.TestCase):
             json.dump({'away': on, 'since': int((time.time() - 60) * 1000) if on else None}, f)
 
     def run_hive(self, *args, stdin='', self_id='me-0001', ok=True, full=False, env_extra=None):
-        env = dict(os.environ, HOME=self.home, HIVE_CLAUDE=self.fake_claude(), **(env_extra or {}))
+        env = dict({k: v for k, v in os.environ.items() if k != 'CLAUDE_CONFIG_DIR'}, HOME=self.home,
+                   HIVE_CLAUDE=self.fake_claude(), **(env_extra or {}))
         p = subprocess.run([sys.executable, '-I', HIVE, '--self', self_id, *args], input=stdin,
                            capture_output=True, text=True, env=env, timeout=30)
         if ok:
@@ -326,12 +327,12 @@ class Hive(unittest.TestCase):
             f.write(text)
         return path
 
-    def spawn(self, name, *flags, who='me-0001', brief='Dig into the delay-notice drafts.', full=False):
+    def spawn(self, name, *flags, who='me-0001', brief='Dig into the delay-notice drafts.', full=False, env_extra=None):
         flags = tuple(f for f in self.kind_flags(flags) if f != 'no-kind')
         if '--successor' in flags and '--state' not in flags and 'no-state' not in flags:
             flags = (*flags, '--state', self.state())   # a successor starts from the state file its session wrote
         flags = tuple(f for f in flags if f != 'no-state')
-        p = self.run_hive('spawn', '--name', name, *flags, stdin=brief, self_id=who, ok=False, full=True)
+        p = self.run_hive('spawn', '--name', name, *flags, stdin=brief, self_id=who, ok=False, full=True, env_extra=env_extra)
         return (json.loads(p.stdout), p) if full else json.loads(p.stdout)
 
     def test_a_sub_session_starts_in_the_background_knowing_its_parent(self):
@@ -2718,6 +2719,270 @@ class Asleep(unittest.TestCase):
     def _mk_children(self):
         os.makedirs(os.path.join(self.home, '.claude', 'session-hive'), exist_ok=True)
         return os.path.join(self.home, '.claude', 'session-hive', 'children.json')
+
+
+
+class CrewLogin(unittest.TestCase):
+    """A crew login (e1205-42): the kit lead's crew starts on the login HIRE's chooser picks, shares the one registry
+    ListAgents and SendMessage read, and is stopped, woken and told its job folder in that login's folder.
+    Borrows Hive's and Asleep's fixtures, not their tests."""
+    (register, transcript, fake_claude, spawns, run_hive, log, spawn, kind_flags, state, make_peer_a_child,
+     kit_lead_role, children_file, kid, ready_kid, add_log, snapshot) = (
+        Hive.register, Hive.transcript, Hive.fake_claude, Hive.spawns, Hive.run_hive, Hive.log, Hive.spawn,
+        Hive.kind_flags, Hive.state, Hive.make_peer_a_child, Hive.kit_lead_role, Hive.children_file, Hive.kid,
+        Hive.ready_kid, Hive.add_log, Hive.snapshot)
+    job, iso, wake = Asleep.job, Asleep.iso, Asleep.wake
+    default_kind = 'errand'
+
+    def setUp(self):
+        Hive.setUp(self)
+        self.repo = os.path.join(self.home, 'repo')
+        os.makedirs(self.repo)
+        self.max2 = self.crew_folder()
+
+    def crew_folder(self, name='.claude-crew-max2', linked=True):
+        folder = os.path.join(self.home, name)
+        os.makedirs(folder, exist_ok=True)
+        if linked:
+            os.symlink(self.sessions, os.path.join(folder, 'sessions'))
+        return folder
+
+    def chooser(self, body):
+        """HIRE's login chooser at its path under the test HOME, running `body`; returns the file of names it was run with."""
+        path = os.path.join(self.home, 'hire', 'docs', 'pass-off', 'runner', 'kit', 'crew_login.py')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        ran = os.path.join(self.home, 'chooser-ran.ndjson')
+        with open(path, 'w') as f:
+            f.write(f'import json, sys, time\nopen({ran!r}, "a").write(json.dumps(sys.argv[1:]) + "\\n")\n{body}\n')
+        return ran
+
+    def ran(self, path):
+        try:
+            with open(path) as f:
+                return [json.loads(l) for l in f]
+        except OSError:
+            return []
+
+    def as_kit_lead(self):
+        self.make_peer_a_child()
+        self.run_hive('role', *self.kit_lead_role(), self_id='peer-0002')
+
+    # --- spawn ---
+
+    def test_a_crew_session_starts_on_the_login_its_chooser_picks(self):
+        ran = self.chooser(f'print({self.max2!r})')
+        self.as_kit_lead()
+        r = self.spawn('runner-builder-b300', who='peer-0002')
+        self.assertEqual(r['action'], 'started', r)
+        self.assertEqual(self.ran(ran), [['runner-builder-b300']])
+        self.assertEqual(self.spawns()[-1]['config'], self.max2)
+        self.assertEqual((r['configDir'], r['jobDir']), (self.max2, os.path.join(self.max2, 'jobs', 'abcd1234')))
+        self.assertNotIn('loginNote', r)
+        kid = [k for k in self.children_file() if k['name'] == 'runner-builder-b300'][0]
+        self.assertEqual(kid['config'], self.max2)
+        spawn = [x for x in self.log() if x.get('dir') == 'spawn'][-1]
+        self.assertEqual(spawn['config'], self.max2, 'the spawn event names the folder')
+
+    def test_a_kit_lead_successor_picks_its_login_again(self):
+        ran = self.chooser(f'print({self.max2!r})')
+        self.as_kit_lead()
+        r = self.spawn('kit-lead-71', '--successor', who='peer-0002', brief='Carry on from the state file.')
+        self.assertEqual((r['action'], r.get('configDir')), ('started', self.max2), r)
+        self.assertEqual(self.ran(ran), [['kit-lead-71']])
+
+    def test_a_chooser_that_names_no_usable_folder_leaves_the_crew_session_on_the_default_login(self):
+        own = self.crew_folder('.claude-crew-max1', linked=False)
+        os.makedirs(os.path.join(own, 'sessions'))
+        os.symlink(os.path.join(self.home, '.claude'), os.path.join(self.home, '.claude-alias'))
+        self.as_kit_lead()
+        cases = [('print("")', 'named no folder'),
+                 ('print("/tmp")', 'not a ~/.claude-* folder'),
+                 (f'print({os.path.join(self.home, ".claude")!r})', 'not a ~/.claude-* folder'),
+                 (f'print({os.path.join(self.home, ".claude-gone")!r})', 'is not a folder of its own'),
+                 (f'print({os.path.join(self.home, ".claude-alias")!r})', 'is not a folder of its own'),
+                 (f'print({self.max2!r}); print({self.max2!r})', 'more than one line'),
+                 ('sys.exit(3)', 'exited 3'),
+                 ('time.sleep(10)', 'longer than 5 s'),
+                 (f'print({own!r})', 'so a session there could not list or message the others')]
+        for n, (body, why) in enumerate(cases):
+            self.chooser(body)
+            r = self.spawn(f'runner-builder-c{n}', who='peer-0002', env_extra={'CLAUDE_CONFIG_DIR': self.max2})
+            self.assertEqual(r['action'], 'started', (body, r))
+            self.assertIn(why, r.get('loginNote', ''), body)
+            self.assertNotIn('configDir', r)
+            self.assertIsNone(self.spawns()[-1]['config'], f'{body}: an inherited folder is cleared')
+            self.assertEqual(r['jobDir'], os.path.join(self.home, '.claude', 'jobs', 'abcd1234'))
+        self.assertFalse(os.path.islink(os.path.join(own, 'sessions')), 'a folder with its own registry is left as it is')
+        self.assertIn(f'ln -s {self.sessions} {own}/sessions', r['loginNote'])
+
+    def test_a_crew_folder_with_no_registry_yet_is_linked_to_the_shared_one(self):
+        fresh = self.crew_folder('.claude-crew-max3', linked=False)
+        self.chooser(f'print({fresh!r})')
+        self.as_kit_lead()
+        r = self.spawn('runner-triage-1205z', who='peer-0002')
+        self.assertEqual(r.get('configDir'), fresh, r)
+        link = os.path.join(fresh, 'sessions')
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.path.realpath(link), os.path.realpath(self.sessions))
+
+    def test_a_non_crew_name_never_runs_the_chooser_and_never_inherits_a_crew_folder(self):
+        ran = self.chooser(f'print({self.max2!r})')
+        self.as_kit_lead()
+        r = self.spawn('notes-errand', who='peer-0002', env_extra={'CLAUDE_CONFIG_DIR': self.max2})
+        self.assertEqual(r['action'], 'started')
+        self.assertNotIn('loginNote', r)
+        self.assertIsNone(self.spawns()[-1]['config'])
+        r = self.spawn('runner-builder-x1', env_extra={'CLAUDE_CONFIG_DIR': self.max2})   # work-aa holds no kit-lead role
+        self.assertEqual(r['action'], 'started')
+        self.assertIsNone(self.spawns()[-1]['config'])
+        r = self.spawn('runner-builder-x2', '--kind', 'sit-down', who='peer-0002')   # a sit-down never starts lean
+        self.assertEqual(r['action'], 'started')
+        self.assertIsNone(self.spawns()[-1]['config'])
+        self.assertEqual(self.ran(ran), [], 'only a crew name on the route runs it')
+
+    def test_a_crew_session_is_told_the_job_folder_in_its_own_login(self):
+        self.chooser(f'print({self.max2!r})')
+        self.as_kit_lead()
+        self.spawn('runner-builder-b301', who='peer-0002')
+        os.makedirs(os.path.join(self.max2, 'jobs', 'abcd1234'))
+        p = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.register(p.pid, 'abcd1234-5555', 'runner-builder-b301', '/work/repo')
+        told = self.run_hive('peers', self_id='abcd1234-5555')
+        folder = os.path.join(self.max2, 'jobs', 'abcd1234')
+        self.assertIn(f'Your job folder is `{folder}`: scratch files go in `{folder}/tmp`', told)
+
+    # --- stop, close and the debrief ---
+
+    def crew_transcript(self, sid, folder=None):
+        d = os.path.join(folder or self.max2, 'projects', '-work-repo')
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, sid + '.jsonl'), 'w') as f:
+            f.write(json.dumps({'type': 'user', 'message': {'content': 'go'}}) + '\n')
+
+    def test_close_stops_a_crew_session_in_its_own_folder(self):
+        self.ready_kid(kind='bg')
+        self.crew_transcript('kid-0004')
+        self.run_hive('done', self_id='kid-0004')
+        self.assertIn('Closed kid-cc', self.run_hive('close', '--name', 'kid-cc'))
+        self.assertEqual((self.spawns()[-1]['argv'], self.spawns()[-1]['config']), (['stop', 'kidjob01'], self.max2))
+
+    def test_close_finds_a_crew_job_by_its_folder_when_the_transcript_is_missing(self):
+        self.ready_kid(kind='bg')
+        os.makedirs(os.path.join(self.max2, 'jobs', 'kidjob01'))
+        self.run_hive('done', self_id='kid-0004')
+        self.run_hive('close', '--name', 'kid-cc')
+        self.assertEqual(self.spawns()[-1]['config'], self.max2)
+
+    def test_a_crew_lead_stops_a_default_session_in_the_default_folder(self):
+        self.ready_kid(kind='bg')
+        self.run_hive('done', self_id='kid-0004')
+        self.run_hive('close', '--name', 'kid-cc', env_extra={'CLAUDE_CONFIG_DIR': self.max2})
+        self.assertIsNone(self.spawns()[-1]['config'])
+
+    def test_a_debrief_left_as_a_note_marks_the_session_ready_to_close(self):
+        self.ready_kid(kind='bg')
+        self.run_hive('note', 'Debrief from sub-session kid-cc: landed the fix; SendMessage was refused', self_id='kid-0004')
+        done = [x for x in self.log() if x.get('dir') == 'done']
+        self.assertEqual(done[-1]['how'], 'debrief note')
+        self.assertIn('Closed kid-cc', self.run_hive('close', '--name', 'kid-cc'))
+
+    def test_a_paused_note_marks_paused_and_a_plain_note_marks_nothing(self):
+        self.ready_kid(kind='bg')
+        self.run_hive('note', 'max2 reset moved to 23:59', self_id='kid-0004')
+        self.assertFalse([x for x in self.log() if x.get('dir') in ('done', 'paused')])
+        self.run_hive('note', 'Paused from sub-session kid-cc: waiting on the landing lock', self_id='kid-0004')
+        self.assertEqual([x for x in self.log() if x.get('dir') == 'paused'][-1]['what'], 'the landing lock')
+        self.assertIn('is paused, waiting on the landing lock',
+                      self.run_hive('close', '--name', 'kid-cc', ok=False, full=True).stderr)
+
+    def test_a_debrief_note_is_refused_while_a_background_task_is_open(self):
+        self.ready_kid(kind='bg')
+        self.transcript('kid-0004', '/work/repo', [
+            {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 't1', 'name': 'Bash',
+                                                           'input': {'command': 'npm test', 'run_in_background': True,
+                                                                     'description': 'Run the suite'}}]}},
+            {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 't1',
+                                                      'content': 'Command running in background with ID: b1'}]}}])
+        p = self.run_hive('note', 'Debrief from sub-session kid-cc: done', self_id='kid-0004', ok=False, full=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('Run the suite', p.stderr)
+        log = os.path.join(self.home, '.claude', 'session-hive', 'log.ndjson')
+        self.assertFalse(os.path.exists(log) and [x for x in self.log() if x.get('dir') in ('note', 'done')], 'nothing written')
+
+    # --- the usage gate and the weekly line ---
+
+    def crew_job(self, name, short, folder=None):
+        """A retired background job whose transcript lives in a crew folder."""
+        sid = self.job(name, short)
+        folder = folder or self.max2
+        path = os.path.join(self.home, '.claude', 'jobs', short, 'state.json')
+        with open(path) as f:
+            st = json.load(f)
+        old = st['linkScanPath']
+        st['linkScanPath'] = os.path.join(folder, 'projects', '-work-repo', sid + '.jsonl')
+        os.makedirs(os.path.dirname(st['linkScanPath']), exist_ok=True)
+        os.replace(old, st['linkScanPath'])
+        with open(path, 'w') as f:
+            json.dump(st, f)
+        return sid
+
+    def reading(self, folder_name, five, age=0):
+        d = os.path.join(self.home, '.claude', 'session-hive', 'usage')
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, folder_name + '.json'), 'w') as f:
+            json.dump({'fiveHour': five, 'fiveHourAt': time.time() - age}, f)
+
+    def test_the_senders_five_hour_reading_does_not_hold_a_session_on_another_login(self):
+        self.crew_job('runner-builder-b310', 'beef0010')
+        self.assertEqual(self.wake('runner-builder-b310', usage=90)['action'], 'woke')
+        self.assertEqual(self.spawns()[-1]['config'], self.max2, 'resumed in its own folder')
+        self.crew_job('runner-builder-b311', 'beef0011')
+        self.reading('.claude-crew-max2', 88)
+        v = self.wake('runner-builder-b311', usage=10)
+        self.assertEqual(v['action'], 'hold')
+        self.assertIn('five-hour usage window of its login (.claude-crew-max2) is 88% used', v['reason'])
+        self.crew_job('runner-builder-b312', 'beef0012')
+        self.reading('.claude-crew-max2', 88, age=3600)
+        self.assertEqual(self.wake('runner-builder-b312', usage=90)['action'], 'woke', 'an old reading says nothing')
+
+    def test_a_crew_sender_wakes_a_default_session_by_the_default_logins_kept_reading(self):
+        crew = {'CLAUDE_CONFIG_DIR': self.max2}
+        self.job('desk-40', 'dddd0040')
+        self.assertEqual(self.wake('desk-40', usage=95, env=crew)['action'], 'woke', 'no reading of the default login')
+        self.assertIsNone(self.spawns()[-1]['config'], "the waker's crew folder does not carry over")
+        self.job('desk-41', 'dddd0041')
+        self.reading('.claude', 80)
+        v = self.wake('desk-41', usage=5, env=crew)
+        self.assertEqual(v['action'], 'hold')
+        self.assertIn('of its login (.claude) is 80% used', v['reason'])
+        self.job('desk-42', 'dddd0042')
+        self.assertEqual(self.wake('desk-42', usage=80)['action'], 'hold', 'same login: the sender\'s own reading, as before')
+
+    def test_a_reading_is_kept_for_the_login_it_came_from(self):
+        self.run_hive('receive', '--from', 'work-bb', '--usage', '42', stdin='hi',
+                      env_extra={'CLAUDE_CONFIG_DIR': self.max2})
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'usage', '.claude-crew-max2.json')) as f:
+            self.assertEqual(json.load(f)['fiveHour'], 42)
+
+    def test_a_crew_session_is_told_whose_weekly_reading_it_sees(self):
+        crew = {'CLAUDE_CONFIG_DIR': self.max2}
+        told = self.run_hive('peers', '--week', '40', env_extra=crew)
+        self.assertIn('This session runs on the login in `~/.claude-crew-max2`: its weekly usage window is 40% used.', told)
+        self.assertIn('no weekly usage reading for it yet', self.run_hive('peers', env_extra=crew))
+        plain = self.run_hive('peers', '--week', '40')
+        self.assertNotIn('weekly usage', plain, 'the default login says nothing under the warning line')
+        self.assertIn('The weekly usage window is 80% used', self.run_hive('peers', '--week', '80'))
+
+    def test_a_crew_session_found_by_its_transcript_not_its_environment(self):
+        self.crew_transcript('me-0001')
+        self.assertIn('runs on the login in `~/.claude-crew-max2`', self.run_hive('peers', '--week', '12'))
+
+    # --- role ---
+
+    def test_role_says_what_it_recorded(self):
+        out = self.run_hive('role', *self.kit_lead_role())
+        self.assertEqual(out.strip(), f"work-aa holds the kit-lead role for runner in {os.path.join(self.home, 'hire')}.")
 
 
 if __name__ == '__main__':

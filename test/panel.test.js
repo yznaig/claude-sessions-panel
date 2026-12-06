@@ -2075,3 +2075,19 @@ withHarness('a stopped session with no transcript leaves the saved list once it 
   h.step(23 * H);
   same((h.globalState.get(OPEN_KEY) || []).map(e => e.id), [h.id('kept')]);
 });
+
+// A session started with CLAUDE_CONFIG_DIR (a crew session on another login, e1205-42) keeps its transcript
+// under that folder's projects: the panel finds it there, so its turns and token count show.
+withHarness("a session on another login has its transcript found in that login's folder", h => {
+  const { transcriptFor } = require('../transcript');
+  const id = h.id('crew');
+  const folder = h.proj.replace(/[^a-zA-Z0-9]/g, '-');
+  const file = path.join(h.home, '.claude-crew-max2/projects', folder, id + '.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, L.stamped('Working.', h.now) + '\n');
+  eq(transcriptFor({ sessionId: id, cwd: h.proj }), file);
+  const mine = path.join(h.home, '.claude/projects', folder, id + '.jsonl');
+  fs.mkdirSync(path.dirname(mine), { recursive: true });
+  fs.writeFileSync(mine, L.stamped('Working.', h.now) + '\n');
+  eq(transcriptFor({ sessionId: id, cwd: h.proj }), mine, "~/.claude's own copy comes first");
+});

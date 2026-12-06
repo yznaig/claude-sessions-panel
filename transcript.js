@@ -1,6 +1,6 @@
 // Claude Code transcripts: the session's title, whether its last turn was a "Good to close",
 // and the reply it is waiting on you to read, with what that reply will cost you.
-// Reads ~/.claude/projects/<folder>/<session id>.jsonl; each file once, then only what was added.
+// Reads ~/.claude*/projects/<folder>/<session id>.jsonl; each file once, then only what was added.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -56,27 +56,42 @@ const INDEX_MS = 30e3;
 const MISS_RETRY_MS = 5e3;
 let transcriptIndex = null; // { at, home, byId: Map<sessionId, file> }
 
-function indexedTranscript(projects, id) {
+// Every config folder's projects: ~/.claude's first, then each other ~/.claude* (a session started
+// with CLAUDE_CONFIG_DIR, such as a crew session on another login, keeps its transcript there).
+function projectsFolders(home = os.homedir()) {
+  const out = [path.join(home, '.claude', 'projects')];
+  let names = [];
+  try { names = fs.readdirSync(home).filter(d => d.startsWith('.claude') && d !== '.claude').sort(); } catch { /* none */ }
+  for (const d of names) out.push(path.join(home, d, 'projects'));
+  return out;
+}
+
+function indexedTranscript(home, id) {
   const now = Date.now();
-  if (!transcriptIndex || transcriptIndex.home !== projects || now - transcriptIndex.at > INDEX_MS) {
+  if (!transcriptIndex || transcriptIndex.home !== home || now - transcriptIndex.at > INDEX_MS) {
     const byId = new Map();
-    let dirs = [];
-    try { dirs = fs.readdirSync(projects); } catch { /* no projects dir */ }
-    for (const d of dirs) {
-      let files;
-      try { files = fs.readdirSync(path.join(projects, d)); } catch { continue; }
-      for (const f of files) if (f.endsWith('.jsonl')) byId.set(f.slice(0, -6), path.join(projects, d, f));
+    for (const projects of projectsFolders(home)) {
+      let dirs = [];
+      try { dirs = fs.readdirSync(projects); } catch { continue; /* no projects dir */ }
+      for (const d of dirs) {
+        let files;
+        try { files = fs.readdirSync(path.join(projects, d)); } catch { continue; }
+        for (const f of files) {
+          const sid = f.slice(0, -6);
+          if (f.endsWith('.jsonl') && !byId.has(sid)) byId.set(sid, path.join(projects, d, f));
+        }
+      }
     }
-    transcriptIndex = { at: now, home: projects, byId };
+    transcriptIndex = { at: now, home, byId };
   }
   return transcriptIndex.byId.get(id) || null;
 }
 
 function transcriptFor(rec) {
-  const projects = path.join(os.homedir(), '.claude', 'projects');
-  const direct = path.join(projects, String(rec.cwd || '').replace(/[^a-zA-Z0-9]/g, '-'), rec.sessionId + '.jsonl');
+  const home = os.homedir();
+  const direct = path.join(home, '.claude', 'projects', String(rec.cwd || '').replace(/[^a-zA-Z0-9]/g, '-'), rec.sessionId + '.jsonl');
   if (fs.existsSync(direct)) return direct;
-  const found = indexedTranscript(projects, String(rec.sessionId));
+  const found = indexedTranscript(home, String(rec.sessionId));
   return found && fs.existsSync(found) ? found : null;
 }
 
