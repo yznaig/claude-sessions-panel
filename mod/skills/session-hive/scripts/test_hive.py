@@ -71,7 +71,8 @@ class Hive(unittest.TestCase):
 
     def run_hive(self, *args, stdin='', self_id='me-0001', ok=True, full=False, env_extra=None):
         env = dict({k: v for k, v in os.environ.items() if k != 'CLAUDE_CONFIG_DIR'}, HOME=self.home,
-                   HIVE_CLAUDE=self.fake_claude(), **(env_extra or {}))
+                   HIVE_CLAUDE=self.fake_claude())
+        env.update(env_extra or {})
         p = subprocess.run([sys.executable, '-I', HIVE, '--self', self_id, *args], input=stdin,
                            capture_output=True, text=True, env=env, timeout=30)
         if ok:
@@ -2741,8 +2742,15 @@ class CrewLogin(unittest.TestCase):
         self.max2 = self.crew_folder()
 
     def crew_folder(self, name='.claude-crew-max2', linked=True):
+        """A crew login folder set up as the kit sets it up: settings.json and plugins linked to ~/.claude's, and
+        (`linked`) its sessions too."""
         folder = os.path.join(self.home, name)
         os.makedirs(folder, exist_ok=True)
+        for part in ('settings.json', 'plugins'):
+            shared = os.path.join(self.home, '.claude', part)
+            if not os.path.lexists(shared):
+                os.makedirs(shared) if part == 'plugins' else open(shared, 'w').write('{}')
+            os.symlink(shared, os.path.join(folder, part))
         if linked:
             os.symlink(self.sessions, os.path.join(folder, 'sessions'))
         return folder
@@ -2794,6 +2802,9 @@ class CrewLogin(unittest.TestCase):
         own = self.crew_folder('.claude-crew-max1', linked=False)
         os.makedirs(os.path.join(own, 'sessions'))
         os.symlink(os.path.join(self.home, '.claude'), os.path.join(self.home, '.claude-alias'))
+        bare = os.path.join(self.home, '.claude-bare')
+        os.makedirs(bare)
+        os.symlink(self.sessions, os.path.join(bare, 'sessions'))
         self.as_kit_lead()
         cases = [('print("")', 'named no folder'),
                  ('print("/tmp")', 'not a ~/.claude-* folder'),
@@ -2803,6 +2814,7 @@ class CrewLogin(unittest.TestCase):
                  (f'print({self.max2!r}); print({self.max2!r})', 'more than one line'),
                  ('sys.exit(3)', 'exited 3'),
                  ('time.sleep(10)', 'longer than 5 s'),
+                 (f'print({bare!r})', 'so the hive would not run there'),
                  (f'print({own!r})', 'so a session there could not list or message the others')]
         for n, (body, why) in enumerate(cases):
             self.chooser(body)
@@ -2814,6 +2826,31 @@ class CrewLogin(unittest.TestCase):
             self.assertEqual(r['jobDir'], os.path.join(self.home, '.claude', 'jobs', 'abcd1234'))
         self.assertFalse(os.path.islink(os.path.join(own, 'sessions')), 'a folder with its own registry is left as it is')
         self.assertIn(f'ln -s {self.sessions} {own}/sessions', r['loginNote'])
+
+    def test_a_workspace_without_its_chooser_yet_says_nothing_about_logins(self):
+        self.as_kit_lead()
+        r = self.spawn('runner-builder-b302', who='peer-0002')
+        self.assertEqual(r['action'], 'started')
+        self.assertNotIn('loginNote', r)
+        self.assertIsNone(self.spawns()[-1]['config'])
+
+    def test_a_crew_session_that_will_not_start_on_its_login_starts_on_the_default(self):
+        self.chooser(f'print({self.max2!r})')
+        self.as_kit_lead()
+        fake = os.path.join(self.home, 'claude-picky')
+        with open(fake, 'w') as f:
+            f.write(f'#!/bin/sh\nif [ -n "$CLAUDE_CONFIG_DIR" ]; then echo "Not logged in"; exit 1; fi\n'
+                    f'exec {self.fake_claude()} "$@"\n')
+        os.chmod(fake, 0o755)
+        r = self.spawn('runner-builder-b303', who='peer-0002', env_extra={'HIVE_CLAUDE': fake})
+        self.assertEqual(r['action'], 'started', r)
+        self.assertNotIn('configDir', r)
+        self.assertIn('Not logged in', r['loginNote'])
+        self.assertIsNone(self.spawns()[-1]['config'])
+
+    def test_a_lead_that_logs_a_debrief_as_a_note_is_not_marked(self):
+        self.run_hive('note', 'Debrief from sub-session kid-cc: relayed for the record')
+        self.assertFalse([x for x in self.log() if x.get('dir') == 'done'])
 
     def test_a_crew_folder_with_no_registry_yet_is_linked_to_the_shared_one(self):
         fresh = self.crew_folder('.claude-crew-max3', linked=False)
@@ -2874,6 +2911,14 @@ class CrewLogin(unittest.TestCase):
         self.run_hive('close', '--name', 'kid-cc')
         self.assertEqual(self.spawns()[-1]['config'], self.max2)
 
+    def test_close_goes_by_the_folder_that_keeps_the_job_over_a_bigger_transcript_elsewhere(self):
+        self.ready_kid(kind='bg')
+        os.makedirs(os.path.join(self.home, '.claude', 'jobs', 'kidjob01'))
+        self.crew_transcript('kid-0004')
+        self.run_hive('done', self_id='kid-0004')
+        self.run_hive('close', '--name', 'kid-cc')
+        self.assertIsNone(self.spawns()[-1]['config'])
+
     def test_a_crew_lead_stops_a_default_session_in_the_default_folder(self):
         self.ready_kid(kind='bg')
         self.run_hive('done', self_id='kid-0004')
@@ -2896,6 +2941,11 @@ class CrewLogin(unittest.TestCase):
         self.assertIn('is paused, waiting on the landing lock',
                       self.run_hive('close', '--name', 'kid-cc', ok=False, full=True).stderr)
 
+    def test_a_note_whose_first_line_is_not_a_debrief_marks_nothing(self):
+        self.ready_kid(kind='bg')
+        self.run_hive('note', 'Debrief from\nsub-session kid-cc: draft only', self_id='kid-0004')
+        self.assertFalse([x for x in self.log() if x.get('dir') == 'done'])
+
     def test_a_debrief_note_is_refused_while_a_background_task_is_open(self):
         self.ready_kid(kind='bg')
         self.transcript('kid-0004', '/work/repo', [
@@ -2912,20 +2962,30 @@ class CrewLogin(unittest.TestCase):
 
     # --- the usage gate and the weekly line ---
 
-    def crew_job(self, name, short, folder=None):
-        """A retired background job whose transcript lives in a crew folder."""
+    def crew_job(self, name, short, folder=None, link=True):
+        """A retired background job kept in a crew folder: its state.json under that folder's jobs/, its transcript
+        under its projects/ (`link=False`: its state names no transcript)."""
         sid = self.job(name, short)
         folder = folder or self.max2
-        path = os.path.join(self.home, '.claude', 'jobs', short, 'state.json')
+        os.makedirs(os.path.join(folder, 'jobs'), exist_ok=True)
+        os.replace(os.path.join(self.home, '.claude', 'jobs', short), os.path.join(folder, 'jobs', short))
+        path = os.path.join(folder, 'jobs', short, 'state.json')
         with open(path) as f:
             st = json.load(f)
         old = st['linkScanPath']
         st['linkScanPath'] = os.path.join(folder, 'projects', '-work-repo', sid + '.jsonl')
         os.makedirs(os.path.dirname(st['linkScanPath']), exist_ok=True)
         os.replace(old, st['linkScanPath'])
+        if not link:
+            st.pop('linkScanPath')
         with open(path, 'w') as f:
             json.dump(st, f)
         return sid
+
+    def test_a_crew_job_is_woken_in_the_folder_that_keeps_it_even_without_a_transcript_path(self):
+        self.crew_job('runner-builder-b320', 'beef0020', link=False)
+        self.assertEqual(self.wake('runner-builder-b320', usage=10)['action'], 'woke')
+        self.assertEqual(self.spawns()[-1]['config'], self.max2)
 
     def reading(self, folder_name, five, age=0):
         d = os.path.join(self.home, '.claude', 'session-hive', 'usage')
@@ -2973,10 +3033,18 @@ class CrewLogin(unittest.TestCase):
         plain = self.run_hive('peers', '--week', '40')
         self.assertNotIn('weekly usage', plain, 'the default login says nothing under the warning line')
         self.assertIn('The weekly usage window is 80% used', self.run_hive('peers', '--week', '80'))
+        self.assertIn('its weekly usage window is 80% used: keep messages to other sessions to what matters.',
+                      self.run_hive('peers', '--week', '80', env_extra=crew))
 
-    def test_a_crew_session_found_by_its_transcript_not_its_environment(self):
+    def test_a_crew_session_found_by_its_transcript_when_its_environment_says_nothing(self):
         self.crew_transcript('me-0001')
         self.assertIn('runs on the login in `~/.claude-crew-max2`', self.run_hive('peers', '--week', '12'))
+
+    def test_the_sessions_environment_names_its_login_over_a_transcript_copy_elsewhere(self):
+        self.crew_transcript('me-0001')
+        max1 = self.crew_folder('.claude-crew-max1')
+        told = self.run_hive('peers', '--week', '12', env_extra={'CLAUDE_CONFIG_DIR': max1})
+        self.assertIn('runs on the login in `~/.claude-crew-max1`', told)
 
     # --- role ---
 

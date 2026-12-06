@@ -59,6 +59,22 @@ function jobState(sessionId) {
   return {};
 }
 
+// The config folder a background job runs in when it isn't ~/.claude (a crew session on another login,
+// started with CLAUDE_CONFIG_DIR), else null: the ~/.claude* folder whose jobs/ keeps its state.
+function configOf(sessionId) {
+  const home = os.homedir();
+  let dirs = [];
+  try { dirs = fs.readdirSync(home).filter(d => d.startsWith('.claude')); } catch { /* none */ }
+  if (dirs.includes('.claude')) dirs = ['.claude', ...dirs.filter(d => d !== '.claude')];
+  for (const d of dirs) {
+    try {
+      const s = JSON.parse(fs.readFileSync(path.join(home, d, 'jobs', String(sessionId).slice(0, 8), 'state.json'), 'utf8'));
+      if (s && s.sessionId === sessionId) return d === '.claude' ? null : path.join(home, d);
+    } catch { /* not this config */ }
+  }
+  return null;
+}
+
 // The flags it was started with, its name, and the permission mode its transcript last recorded.
 function resumeArgs(sessionId, job, transcript, prompt) {
   const flags = (Array.isArray(job.respawnFlags) ? job.respawnFlags : []).map(String);
@@ -118,4 +134,4 @@ function settled(rec, transcript) {
   return rec.status === 'waiting' || /"type":\s*"assistant"/.test(text.slice(text.indexOf('\n', at)));
 }
 
-module.exports = { MARK, openFrom, transcriptIn, homeFolder, jobState, resumeArgs, resumeEnv, movedNote, backNote, backgrounded, settled };
+module.exports = { MARK, openFrom, transcriptIn, homeFolder, jobState, configOf, resumeArgs, resumeEnv, movedNote, backNote, backgrounded, settled };

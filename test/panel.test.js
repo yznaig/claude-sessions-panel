@@ -2091,3 +2091,22 @@ withHarness("a session on another login has its transcript found in that login's
   fs.writeFileSync(mine, L.stamped('Working.', h.now) + '\n');
   eq(transcriptFor({ sessionId: id, cwd: h.proj }), mine, "~/.claude's own copy comes first");
 });
+
+// Crew folders are for background sessions only: a click never stops a crew session or opens it in VS Code
+// (it would carry on under the window's login); it offers a terminal on the session's own login.
+withHarness('a background session on another login is never handed over; its terminal runs on that login', async h => {
+  const c = h.session('c', { bg: true, transcript: [L.user('go'), L.text('Done.')] });
+  const jobDir = path.join(h.home, '.claude-crew-max2/jobs', c.id.slice(0, 8));
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.writeFileSync(path.join(jobDir, 'state.json'), JSON.stringify({ sessionId: c.id, state: 'working' }));
+  h.start();
+  const before = h.executed.length;
+  h.pick = 'Watch in terminal'; await h.send({ type: 'focus', id: c.id });
+  await h.pause();
+  assert.ok(c.alive(), 'not stopped');
+  eq(h.executed.length, before, 'not opened');
+  assert.match(h.told.at(-1), /another Claude login \(~\/\.claude-crew-max2\)/);
+  eq(h.terminals.length, 1);
+  same(h.terminals[0].sent, ['claude attach job-c']);
+  same(h.terminals[0].env, { CLAUDE_CONFIG_DIR: path.join(h.home, '.claude-crew-max2') });
+});

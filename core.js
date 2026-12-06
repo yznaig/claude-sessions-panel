@@ -435,6 +435,8 @@ class Provider {
     if (reg.kind !== 'bg') return id;
     const job = reg.jobId || String(reg.sessionId).slice(0, 8);
     const name = displayName(reg);
+    const login = move.configOf(reg.sessionId);
+    if (login) return this.onOtherLogin(reg, login, name, job);
     const status = reg.status || 'idle';
     const watching = status === 'shell' || status === 'watching'; // the list calls Claude Code's "shell" watching
     const waiting = status === 'waiting' ? jobs.waitingOn(reg.sessionId) : null;
@@ -489,11 +491,32 @@ class Provider {
   // open: moved in the same way, with nothing to stop. Any other row opens as before.
   wakeIn(id) {
     const row = this.list.rows(true).find(r => r.id === id);
+    const login = row && row.retired && move.configOf(id);
+    if (login) {
+      vscode.window.showInformationMessage(`Claude Sessions: "${row.name || id.slice(0, 8)}" ran in the background on another Claude login (${login.replace(os.homedir(), '~')}), so it isn't opened in VS Code, which would carry it on under this window's login. A message from another session wakes it there.`);
+      return null;
+    }
     const folders = windowFolders();
     if (!row || !row.retired || !folders.length || move.openFrom(folders, id)) return id;
     const rec = { sessionId: id, cwd: row.cwd, name: row.name };
     if (!transcripts.transcriptFor(rec)) return id;
     return this.moveIn(rec, folders, { name: row.name, what: '', needs: row.retired === 'waiting' ? row.waitingFor : '', asleep: true });
+  }
+
+  // A background session on another Claude login (a crew session started with CLAUDE_CONFIG_DIR, e1205-42):
+  // crew folders are for background sessions only, so it is never stopped or opened here, where it would carry
+  // on under this window's login. Watching it in a terminal runs `claude attach` on its own login.
+  async onOtherLogin(reg, login, name, job) {
+    const where = login.replace(os.homedir(), '~');
+    const pick = await vscode.window.showInformationMessage(
+      `"${name}" runs in the background on another Claude login (${where}), so it isn't opened in VS Code. Watch it in a terminal on that login instead.`,
+      'Watch in terminal');
+    if (pick === 'Watch in terminal') {
+      const t = vscode.window.createTerminal({ name, cwd: reg.cwd || undefined, env: { CLAUDE_CONFIG_DIR: login } });
+      t.sendText(`claude attach ${job}`);
+      t.show();
+    }
+    return null;
   }
 
   // `claude stop`, then wait for its process to go. Whether it went.
