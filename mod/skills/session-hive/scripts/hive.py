@@ -1557,7 +1557,7 @@ def hand_written(text):
     """The state file's text less its How-we-work sections and the Desk's sealed `desk.py handoff` block (computed,
     not written by hand, its line breaks too): what STATE_CAP_BYTES caps."""
     how = {n for n, _ in how_we_work_lines(text, headings=True)}
-    return '\n'.join(ln for n, ln in enumerate(unsealed(text, SEALED_LINE).splitlines(), 1)
+    return '\n'.join(ln.replace(SEALED_LINE, '') for n, ln in enumerate(unsealed(text, SEALED_LINE).splitlines(), 1)
                      if n not in how and ln != SEALED_LINE)
 
 
@@ -1605,9 +1605,9 @@ def named_session(line, own, known):
     number (`desk-26` long after desk-26 has left children.json)."""
     names, stems = known
     own = (own or '').lower()
-    for m in re.finditer(r'(?<![\w/.])[A-Za-z][\w-]*\d[\w-]*', line):
+    for m in re.finditer(r'(?<![\w/.-])[A-Za-z][\w-]*\d[\w-]*', line):   # word starts only: linear on a long word
         parts = m.group(0).lower().split('-')
-        for end in range(min(len(parts), 6), 1, -1):   # a session name is a few parts; a long word stays linear
+        for end in [len(parts)] + list(range(min(len(parts) - 1, 6), 1, -1)):   # the whole word, then up to 6 parts
             cand = '-'.join(parts[:end])
             if cand == own:
                 break
@@ -1626,11 +1626,14 @@ def typed_turns(path, rows=None):
     ones included, how many turns the hive wrote) from a transcript, or from its `rows` already read."""
     turns = []
     for r in (transcript_rows(os.path.expanduser(path)) if rows is None else rows):
-        origin = r.get('origin')
-        if r.get('type') == 'user' and isinstance(origin, dict) and origin.get('kind') == 'human':
-            t = human_text(r)
-        else:
-            t = queued_text(r)
+        try:
+            origin = r.get('origin')
+            if r.get('type') == 'user' and isinstance(origin, dict) and origin.get('kind') == 'human':
+                t = human_text(r)
+            else:
+                t = queued_text(r)
+        except (AttributeError, TypeError, ValueError):   # a row of a shape it can't read is skipped, not fatal
+            continue
         if t:
             turns.append((r.get('timestamp') or '', t))
     brief = turns[0] if turns and BRIEF_OPENING.match(turns[0][1]) else None
@@ -1640,13 +1643,17 @@ def typed_turns(path, rows=None):
 
 
 def state_pointer(line):
-    """The first path to a state or hand-off file in a line (a `.md` whose last part names a state or hand-off, or
-    anything under `handoffs/`), or None. One pass over the line's words, so a long pasted word can't stall a spawn."""
+    """The first path to a state or hand-off file in a line, or None: a `.md` (then anything but a letter or digit:
+    `state.md's`, `handoff.md#how`) whose last part names a state or hand-off, anything under `handoffs/`, or a copy
+    the hive kept (STATE_KEPT, `state-files/`). One pass over the line's words, so a long pasted word can't stall a
+    spawn."""
     for tok in re.findall(r'[^\s`*"“”()\[\]<>,;:|]+', line):
-        tok = tok.rstrip('.!?\'')
-        last = tok.rsplit('/', 1)[-1]
-        if ((last.lower().endswith('.md') and re.search(r'state|hand-?offs?', last, re.I))
-                or re.search(r'(?:^|/)handoffs/[\w.-]', tok)):
+        low = tok.lower()
+        if 'handoffs/' in low or 'state-files/' in low:
+            return tok
+        last = low.rsplit('/', 1)[-1]
+        word = re.search(r'state|hand-?offs?', last)
+        if word and re.search(r'\.md(?![a-z0-9_])', last[word.end():]):
             return tok
     return None
 
@@ -1685,6 +1692,8 @@ def carried_lines(text, own=None, typed=None, known=None):
             continue
         why, unverified, said, said_long = None, False, ln, ln
         for q in QUOTED.findall(ln):
+            if not re.search(r'\s', q.strip('"“” ')):   # one word (a path, a name): checked as itself, not as a quote
+                continue
             if len(plain_words(q).split()) >= QUOTE_WORDS:
                 if typed is None:
                     unverified = True
@@ -1788,9 +1797,25 @@ def carried_at_spawn(me, state, text):
     HANDOFF_CHECKS role is refused (strict, so an unverifiable quote refuses too, when any role it holds has a
     hive-internal entry: the kit lead's, e1208-42); every other successor starts, warned in the same words
     (e1208-49). Either way one `carried` record goes to the log, with the counts by reason, which the 12-10
-    check-back (e1208-43) reads. A check that fails (a transcript or a record it can't read) refuses the guarded
-    and warns everyone else, naming the error; a log it can't write is said, never a reason not to start."""
+    check-back (e1208-43) reads (outcome `error` when the check failed). A check that fails (a transcript or a
+    record it can't read) refuses the guarded and warns everyone else, naming the error; a log it can't write
+    refuses before anything launches."""
     guard = None
+
+    def logged(counts, outcome, **more):
+        """Why the spawn may not go on (the log can't be written), or None. Every later step of a spawn writes the
+        log too, so a log that refuses here refuses before anything launches, never after (a retry would start a
+        second successor)."""
+        try:
+            append(LOG, {'at': time.time(), 'dir': 'carried', 'from': me.get('name'), 'fromId': me.get('sessionId'),
+                         'workspace': os.path.abspath(me.get('cwd') or os.getcwd()),
+                         'role': f"{guard[1][2]} for {guard[1][1]}" if guard else 'none', 'counts': counts,
+                         'state': state, 'outcome': outcome, **more})
+        except OSError as e:
+            return (f'the hive log {LOG} could not be written ({e}). Not started, so nothing starts twice; fix it, '
+                    'then spawn again')
+        return None
+
     try:
         guards = [(r, role_key(r, HANDOFF_CHECKS)) for r in roles_of(me.get('sessionId')) if role_key(r, HANDOFF_CHECKS)]
         guard = guards[0] if guards else None
@@ -1798,19 +1823,18 @@ def carried_at_spawn(me, state, text):
         bad = carried_check(text, me.get('name'), transcript_of(me.get('sessionId') or ''), strict)
     except Exception as e:   # noqa: BLE001 (a check that can't run never blocks a successor no role guards)
         what = f'the hive could not check the state file {state} for carried rules ({type(e).__name__}: {e})'
+        error = logged({}, 'error', error=f'{type(e).__name__}: {e}')
+        if error:
+            return error, None
         if guard:
             return f"the {guard[1][2]} role for {guard[1][1]}'s hand-off check refused it: {what}. Not started", None
         return None, f'Warning, not refused (e1208-49): {what}'
     counts = {}
     for *_, why in bad:
         counts[carried_kind(why)] = counts.get(carried_kind(why), 0) + 1
-    try:
-        append(LOG, {'at': time.time(), 'dir': 'carried', 'from': me.get('name'), 'fromId': me.get('sessionId'),
-                     'workspace': os.path.abspath(me.get('cwd') or os.getcwd()),
-                     'role': f"{guard[1][2]} for {guard[1][1]}" if guard else 'none', 'counts': counts,
-                     'state': state, 'outcome': ('refused' if guard else 'warned') if bad else 'clean'})
-    except OSError:
-        pass   # the count is the check-back's, not the spawn's
+    error = logged(counts, ('refused' if guard else 'warned') if bad else 'clean')
+    if error:
+        return error, None
     if not bad:
         return None, None
     if guard:
@@ -2093,7 +2117,10 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
     # Handed off: the session that wrote the state file is done. The kit's crew always is (e1208-24): its open
     # watches go with it, and its successor closes it (turn-end); anyone else only with no task open, as before.
     crew = handoff_record({'state': state, 'successorOf': my_name, 'name': name, 'successor': asked_successor})
-    left = own_open_tasks(me) if state else []
+    try:
+        left = own_open_tasks(me) if state else []
+    except (AttributeError, TypeError, ValueError):   # a transcript it can't read: the tasks are unknown, so no mark
+        left = [{'tool': 'unknown'}]
     # A crew hand-off is marked with only watches open (they go with it); a real command, agent or workflow still
     # running leaves it unmarked, and the successor's close worker writes the mark once it can close it.
     if state and (not left or (crew and all(t.get('tool') == 'Monitor' for t in left))):

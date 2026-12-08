@@ -2000,7 +2000,8 @@ class Hive(unittest.TestCase):
 
     def test_a_hire_desks_how_we_work_line_quoting_another_sessions_words_is_refused(self):
         self.typed('From now on, "list the ten items most worth my eye" first.')
-        self.known_sessions('desk-85', 'desk-86', 'desk-87', 'kit-lead-23', 'kit-lead-24', 'kit-lead-25')
+        self.known_sessions('desk-85', 'desk-86', 'desk-87', 'kit-lead-23', 'kit-lead-24', 'kit-lead-25',
+                            'runner-builder-api-sync-t1-wip-27')
         self.run_hive('role', *self.hire_desk_check('print("passes")\n'))
         own = ('# S\nWhere.\n\n## How we work\n- Aaron in this session: "list the ten items most worth my eye" '
                '(12-08)\n- (mine, loosen it) suites run one at a time.\n\nskills in use: none\n')
@@ -2014,6 +2015,11 @@ class Hive(unittest.TestCase):
             '- `kit-lead-state-2026-12-07a.md` `## How we work` applies whole.': 'kit-lead-state-2026-12-07a.md',
             '- The previous Desk\'s rules carry over.': 'previous Desk',
             '- See "state.md" for the rest.': 'state.md',   # a short quote hides a name, not a file path
+            '- See "kit-lead-state-2026-12-07a.md".': 'kit-lead-state-2026-12-07a.md',   # a quoted path is a path
+            "- kit-lead-state-2026-12-07a.md's How-we-work applies whole.": 'kit-lead-state-2026-12-07a.md',
+            '- [earlier rules](state.md#how-we-work)': 'state.md#how-we-work',
+            '- The rules in ~/.claude/session-hive/state-files/20261208-120000-kit-lead-78.md apply.': 'state-files/',
+            '- As in runner-builder-api-sync-t1-wip-27, land each piece.': 'runner-builder-api-sync-t1-wip-27',
         }
         for line, said in cases.items():
             text = f'# S\nWhere.\n\n## How we work\n- Plain words.\n{line}\n\nskills in use: none\n'
@@ -2142,21 +2148,42 @@ class Hive(unittest.TestCase):
         self.assertIn('…and 2 more, lines 13, 14', r['reason'], 'every line past the eighth is named by number')
 
     def test_a_successor_no_role_guards_starts_when_the_carried_check_cannot_run(self):
-        self.typed('land it')
+        self.typed('land it the way we said this morning')
         with open(os.path.join(self.home, '.claude', 'projects', '-work-repo', 'me-0001.jsonl'), 'a') as f:
-            f.write(json.dumps({'type': 'attachment', 'attachment': 'queued'}) + '\n')   # a row of a shape it can't read
-        text = '# S\nWhere.\n\n## How we work\n- "land it the way we said this morning"\n\nskills in use: none\n'
-        r = self.spawn('aa-next', '--successor', '--state', self.state(text))
-        self.assertEqual(r['action'], 'started', r)
-        self.assertIn('Warning, not refused (e1208-49): the hive could not check the state file', r['carriedWarning'])
+            for row in ({'type': 'attachment', 'attachment': 'queued'}, {'type': 'user', 'message': 'gone',
+                                                                          'origin': {'kind': 'human'}}):
+                f.write(json.dumps(row) + '\n')   # rows of a shape it can't read
         self.run_hive('role', *self.hire_desk_check('print("passes")\n'))
-        r = self.spawn('aa-next', '--successor', '--state', self.state(text))
-        self.assertEqual(r['action'], 'refused', 'a guarded hand-off never passes unchecked')
-        self.assertIn('could not check the state file', r['reason'])
-        self.typed('land it')   # a transcript it can read again
-        long = '# S\nWhere.\n\n## How we work\n- ' + 'a' * 100_000 + '\n\nskills in use: none\n'
+        text = '# S\nWhere.\n\n## How we work\n- "land it the way we said this morning"\n\nskills in use: none\n'
+        self.assertEqual(self.spawn('desk-next', '--successor', '--state', self.state(text))['action'], 'started',
+                         'a row it cannot read is skipped: the Desk still hands off, its own words matched')
+        code = (f'import json, sys; sys.path.insert(0, {os.path.dirname(HIVE)!r}); import hive; '
+                'hive.carried_check = lambda *a, **k: 1 / 0; '   # a check that can't run, whatever the cause
+                'print(json.dumps([hive.carried_at_spawn({"name": n, "sessionId": i, "cwd": "/work/repo"}, "s.md", "x") '
+                'for n, i in (("work-bb", "peer-0002"), ("work-aa", "me-0001"))]))')
+        p = subprocess.run([sys.executable, '-I', '-c', code], capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, HOME=self.home))
+        (why_bb, warn_bb), (why_aa, warn_aa) = json.loads(p.stdout)
+        self.assertIsNone(why_bb, 'no role guards it: it starts')
+        self.assertIn('Warning, not refused (e1208-49): the hive could not check the state file s.md', warn_bb)
+        self.assertIn("the desk role for hire's hand-off check refused it: the hive could not check", why_aa)
+        self.assertEqual([x['outcome'] for x in self.log() if x.get('dir') == 'carried'], ['clean', 'error', 'error'],
+                         'a check that failed is still counted')
+        long = ('# S\nWhere.\n\n## How we work\n- ' + 'a' * 100_000 + '\n- ' + 'ab-' * 50_000 + 'ab'
+                '\n\nskills in use: none\n')
         self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(long, name='long.md'))['action'],
                          'started', 'a pasted 100 KB word is read in one pass, not one per letter')
+
+    def test_a_hive_log_that_cannot_be_written_refuses_before_anything_starts(self):
+        log = os.path.join(self.home, '.claude', 'session-hive', 'log.ndjson')
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        open(log, 'a').close()
+        os.chmod(log, 0o444)
+        self.addCleanup(os.chmod, log, 0o644)
+        r = self.spawn('aa-next', '--successor')
+        self.assertEqual(r['action'], 'refused', 'a launch the log never records would be started again')
+        self.assertIn('could not be written', r['reason'])
+        self.assertEqual(self.spawns(), [])
 
     def test_the_successor_reads_the_bytes_the_checks_passed(self):
         role = self.hire_desk_check('open(sys.argv[2], "a").write("- Kept by desk-26: night rules.\\n")\n'
