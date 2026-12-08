@@ -1,5 +1,56 @@
 # Changelog
 
+## session-trail 0.28.0 (companion mod) — 2026-12-08
+**Hand-off state files carry only this session's rules, stay under 8 KB, and are kept** (decisions e1208-32, e1208-42, e1208-43, e1208-45, scoped by e1208-49). state-file-retro (`~/hire/docs/pass-off/sessions/state-file-retro-2026-12-08.md`) measured the hand-offs from 11-08 to 12-08 and found that they pile up rather than lose things:
+- The Desk's How-we-work block grew from 1.8 KB to 6.5 KB: 33 quoted lines, the oldest from desk-47, of which 24 were spent or held elsewhere.
+- The kit lead's block reached 10.5 KB and was then cut to a pointer chain six files deep, about 30 "Kept by kit-lead-N" rules that no one reviewed.
+- aws-move `state.md` grew by 1.3 KB an hour with no cap.
+- 109 state files were deleted along with their job folders (kit lead 33 of 75, builders 46 of 76, Desk 30 of 59 before 11-30).
+
+The cause: `STATE_ASK` asked each session to quote "each method rule the user set here", and nothing stopped a session from copying its predecessor's block forward.
+
+What changed:
+- **Only this session's rules (e1208-32, e1208-49).**
+  - `STATE_ASK`, the house rules and the successor's header now say the How-we-work block quotes only rules the user typed in this session. A rule that must outlast the session goes to its one home now (`decide --standing`, its skill or rules file).
+  - At the spawn, `carried_lines` reads the block and flags four kinds of line:
+    - a quote of 5 or more words not found in this session's own typed turns (the same source `reread` uses, now `typed_turns`; the spawn brief doesn't count);
+    - a session other than this one named outside quoted words (exact names and shared name stems from `children.json` and the registry, so `desk-26` is still read as a session name);
+    - a path to a state or hand-off file;
+    - carrying words ("binds you", "carried from", "the previous Desk").
+  - A line naming a rule's one home may name a session.
+  - The holder of a `HANDOFF_CHECKS` role is refused, each line named by number with its reason.
+  - Any other successor starts. Its answer carries `carriedWarning`, in the same words prefixed "Warning, not refused (e1208-49):".
+  - Every successor spawn that reaches the check logs one `carried` record: who, role or none, counts by reason (quote, name, pointer), the state file and the outcome (refused, warned or clean). The 12-10 check-back (e1208-43) counts these records and decides whether refusal goes everywhere.
+- **The kit lead's check (e1208-42).** `HANDOFF_CHECKS` gains HIRE's kit-lead role (area runner) as a check the hive runs itself (`('hive', 'carried-strict')`); no workspace script needed one. It is strict: a quote it cannot match because no transcript was found refuses instead of passing.
+- **8 KB cap (e1208-43).** A successor's state file over `STATE_CAP_BYTES` (8 KB, state-file-retro's own default, loosened if it pinches) of hand-written text is refused, for everyone. The How-we-work block and the Desk's sealed `desk.py handoff` block don't count. The refusal gives the size and the three largest sections to move word for word to an archive file.
+- **Kept copies (e1208-45).**
+  - At the spawn the hive copies the state file into `~/.claude/session-hive/state-files/<yyyymmdd-hhmmss>-<name>.md` with an exclusive create, so it never overwrites.
+  - The successor's header, `children.json` `state` (with `stateFrom` the original), the startup list and the answer name the copy. The log's `spawn` record keeps `state` as written, which `desk_handoff.py` reads for the previous hand-off, and adds `kept`.
+  - If the copy fails, the successor reads the original and the answer says why (`keptNote`).
+  - Copies older than 30 days (`STATE_KEPT_DAYS`, my default) go at the next spawn. Only the hive's own `<stamp>-<name>.md` files are touched.
+
+Not changed:
+- The Desk's `desk.py handoff-check` still runs as before. Its own quote check (`desk_handoff.py`) is a kit item.
+- Freshness, the How-we-work block and the skills-in-use line are checked as before.
+- Non-successor spawns are untouched.
+- The panel is unchanged.
+
+Checked against the real machine (read-only replay of the 76 successor `spawn` records since 12-05; 69 files still exist, the rest went with their job folders):
+
+| Group | Read | Gone | Refused | Warned | Clean | Over the cap |
+|---|---|---|---|---|---|---|
+| Desk | 9 | 0 | 9 | – | 0 | 0 |
+| Kit lead | 11 | 0 | 11 | – | 0 | 3 |
+| Builders | 25 | 5 | 0 | 16 | 9 | 2 |
+| Other | 24 | 2 | 0 | 21 | 3 | 14 |
+
+- Lines by reason: Desk 247 quotes and 6 names; kit lead 11 pointers (the "`kit-lead-state-…md` binds you whole" line) and 3 names; builders 11 quotes, 17 names and 5 pointers; others 172 quotes and 4 names.
+- By distinct file, 9 of 59 are over 8 KB (aws-move `state.md` at 63.9 KB the largest). aws-move `state.md` is a living file, so it was read as it is today.
+- 52 quotes matched the session's own typed turns and passed.
+- Every new test fails without its change. 276 hive tests (270 before), 192 panel tests, unchanged.
+
+Not yet blind-reviewed.
+
 ## session-trail 0.27.1 (companion mod) — 2026-12-08
 **A closed crew session's mail goes to its successor, and the hive's own prompts aren't the user typing** (decision e1208-24, first real run). At 12:12 runner-builder-a267i handed off to runner-builder-a267j, and a267j's turn end closed it at 12:14, as meant. At 12:22 kit-lead-78 wrote to a267i: the hive took the closed session for one Claude Code had retired and woke it as a new copy, which relayed the note to a267j, sent kit-lead-78 a Thread moved, and sat there live again. Its wake prompt is stamped `human` in the transcript like a typed turn, so a267j's close worker read it as the user typing to it and stamped it never to be closed.
 - **Mail to a closed crew session.** A message to a crew session the hive closed after its hand-off (a `closed` record after its hand-off mark), with nobody live under its name, goes to the newest live session down its chain of hand-offs, the way a replaced Desk's mail goes to the role's holder (`redirect`, `crew_route`), with a line saying so. It is never woken. With no one down the chain live, it waits for the newest one in the chain and reaches it when that one is next opened or woken (`wake`, `hold_for_successor`). Its own successor writing to it is sent as addressed, so nothing wakes it.

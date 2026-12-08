@@ -1981,6 +1981,159 @@ class Hive(unittest.TestCase):
         self.assertIn('could not run: no ' + os.path.join(self.hire, 'docs', 'pass-off', 'desk.py'), r['reason'])
         self.assertEqual(self.spawns(), [], 'nothing started')
 
+    # --- state files carry only this session's rules, stay under 8 KB, and are kept (e1208-32, -42, -43, -45) ---
+
+    def typed(self, *turns, sid='me-0001'):
+        """A transcript for `sid` whose user typed `turns`, after a spawn brief that is not the user's."""
+        user = lambda t: {'type': 'user', 'timestamp': '2026-12-08T10:00:00Z', 'origin': {'kind': 'human'},
+                          'message': {'role': 'user', 'content': t}}
+        self.transcript(sid, '/work/repo', [user('You are **work-aa**, an errand sub-session that x started.\n'
+                                                 'Brief: "never touch the ship timer at all please"')]
+                        + [user(t) for t in turns])
+
+    def known_sessions(self, *names):
+        """children.json records naming `names`, so the hive knows them as sessions."""
+        path = os.path.join(self.home, '.claude', 'session-hive', 'children.json')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as f:
+            json.dump([{'name': n, 'parent': 'x', 'at': time.time() - 86400} for n in names], f)
+
+    def test_a_hire_desks_how_we_work_line_quoting_another_sessions_words_is_refused(self):
+        self.typed('From now on, "list the ten items most worth my eye" first.')
+        self.known_sessions('desk-85', 'desk-86', 'desk-87', 'kit-lead-23', 'kit-lead-24', 'kit-lead-25')
+        self.run_hive('role', *self.hire_desk_check('print("passes")\n'))
+        own = ('# S\nWhere.\n\n## How we work\n- Aaron in this session: "list the ten items most worth my eye" '
+               '(12-08)\n- (mine, loosen it) suites run one at a time.\n\nskills in use: none\n')
+        self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(own, name='own.md'))['action'],
+                         'started', "a rule quoted word for word from this session's own typed turn passes")
+        cases = {
+            '- Aaron in an older session: "im going to bed so keep every session running" (12-05)': 'did not type',
+            '- Brief: "never touch the ship timer at all please"': 'did not type',   # the spawn brief is not the user's
+            '- Kept by kit-lead-26 (its, loosen it): a landing waits for its word.': 'kit-lead-26',
+            '- As in desk-87\'s block, the night rules apply.': 'desk-87',
+            '- `kit-lead-state-2026-12-07a.md` `## How we work` applies whole.': 'kit-lead-state-2026-12-07a.md',
+            '- The previous Desk\'s rules carry over.': 'previous Desk',
+        }
+        for line, said in cases.items():
+            text = f'# S\nWhere.\n\n## How we work\n- Plain words.\n{line}\n\nskills in use: none\n'
+            r = self.spawn('aa-next', '--successor', '--state', self.state(text, name='carried.md'))
+            self.assertEqual(r['action'], 'refused', line)
+            self.assertTrue(r['reason'].startswith("the desk role for hire's hand-off check refused it: "), r['reason'])
+            self.assertIn('carry rules from outside this session (e1208-32)', r['reason'])
+            self.assertIn('- line 6: ', r['reason'], 'the line is named by its number')
+            self.assertIn(said, r['reason'])
+            self.assertIn('`decide --standing`', r['reason'], 'where a lasting rule goes instead')
+        quoted = ('# S\nWhere.\n\n## How we work\n- Aaron: "do it the way desk-87 did, every time" (mine)\n\n'
+                  'skills in use: none\n')
+        self.typed('do it the way desk-87 did, every time')
+        self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(quoted, name='q.md'))['action'],
+                         'started', "a session named inside this session's own typed words is the user's, not a pointer")
+        home = '# S\n\n## How we work\n- desk-87\'s night rule now lives in standing.md.\n\nskills in use: none\n'
+        self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(home, name='h.md'))['action'],
+                         'started', "a line naming the rule's one home passes")
+
+    def test_any_other_successor_carrying_another_sessions_rules_starts_warned_and_is_counted(self):
+        self.typed('From now on, "list the ten items most worth my eye" first.')
+        self.known_sessions('desk-85', 'desk-86', 'desk-87')
+        text = ('# S\nWhere.\n\n## How we work\n- Aaron in this session: "list the ten items most worth my eye"\n'
+                '- Aaron in desk-85: "im going to bed so keep every session running"\n'
+                '- As in desk-87\'s block, the night rules apply.\n'
+                '- `kit-lead-state-2026-12-07a.md` `## How we work` applies whole.\n\nskills in use: none\n')
+        state = self.state(text, name='carried.md')
+        r = self.spawn('aa-next', '--successor', '--state', state)
+        self.assertEqual(r['action'], 'started', 'no HANDOFF_CHECKS role: warned, not refused (e1208-49)')
+        self.assertTrue(r['carriedWarning'].startswith(f'Warning, not refused (e1208-49): the state file {state} has '
+                                                       'How-we-work lines that carry rules'), r['carriedWarning'])
+        self.assertIn("- line 6: - Aaron in desk-85", r['carriedWarning'])
+        self.assertIn('Re-home these lines before your successor hands off in turn', r['carriedWarning'])
+        self.assertNotIn('- line 5', r['carriedWarning'], "this session's own typed rule is not named")
+        rec = [x for x in self.log() if x.get('dir') == 'carried']
+        self.assertEqual([(x['from'], x['role'], x['counts'], x['state'], x['outcome']) for x in rec],
+                         [('work-aa', 'none', {'quote': 1, 'name': 1, 'pointer': 1}, state, 'warned')])
+        clean = self.spawn('aa-next', '--successor', '--state', self.state(name='clean.md'))
+        self.assertNotIn('carriedWarning', clean)
+        self.assertEqual([x['outcome'] for x in self.log() if x.get('dir') == 'carried'], ['warned', 'clean'],
+                         'one record per spawn, so the check-back has the whole count')
+
+    def test_a_kit_leads_hand_off_check_is_the_hives_own_and_never_passes_a_quote_unread(self):
+        kit = ('--workspace', os.path.join(self.home, 'hire'), '--area', 'runner', '--role', 'kit-lead')
+        text = ('# S\nWhere.\n\n## How we work\n- Aaron: "land the five pieces one at a time tonight" (12-08)\n\n'
+                'skills in use: none\n')
+        # No transcript for me-0001: the quote can't be matched. Any session's check lets it through ...
+        self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(text, name='a.md'))['action'],
+                         'started')
+        # ... the kit lead's (e1208-42) refuses, naming itself, with no workspace script to run.
+        os.makedirs(kit[1], exist_ok=True)
+        self.run_hive('role', *kit)
+        r = self.spawn('kit-lead-2', '--successor', '--state', self.state(text, name='b.md'))
+        self.assertEqual(r['action'], 'refused')
+        self.assertIn("the kit-lead role for runner's hand-off check refused it", r['reason'])
+        self.assertIn('no transcript was found to match the quote against', r['reason'])
+        self.typed('land the five pieces one at a time tonight')
+        r = self.spawn('kit-lead-2', '--successor', '--state', self.state(text, name='c.md'))
+        self.assertEqual(r['action'], 'started', 'its own typed words pass')
+        self.known_sessions('kit-lead-24', 'kit-lead-25', 'kit-lead-26')
+        kept = text.replace('\n\nskills', '\n- Kept by kit-lead-26 (its, loosen it): one suite at a time.\n\nskills')
+        r = self.spawn('kit-lead-3', '--successor', '--state', self.state(kept, name='d.md'))
+        self.assertEqual(r['action'], 'refused')
+        self.assertIn('names another session (kit-lead-26)', r['reason'])
+
+    def test_a_state_file_over_8_kb_of_hand_written_text_is_refused_naming_what_to_archive(self):
+        line = '- a done thing, landed and spent, kept here as a history line.\n'
+        big = ('# State\nWhere things stand.\n\n## Landed\n' + line * 140 + '\n## How we work\n- Plain.\n\n'
+               'skills in use: none\n')
+        r = self.spawn('aa-next', '--successor', '--state', self.state(big, name='big.md'))
+        self.assertEqual(r['action'], 'refused')
+        self.assertIn('holds 8.7 KB of hand-written text outside its How-we-work block, over the 8 KB cap', r['reason'])
+        self.assertIn('`## Landed` (8.6 KB)', r['reason'], 'its largest section, the one to archive')
+        self.assertIn('word for word to an archive file', r['reason'])
+        how = '# State\nWhere.\n\n## How we work\n' + line * 140 + '\nskills in use: none\n'
+        self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(how, name='how.md'))['action'],
+                         'started', 'the How-we-work block does not count')
+        sealed = ('<!-- desk.py handoff: computed, do not edit inside; re-run `python3 desk.py handoff <file>` -->\n'
+                  + line * 140 + '<!-- desk.py handoff: end, sha256 0123456789ab -->\n# State\nWhere.\n\n'
+                  '## How we work\n- Plain.\n\nskills in use: none\n')
+        self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(sealed, name='sealed.md'))['action'],
+                         'started', "the Desk's sealed desk.py block does not count")
+
+    def test_every_successors_state_file_is_kept_outside_its_job_folder_and_never_overwritten(self):
+        jobs = os.path.join(self.home, '.claude', 'jobs', 'abcd1234', 'tmp')
+        os.makedirs(jobs)
+        state = self.state(name='.claude/jobs/abcd1234/tmp/state-b214.md')
+        r = self.spawn('bb-next', '--successor', '--state', state)
+        kept = r['state']
+        self.assertTrue(re.fullmatch(re.escape(os.path.join(self.home, '.claude', 'session-hive', 'state-files'))
+                                     + r'/\d{8}-\d{6}-work-aa\.md', kept), kept)
+        with open(kept) as a, open(state) as b:
+            self.assertEqual(a.read(), b.read())
+        self.assertEqual(self.children_file()[0]['state'], kept)
+        self.assertIn(f'`{kept}`', self.spawns()[0]['argv'][4], "the successor's header names the copy")
+        os.rename(jobs, jobs + '-cleaned')   # the job's clean-up takes the original
+        self.assertTrue(os.path.isfile(kept))
+        code = (f'import sys; sys.path.insert(0, {os.path.dirname(HIVE)!r}); import hive; '
+                f'a = hive.keep_state({kept!r}, "work-aa"); b = hive.keep_state({kept!r}, "work-aa"); print(a, b)')
+        p = subprocess.run([sys.executable, '-I', '-c', code], capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, HOME=self.home))
+        a, b = p.stdout.split()
+        self.assertNotEqual(a, b, 'a second copy in the same second gets its own name')
+        self.assertEqual(len(os.listdir(os.path.dirname(kept))), 3)
+
+    def test_kept_state_copies_past_30_days_go_at_the_next_spawn(self):
+        folder = os.path.join(self.home, '.claude', 'session-hive', 'state-files')
+        os.makedirs(folder)
+        ages = {'20261101-090000-desk-60.md': 31, '20261110-090000-desk-70.md': 29, 'notes.md': 40}
+        for f, days in ages.items():
+            path = os.path.join(folder, f)
+            with open(path, 'w') as fh:
+                fh.write('old')
+            os.utime(path, (time.time() - days * 86400, time.time() - days * 86400))
+        self.assertEqual(self.spawn('aa-next', '--successor')['action'], 'started')
+        left = sorted(os.listdir(folder))
+        self.assertNotIn('20261101-090000-desk-60.md', left, 'past 30 days: gone')
+        self.assertIn('20261110-090000-desk-70.md', left)
+        self.assertIn('notes.md', left, 'only the hive\'s own copies are retired')
+        self.assertEqual(len(left), 3, 'the new copy is kept')
+
     def test_other_successors_never_run_the_hire_desk_check(self):
         role = self.hire_desk_check(self.REFUSING_CHECK)
         bad = self.state('# State\nDROPPED an ask.\n\n## How we work\n- Plain.\n\nskills in use: none\n', name='bad.md')
@@ -1996,17 +2149,20 @@ class Hive(unittest.TestCase):
     def test_a_top_level_session_hands_its_work_to_a_successor_that_reads_its_state_first(self):
         state = self.state()
         r = self.spawn('aa-next', '--successor', '--state', state, brief='Carry on from the state file.')
-        self.assertEqual((r['action'], r['state']), ('started', state))
+        kept = r['state']   # the hive's kept copy (e1208-45)
+        self.assertEqual((r['action'], r['stateFrom']), ('started', state))
         header = self.spawns()[0]['argv'][4].split('## Brief')[0]
         self.assertIn('the successor that work-aa started to carry on its work, carrying on the work the user '
                       'already approved', header)
-        self.assertIn(f"Read work-aa's state file first: `{state}`. Its How-we-work block holds the method rules", header)
+        self.assertIn(f"Read work-aa's state file first: `{kept}` (the hive's kept copy of what work-aa wrote). Its "
+                      "How-we-work block holds the method rules", header)
+        self.assertIn('your own hand-off quotes only the rules the user types in your session', header)   # e1208-32
         self.assertIn('you owe it no debrief', header)
         kid = self.children_file()[0]
-        self.assertEqual((kid['successor'], kid['route'], kid['state'], kid['successorOfId']),
-                         (True, None, state, 'me-0001'))
+        self.assertEqual((kid['successor'], kid['route'], kid['state'], kid['stateFrom'], kid['successorOfId']),
+                         (True, None, kept, state, 'me-0001'))
         spawn = [x for x in self.log() if x.get('dir') == 'spawn'][0]
-        self.assertEqual(spawn['state'], state)
+        self.assertEqual((spawn['state'], spawn['kept']), (state, kept))
         done = [x for x in self.log() if x.get('dir') == 'done']
         self.assertEqual([(d['fromId'], d['how']) for d in done], [('me-0001', 'handed off to aa-next')],
                          'the session that handed off is ready to close')
@@ -2015,7 +2171,7 @@ class Hive(unittest.TestCase):
         self.register(p.pid, 'next-0009', 'aa-next', '/work/repo')
         mine = self.run_hive('peers', self_id='next-0009')
         self.assertIn('You are the successor **work-aa** started to carry on its work: you owe it no debrief', mine)
-        self.assertIn(f'its state file is `{state}`, and its How-we-work block binds you too', mine)
+        self.assertIn(f'its state file is `{kept}`, and its How-we-work block binds you too', mine)
         self.assertNotIn('When your brief is done', mine)
         self.assertEqual(self.spawn('helper', who='next-0009')['action'], 'started', 'top level, like its predecessor')
 
