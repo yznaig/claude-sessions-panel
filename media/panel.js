@@ -248,6 +248,8 @@
     if (crewRow) d.classList.add('crewrow');
     if (crewRow && r.crewLead) d.classList.add('leadrow');
     if (r.unread) d.title += '\nIts reply is still unread: green again when this turn ends.';
+    // Claude Code said it waits on you, but no dialog is open (e1207-21): not blue, its question kept here.
+    if (r.endedAsking) d.title += '\nIt ended asking: ' + r.endedAsking + '\n(no prompt or question box is open, so it isn\'t marked needs you)';
     const cell = el('span', 'dotcell' + (hasLines ? ' folds' : ''));
     cell.title = (hasLines ? (isOpen ? 'Click to hide what it was asked and where it stands' : 'Click to show what it was asked and where it stands') + (r.note ? ', and your note' : '') : 'No recap yet') +
       '\nRight-click for a color' + (r.autoColor && !r.manualColor ? ' (this one is automatic, from its name or role)' : '');

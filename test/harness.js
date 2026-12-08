@@ -94,6 +94,10 @@ const lines = {
   text: t => J({ type: 'assistant', isSidechain: false, message: { content: [{ type: 'text', text: t }] } }),
   tool: (name = 'Bash', input = { command: 'ls' }) => J({ type: 'assistant', isSidechain: false, message: { content: [{ type: 'tool_use', name, input }] } }),
   result: () => J({ type: 'user', isSidechain: false, message: { content: [{ type: 'tool_result', content: 'ok' }] } }),
+  // A tool call with its id, and its answer: a call with no answer yet is a dialog open for you while
+  // Claude Code says the session waits (a permission prompt, AskUserQuestion).
+  call: (id, name = 'Bash', input = { command: 'ls' }) => J({ type: 'assistant', isSidechain: false, message: { content: [{ type: 'tool_use', id, name, input }] } }),
+  answer: (id, content = 'ok') => J({ type: 'user', isSidechain: false, message: { content: [{ type: 'tool_result', tool_use_id: id, content }] } }),
   side: t => J({ type: 'assistant', isSidechain: true, message: { content: [{ type: 'text', text: t }] } }),
   aiTitle: t => J({ type: 'ai-title', aiTitle: t }),
   customTitle: t => J({ type: 'custom-title', customTitle: t }),

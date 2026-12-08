@@ -29,10 +29,15 @@ const os = require('os');
 // Watching. The background commands (run_in_background, Monitor) started and not yet reported
 // finished by a task notification: what a session done with its turn is waiting on.
 //
+// Dialog. The session's own tool calls (not a subagent's) with no result yet. While Claude Code says a
+// session is waiting, one of these is the dialog open for you: a permission prompt, a question box
+// (AskUserQuestion), a plan to approve. A turn that simply ended on a question in words has none
+// (decision e1207-21: needs you is only a dialog).
+//
 // Each transcript is read once, then only the bytes added since.
 
 const transcriptCache = new Map(); // sessionId -> entry
-const FRESH = { offset: 0, tail: '', custom: null, ai: null, checking: false, closed: false, closedAt: 0, reply: '', pending: null, turnAt: 0, turnByPeer: false, first: '', asks: null };
+const FRESH = { offset: 0, tail: '', custom: null, ai: null, checking: false, closed: false, closedAt: 0, reply: '', pending: null, open: null, turnAt: 0, turnByPeer: false, first: '', asks: null };
 
 // Your time for a reply: reading at WORDS_PER_MIN, plus MIN_PER_DECISION for each numbered item.
 const WORDS_PER_MIN = 230;
@@ -131,11 +136,31 @@ function dropUnstarted(entry, line) {
   }
 }
 
+// Tool calls with no result yet, by id -> tool name. Read from the raw line (ids are plain), so a big
+// tool call or result is not parsed for it.
+const openOf = entry => entry.open || (entry.open = new Map());
+const CALL = /"type":"tool_use","id":"([^"]+)","name":"([^"]+)"/g;
+const ANSWER = /"tool_use_id":"([^"]+)"/g;
+function noteCalls(entry, line) {
+  if (line.indexOf('"isSidechain":true') >= 0) return;
+  if (line.indexOf('"type":"tool_use"') < 0) {
+    // Words after the calls: the turn went on, so none of them is still open.
+    if (entry.open && entry.open.size && line.indexOf('"type":"text"') >= 0) entry.open.clear();
+    return;
+  }
+  for (const m of line.matchAll(CALL)) openOf(entry).set(m[1], m[2]);
+}
+function noteAnswers(entry, line) {
+  if (!entry.open || !entry.open.size || line.indexOf('"isSidechain":true') >= 0) return;
+  for (const m of line.matchAll(ANSWER)) entry.open.delete(m[1]);
+}
+
 function scanLine(entry, line) {
   const isUser = line.indexOf('"type":"user"') >= 0;
   const isAssistant = line.indexOf('"type":"assistant"') >= 0;
   if (line.indexOf('-title"') < 0 && !isUser && !isAssistant) return;
-  if (isUser && line.indexOf('"tool_result"') >= 0) { dropUnstarted(entry, line); return; } // tool output, not a prompt
+  if (isAssistant) noteCalls(entry, line);
+  if (isUser && line.indexOf('"tool_result"') >= 0) { noteAnswers(entry, line); dropUnstarted(entry, line); return; } // tool output, not a prompt
   const launch = isAssistant && (line.indexOf('"run_in_background":true') >= 0 || line.indexOf('"name":"Monitor"') >= 0);
   if (isAssistant && !launch && !entry.checking && line.indexOf(CLOSE_SKILL) < 0 && line.indexOf('"type":"text"') < 0) {
     // Not text: only a tool call matters, which makes the text before it interim.
@@ -174,6 +199,7 @@ function scanLine(entry, line) {
     entry.turnByPeer = false;
     keepAsk(entry, text);
     entry.checking = text.indexOf('<command-name>/' + CLOSE_SKILL) >= 0;
+    if (entry.open) entry.open.clear();                                 // a new turn: nothing left open
     entry.closed = false;
     entry.closedAt = 0;
     entry.reply = '';
@@ -240,9 +266,18 @@ function watchingFor(rec) {
   return p && p.size ? [...p.values()].at(-1) : '';
 }
 
+// The tool whose call is waiting on your answer: the latest of the session's own calls with no result
+// yet ('' when none). Asked only of a session Claude Code says is waiting. `null` when there is no
+// transcript to tell (then the panel trusts Claude Code's word).
+function dialogOpen(rec) {
+  const t = readTranscript(rec);
+  if (!t.file) return null;
+  return t.open && t.open.size ? [...t.open.values()].at(-1) : '';
+}
+
 function displayName(rec) {
   const t = readTranscript(rec);
   return t.custom || t.ai || rec.name || String(rec.sessionId).slice(0, 8);
 }
 
-module.exports = { readTranscript, displayName, replyCost, lastWrite, watchingFor, transcriptFor };
+module.exports = { readTranscript, displayName, replyCost, lastWrite, watchingFor, transcriptFor, dialogOpen };

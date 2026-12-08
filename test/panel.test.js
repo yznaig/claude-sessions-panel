@@ -486,7 +486,7 @@ function resumedAs(h, name, from) {
 }
 
 withHarness('a background session Claude Code retires while it waits on you stays listed, asleep and blue', async h => {
-  const s = h.session('parkbg', { bg: true, transcript: [L.stamped('Two questions for you.', h.now)] });
+  const s = h.session('parkbg', { bg: true, transcript: [L.stamped('Two questions for you.', h.now), L.call('ask1', 'AskUserQuestion', { questions: [] })] });
   h.start();
   bgJob(h, 'parkbg', { needs: '#1 ship today? #2 replace #908?' });
   await s.end(); h.step(); h.step(31e3);
@@ -551,7 +551,7 @@ withHarness('a retired background session whose last turn you interrupted (Esc) 
 
 withHarness('a retired background session carried on as a new background job leaves; the new one is listed', async h => {
   const s = h.session('olddesk', { bg: true, transcript: [L.stamped('Waiting on a lock.', h.now)] });
-  const q = h.session('parkq', { bg: true, transcript: [L.stamped('Ship today?', h.now)] });
+  const q = h.session('parkq', { bg: true, transcript: [L.stamped('Ship today?', h.now), L.call('ask2', 'AskUserQuestion', { questions: [] })] });
   h.start();
   bgJob(h, 'olddesk', { state: 'done', needs: '' }); bgJob(h, 'parkq');
   await s.end(); await q.end(); h.step(); h.step(31e3);
@@ -1486,7 +1486,8 @@ withHarness('a background session in a git worktree: a click moves it into the w
 });
 
 withHarness('a moved session that was watching a command or waiting on you: its copy opens with the note to start again', async h => {
-  const { s: a } = worktreeSession(h, 'wtwait', { status: 'waiting' });
+  const { s: a, wt } = worktreeSession(h, 'wtwait', { status: 'waiting' });
+  h.transcript('wtwait', [L.call('ask3', 'AskUserQuestion', { questions: [] })], wt);
   fs.writeFileSync(path.join(h.home, '.claude/jobs', a.id.slice(0, 8), 'state.json'),
     J({ state: 'working', sessionId: a.id, needs: 'answer: ship today?', inFlight: { tasks: 0, queued: 0 }, respawnFlags: ['-n', 'wtwait'] }));
   h.bgReplies([{ out: 'backgrounded · job-wtcopy2', exit: 0 }]);
@@ -1540,6 +1541,7 @@ withHarness('a moved copy that does not reply in time is left running, and you a
 
 withHarness('an asleep background session in a git worktree (retired by Claude Code) is moved in with nothing to stop, then opened', async h => {
   const { s: a, wt } = worktreeSession(h, 'wtsleep');
+  h.transcript('wtsleep', [L.call('ask4', 'AskUserQuestion', { questions: [] })], wt);
   h.start();
   fs.writeFileSync(path.join(h.home, '.claude/jobs', a.id.slice(0, 8), 'state.json'), J({ state: 'blocked', needs: 'ship today?', sessionId: a.id, name: 'wtsleep',
     updatedAt: new Date(h.now).toISOString(), linkScanPath: path.join(h.home, '.claude/projects', wt.replace(/[^a-zA-Z0-9]/g, '-'), a.id + '.jsonl') }));
@@ -2090,7 +2092,7 @@ function liveJob(h, name, { needs, inFlight }) {
 }
 
 withHarness('a background session waiting on a permission prompt: a click stops it, opens it here, and tells it to ask again', async h => {
-  const a = h.session('waitperm', { bg: true, status: 'waiting', transcript: [L.text('May I curl?')] });
+  const a = h.session('waitperm', { bg: true, status: 'waiting', transcript: [L.text('May I curl?'), L.call('perm1', 'Bash', { command: 'curl -sI https://example.org' })] });
   a.set('waiting', { waitingFor: 'permission prompt' });
   liveJob(h, 'waitperm', { needs: 'approve Bash: curl -sI https://example.org', inFlight: { tasks: 0, queued: 0, kinds: [] } });
   h.start();
@@ -2195,4 +2197,82 @@ withHarness('a background session on another login is never handed over; its ter
   eq(h.terminals.length, 1);
   same(h.terminals[0].sent, ['claude attach job-c']);
   same(h.terminals[0].env, { CLAUDE_CONFIG_DIR: path.join(h.home, '.claude-crew-max2') });
+});
+
+// ---- needs you is only a dialog open for you (e1207-21) ------------------------------------
+// Claude Code also calls a background session waiting (its job blocked) when its turn just ended on a
+// question in words. Only a tool call still waiting on your answer (a permission prompt, a question
+// box) turns a row blue.
+
+withHarness('a turn that ended on a question in words is not blue: green, no waiting sound, its question in the tooltip', async h => {
+  const s = h.session('ask', { bg: true, status: 'busy', transcript: [L.said('tidy up the branch', { at: h.now }), L.text('Done. Shall I close this session?')] });
+  h.start();
+  s.set('waiting', { waitingFor: 'Shall I close this session?' }); h.step();
+  const r = h.row('ask');
+  eq(r.attention, 'ready', 'reads like any ended turn that answered you'); eq(r.status, 'idle');
+  eq(r.endedAsking, 'Shall I close this session?');
+  same(h.takeSounds(), ['ready'], 'the ready sound, not the waiting one'); eq(h.badge, 1);
+});
+
+withHarness('a pending permission prompt is blue and sounds; answered, the blue goes', async h => {
+  const s = h.session('perm', { bg: true, status: 'busy', transcript: [L.said('check the site', { at: h.now }), L.text('Checking.'), L.call('p1', 'Bash', { command: 'curl -sI https://example.org' })] });
+  h.start();
+  s.set('waiting', { waitingFor: 'approve Bash' }); h.step();
+  eq(h.row('perm').attention, 'waiting'); eq(h.row('perm').waitingFor, 'approve Bash'); eq(h.row('perm').endedAsking, '');
+  same(h.takeSounds(), ['waiting']); eq(h.badge, 1);
+  h.transcript('perm', [L.answer('p1', 'HTTP/2 200')]); s.set('busy'); h.step();
+  eq(h.row('perm').attention, null); same(h.takeSounds(), []);
+});
+
+withHarness('a pending question box (AskUserQuestion) is blue; a waiting mark left after it closed is not', async h => {
+  const s = h.session('q', { status: 'busy', transcript: [L.said('plan it', { at: h.now }), L.call('q1', 'AskUserQuestion', { questions: [] })] });
+  h.start();
+  s.set('waiting', { waitingFor: 'answer: which layout' }); h.step();
+  eq(h.row('q').attention, 'waiting'); same(h.takeSounds(), ['waiting']);
+  // Answered, and the turn ended in words while the registry still says waiting: not blue, no sound.
+  h.transcript('q', [L.answer('q1', 'Layout C'), L.text('Going with layout C.')]); h.step();
+  eq(h.row('q').attention, null); same(h.takeSounds(), []);
+  // A subagent's call is not a dialog of the session's own.
+  h.transcript('q', [J({ type: 'assistant', isSidechain: true, message: { content: [{ type: 'tool_use', id: 's1', name: 'Bash', input: {} }] } })]);
+  s.set('busy'); h.step(); s.set('waiting'); h.step();
+  eq(h.row('q').attention, 'ready'); same(h.takeSounds(), ['ready']);
+});
+
+withHarness('a ready-to-close question reads red when marked, plain for the crew', async h => {
+  const m = h.session('marked', { bg: true, status: 'busy', transcript: [L.peer('carry on', h.now), L.text('Debrief sent. Good to close this session?')] });
+  const c = h.session('c', { bg: true, regName: 'runner-builder-a130', status: 'busy', transcript: [L.peer('build it', h.now), L.text('Good to close this session?')] });
+  h.start();
+  h.hiveMark('marked', 'done', { how: 'final debrief' });
+  m.set('waiting', { waitingFor: 'Good to close this session?' }); c.set('waiting', { waitingFor: 'Good to close this session?' }); h.step();
+  eq(h.row('marked').attention, 'closable', 'red: its mark says ready to close');
+  eq(h.row('c').attention, null, 'crew: plain idle'); eq(h.row('c').endedAsking, 'Good to close this session?');
+  same(h.takeSounds(), [], 'no waiting sound for either'); eq(h.badge, 0);
+});
+
+withHarness('asleep: a job blocked on a question in words reads like its ended turn, not needs you', async h => {
+  const a = h.session('mine', { bg: true, transcript: [L.said('ship the fix', { at: h.now }), L.stamped('Shipped. Shall I close this session?', h.now)] });
+  const c = h.session('crewq', { bg: true, regName: 'runner-triage-1207d', transcript: [L.said('Wake: triage', { at: h.now }), L.stamped('Shall I close this session?', h.now)] });
+  const k = h.session('kid', { bg: true, transcript: [L.peer('go', h.now), L.stamped('Debrief sent; can I close?', h.now)] });
+  const p = h.session('peerq', { bg: true, transcript: [L.peer('wait for the hold', h.now), L.stamped('Send "resumed" once the hold lifts.', h.now)] });
+  h.start();
+  for (const n of ['mine', 'crewq', 'kid', 'peerq']) bgJob(h, n, { needs: 'Shall I close this session?' });
+  h.hiveMark('kid', 'done', { how: 'final debrief' });
+  await a.end(); await c.end(); await k.end(); await p.end(); h.step(); h.step(31e3);
+  const r = h.row('mine');
+  eq(r.status, 'asleep'); eq(r.attention, 'ready', 'green: it answered your prompt'); eq(r.retired, 'idle');
+  eq(r.waitingFor, ''); eq(r.endedAsking, 'Shall I close this session?');
+  eq(h.row('crewq').attention, null, 'crew: never green');
+  eq(h.row('kid').attention, 'closable', 'red by its mark');
+  eq(h.row('peerq').attention, null, 'a turn another session started: plain asleep');
+  eq(h.badge, 1, 'only the reply to you counts');
+  same(h.takeSounds(), []);
+});
+
+withHarness('asleep: a job retired with a question box still open stays blue', async h => {
+  const s = h.session('boxq', { bg: true, transcript: [L.said('pick one', { at: h.now }), L.call('b1', 'AskUserQuestion', { questions: [] })] });
+  h.start();
+  bgJob(h, 'boxq', { needs: 'answer: which one' });
+  await s.end(); h.step(); h.step(31e3);
+  eq(h.row('boxq').attention, 'waiting'); eq(h.row('boxq').waitingFor, 'answer: which one'); eq(h.row('boxq').retired, 'waiting');
+  eq(h.badge, 1);
 });

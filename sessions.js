@@ -452,9 +452,19 @@ class SessionList {
   // Done with its turn but a background command (run_in_background, Monitor) still running, which
   // will wake it: "watching". Claude Code says so itself for `claude --bg` sessions ("shell"); for the
   // rest, the command's shell is a child of the session's process.
+  //
+  // Needs you only while a dialog is open for you (decision e1207-21): Claude Code also says "waiting"
+  // when a background session's turn ended on a question in words ("Shall I close this session?"),
+  // with nothing on screen when you open it. That turn reads like any ended turn: idle, its question
+  // kept as `endedAsking` for the row's tooltip.
   watching(regs) {
     const shells = this.procs.withBackgroundCommand(new Set(regs.filter(r => this.procs.isHere(r)).map(r => r.pid)));
-    return regs.map(r => (r.status === 'shell' || ((r.status || 'idle') === 'idle' && shells.has(r.pid)) ? { ...r, status: 'watching' } : r));
+    return regs.map(r => {
+      if (r.status === 'waiting' && this.transcripts.dialogOpen && this.transcripts.dialogOpen(r) === '') {
+        return { ...r, status: shells.has(r.pid) ? 'watching' : 'idle', endedAsking: r.waitingFor || 'a question in words' };
+      }
+      return r.status === 'shell' || ((r.status || 'idle') === 'idle' && shells.has(r.pid)) ? { ...r, status: 'watching' } : r;
+    });
   }
 
   // A look at the registry (running sessions) and the trail (what VS Code shows).
@@ -482,6 +492,8 @@ class SessionList {
       const prev = this.prevStatus.get(id);
       const t = this.transcripts.readTranscript(r);
       const crew = this.isCrew(r);
+      // Blue lasts as long as the dialog: answered, cancelled or gone, it goes.
+      if (status !== 'waiting' && this.attention.get(id) === 'waiting') this.attention.delete(id);
       if (status === 'idle' && t.closed) {
         // anything-left said "Good to close": done, not waiting on you.
         this.attention.delete(id);
@@ -774,21 +786,35 @@ class SessionList {
     };
   }
 
-  // Retired by Claude Code after an hour at its prompt (jobs.js): one that asked you something stays blue
-  // with its question; one that was idle is plain asleep, or red when its hive mark says ready to close
-  // or paused.
+  // Retired by Claude Code after an hour at its prompt (jobs.js): one retired with a dialog open for you
+  // stays blue with its question; one that was idle is plain asleep, or red when its hive mark says
+  // ready to close or paused. One the daemon calls blocked because its turn ended on a question in
+  // words has no dialog (e1207-21): it reads like that ended turn, asleep: green when the turn answered
+  // your own prompt (never for the crew), purple when it recapped to the Desk, red or paused by its
+  // mark, else plain; its question is kept for the tooltip.
   parkedRow(e, dismissed, job, { kept, parked, colors, notes }) {
     const name = this.transcripts.displayName({ sessionId: e.id, cwd: e.cwd, name: e.name });
-    const waiting = job.state !== 'done';
-    const mark = !waiting && !dismissed ? this.markOf({ sessionId: e.id }) : null;
-    const attention = dismissed ? null : waiting ? 'waiting' : this.marked(null, 'asleep', mark);
+    const rec = { sessionId: e.id, cwd: e.cwd };
+    const blocked = job.state !== 'done';
+    const waiting = blocked && !(this.transcripts.dialogOpen && this.transcripts.dialogOpen(rec) === '');
+    const mark = !waiting && !dismissed ? this.markOf(rec) : null;
+    let ended = null;
+    if (blocked && !waiting && !dismissed) {
+      const t = this.transcripts.readTranscript(rec);
+      const crew = !!crewStart(this.crewStarts(), [e.handle, name]);
+      ended = this.relayOf(rec) ? 'relayed' : !crew && t.turnAt && !t.turnByPeer && String(t.reply || '').trim() ? 'ready' : null;
+    }
+    const attention = dismissed ? null : waiting ? 'waiting' : this.marked(ended, 'asleep', mark) || ended;
+    const relayedTo = attention === 'relayed' ? this.relayOf(rec) : null;
     return {
       id: e.id, pid: null, name, cwd: e.cwd, repo: path.basename(e.cwd) || '?', status: 'asleep',
       attention, dismissed, handle: e.handle || '', waitingFor: waiting ? job.needs : '',
+      endedAsking: blocked && !waiting ? job.needs || 'a question in words' : '',
       since: e.since, startedAt: e.startedAt || e.since, closed: false, folder: this.folders.of(e.id),
       keep: kept.has(e.id), stopping: false, canStop: false, parked: parked.has(e.id), retired: waiting ? 'waiting' : 'idle',
       ...this.dotColor(e.id, colors.get(e.id), [e.handle, name]),
-      cost: null, relayedTo: '', pausedFor: attention === 'paused' ? mark.what : '', note: notes.get(e.id) || '',
+      cost: attention === 'ready' ? this.transcripts.replyCost(this.transcripts.readTranscript(rec).reply) : null,
+      relayedTo: relayedTo || '', pausedFor: attention === 'paused' ? mark.what : '', note: notes.get(e.id) || '',
     };
   }
 
@@ -834,7 +860,7 @@ class SessionList {
       rows.push({
         id, pid: r.pid, name: this.transcripts.displayName(r), cwd: r.cwd || '',
         repo: path.basename(r.cwd || '') || '?', status, attention, dismissed, handle: r.name || '',
-        waitingFor: r.waitingFor || '', since, startedAt: r.startedAt || since,
+        waitingFor: r.waitingFor || '', endedAsking: r.endedAsking || '', since, startedAt: r.startedAt || since,
         closed: status === 'idle' && t.closed, folder: this.folders.of(id),
         watchingFor: status === 'watching' ? this.transcripts.watchingFor(r) : '',
         cost: attention === 'ready' ? this.transcripts.replyCost(t.reply) : null,
