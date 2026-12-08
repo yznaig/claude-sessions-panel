@@ -2521,3 +2521,48 @@ withHarness('a Desk that handed off is left as it was: asleep, never hidden', as
   await d.end(); h.step(); h.step(31e3);
   eq(h.row('d1desk').status, 'asleep'); eq(h.row('d1desk').dismissed, false);
 });
+
+withHarness('a filed session the hive closed goes into Removed even when only its folder still holds it', async h => {
+  const f = h.session('filedkid', { transcript: [L.stamped('Debrief sent.', h.now)] });
+  h.start();
+  h.answers.push('Later'); await h.send({ type: 'newFolder', id: f.id });
+  await f.end(); h.step(); h.step(31e3);
+  h.restart();   // the saved list no longer holds it: only the folder does
+  eq(h.row('filedkid').folder, 'Later');
+  hiveClosed(h, 'filedkid', 'filedkid', 'desk-88');
+  h.step();
+  eq(h.row('filedkid').dismissed, true);
+});
+
+withHarness('a closed session brought back from Removed stays back after the auto-close list forgets it', async h => {
+  const s = h.session('kidback', { bg: true, transcript: [L.stamped('Debrief sent.', h.now)] });
+  h.start();
+  bgJob(h, 'kidback', { state: 'done', needs: '' });
+  hiveClosed(h, 'kidback', 'kidback', 'desk-88');
+  await s.end(); h.step(); h.step(31e3);
+  eq(h.row('kidback').dismissed, true);
+  await h.send({ type: 'restore', id: s.id }); h.step();
+  await h.globalState.update('claudeSessions.autoClosed', []);   // the 300-entry list rolled over
+  h.restart(); h.step();
+  eq(h.row('kidback').dismissed, false);
+});
+
+withHarness('a running crew session that handed off reads ready to close while it still watches', h => {
+  h.session('k78watch', { regName: 'kit-lead-78', status: 'shell', transcript: [L.stamped('Handed to kit-lead-79.', h.now)] });
+  h.session('b5watch', { regName: 'runner-builder-b5', status: 'shell', transcript: [L.stamped('Debrief sent.', h.now)] });
+  h.start();
+  h.hiveMark('k78watch', 'done', { how: 'handed off to kit-lead-79', handoff: true });
+  h.hiveMark('b5watch', 'done', { how: 'final debrief' });
+  h.step();
+  eq(h.row('k78watch').status, 'watching'); eq(h.row('k78watch').attention, 'closable');
+  eq(h.row('b5watch').attention, null, 'an ordinary mark still waits for idle');
+});
+
+withHarness('a kit lead\'s errand started with a state file under another crew name is no hand-off: the lead keeps its row', async h => {
+  const k = h.session('k9lead', { bg: true, regName: 'kit-lead-9', transcript: [L.stamped('Started triage.', h.now)] });
+  h.start();
+  bgJob(h, 'k9lead', { state: 'done', needs: '' });
+  h.hiveChild('runner-triage-9', 'kit-lead-9', { state: '/work/state.md', successorOf: 'kit-lead-9', successorOfId: h.id('k9lead'), successor: false });
+  await k.end(); h.step(); h.step(31e3);
+  eq(h.row('k9lead').status, 'asleep');
+});

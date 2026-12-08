@@ -43,6 +43,7 @@ const KEYS = {
   colors: 'claudeSessions.colors',
   notes: 'claudeSessions.notes',
   carriedOn: 'claudeSessions.carriedOn',
+  closeRestored: 'claudeSessions.closeRestored',
 };
 // A session of this window's folder that stops while VS Code keeps running was ended on purpose and
 // leaves the saved list after this long; when VS Code itself closes, the panel is gone well before.
@@ -612,22 +613,39 @@ class SessionList {
   crewFinished(e) {
     if (!crewStart(this.crewStarts(), [e.handle, e.name])) return false;
     if (this.closedOff(e.id, e.cwd)) return true;
-    return !!(this.hive && this.hive.handedOff && this.hive.handedOff(e.id, [e.handle, e.name]));
+    const cut = this.crewStarts();
+    return !!(this.hive && this.hive.handedOff && this.hive.handedOff(e.id, [e.handle, e.name], n => crewStart(cut, [n])));
   }
   // Any other session the hive closed (a sub-session its parent closed) goes into Removed once, where a click
   // brings it back; brought back, it stays.
+  // A close a restore overrode is kept apart (claudeSessions.closeRestored, id -> the close's time), so the
+  // capped auto-close list can't forget it.
   closedToRemoved() {
     if (!this.hive || !this.hive.closedAt) return;
     const cut = this.crewStarts();
-    for (const e of this.saved.known.values()) {
+    const restored = new Map(this.store.get(KEYS.closeRestored, []));
+    const seen = new Set();
+    const entries = [...this.saved.known.values(), ...[...this.folders.filed.values()].map(f => f.entry)];
+    for (const e of entries) {
+      if (!e || !e.id || seen.has(e.id)) continue;
+      seen.add(e.id);
       if (this.liveIds.has(e.id) || this.removed.has(e.id) || (!this.saved.listed.has(e.id) && !this.folders.of(e.id))) continue;
       if (crewStart(cut, [e.handle, e.name])) continue;
       const at = this.hive.closedAt(e.id);
       const key = `closed:${e.id}:${at}`;
-      if (!at || this.autoClosed.has(key) || !this.closedOff(e.id, e.cwd)) continue;
+      if (!at || (restored.get(e.id) || 0) >= at || this.autoClosed.has(key) || !this.closedOff(e.id, e.cwd)) continue;
+      if (!this.saved.known.has(e.id)) this.saved.known.set(e.id, e);   // filed only: kept so Removed can show it
       this.dismiss(e.id);
       this.markAutoClosed(key);
     }
+  }
+  // Brought back from Removed: a close of it the hive logged stays overridden.
+  keepRestored(id) {
+    const at = this.hive && this.hive.closedAt ? this.hive.closedAt(id) : 0;
+    if (!at) return;
+    const m = new Map(this.store.get(KEYS.closeRestored, []));
+    m.delete(id); m.set(id, at);
+    void this.store.update(KEYS.closeRestored, [...m].slice(-500));
   }
 
   // ---- resumed under a new id (lineage.js) ----
@@ -765,7 +783,9 @@ class SessionList {
   }
 
   marked(attention, status, mark) {
-    if (!mark || attention === 'waiting' || (status !== 'idle' && status !== 'asleep')) return null;
+    // A crew hand-off's mark reads ready to close while the session still watches too: its watch goes with it.
+    const watchingHandedOff = !!(mark && mark.handoff) && status === 'watching';
+    if (!mark || attention === 'waiting' || (status !== 'idle' && status !== 'asleep' && !watchingHandedOff)) return null;
     return mark.kind === 'done' ? 'closable' : 'paused';
   }
 
@@ -829,7 +849,7 @@ class SessionList {
     this.saved.drop(id);
     this.folders.unfile(id);
   }
-  restore(id) { if (this.removed.delete(id)) this.saved.list(id, this.liveIds); }
+  restore(id) { if (this.removed.delete(id)) { this.keepRestored(id); this.saved.list(id, this.liveIds); } }
 
   // A stopped session coming out of a folder joins the saved list (see Saved.adopt).
   toMain(id, entry) {
@@ -975,7 +995,8 @@ class SessionList {
       const unread = status === 'busy' && attention === 'ready';
       if (unread) attention = null;
       const t0 = this.transcripts.readTranscript(r);
-      const mark = status === 'idle' && !t0.closed ? this.markOf(r) : null;
+      const m0 = (status === 'idle' || status === 'watching') && !t0.closed ? this.markOf(r) : null;
+      const mark = m0 && (status === 'idle' || m0.handoff) ? m0 : null;
       const relayedTo = attention === 'ready' && !mark ? this.relayOf(r) : null;
       if (relayedTo) attention = 'relayed';
       // Red answering your prompt: counts on the badge like green, though the row stays red.

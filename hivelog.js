@@ -20,8 +20,9 @@
 //   hive.markOf(sessionId) -> { kind: 'done' | 'paused', what, at, handoff? } while one holds, or null; a crew
 //     hand-off's done mark (`handoff`, e1208-24) holds whatever that session writes after it
 //   hive.closedAt(sessionId) -> when (ms) `hive.py close` last closed it, or 0
-//   hive.handedOff(sessionId, names) -> true once it handed its work to a successor: its hand-off mark, or a
-//     sub-session record (children.json) naming it, by id or by one of its names, as the session it carries on
+//   hive.handedOff(sessionId, names, prefixOf) -> true once it handed its work to a crew successor: its hand-off
+//     mark, or a successor's record (children.json) naming it, by id or one of its names; a record counts when it is
+//     a `--successor` or the child's crew name opens as the session's does (prefixOf(name) -> its crew start or '')
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -43,7 +44,7 @@ class HiveLog {
     this.parents = new Map(); // sub-session name -> the session that started it
     this.routes = new Map();  // sub-session name -> the area its debrief goes to: { workspace, area }
     this.sitDowns = [];       // sit-down sub-sessions: { sessionId, bgId }
-    this.successorOf = new Set(); // names and ids of sessions a successor carries on (children.json)
+    this.successors = []; // successor records (children.json): { of, ofId, child, successor }
     this.kidsStamp = null;
   }
   reset() {
@@ -86,15 +87,14 @@ class HiveLog {
       this.parents = new Map();
       this.routes = new Map();
       this.sitDowns = [];
-      this.successorOf = new Set();
+      this.successors = [];
       try {
         for (const k of JSON.parse(fs.readFileSync(kids, 'utf8'))) {
           if (!k || !k.name || !k.parent) continue;
           this.parents.set(k.name, k.parent);
           if (k.route && k.route.area) this.routes.set(k.name, { workspace: String(k.route.workspace || ''), area: String(k.route.area) });
           if (k.kind === 'sit-down') this.sitDowns.push({ sessionId: k.sessionId || '', bgId: k.bgId || '' });
-          if (k.state && k.successorOf) this.successorOf.add(String(k.successorOf));
-          if (k.state && k.successorOfId) this.successorOf.add(String(k.successorOfId));
+          if (k.state && k.successorOf) this.successors.push({ of: String(k.successorOf), ofId: String(k.successorOfId || ''), child: String(k.name), successor: !!k.successor });
         }
       } catch { /* none */ }
     }
@@ -161,10 +161,11 @@ class HiveLog {
     return this.closed.get(sessionId) || 0;
   }
 
-  handedOff(sessionId, names = []) {
+  handedOff(sessionId, names = [], prefixOf = () => '') {
     this.refresh();
-    if (this.handoffs.has(sessionId) || this.successorOf.has(sessionId)) return true;
-    return names.some(n => n && this.successorOf.has(String(n)));
+    if (this.handoffs.has(sessionId)) return true;
+    return this.successors.some(k => (k.ofId === sessionId || names.some(n => n && String(n) === k.of))
+      && !!prefixOf(k.of) && (k.successor || prefixOf(k.child) === prefixOf(k.of)));
   }
 
   // A sit-down sub-session waits for the user, so quiet is not finished: its row stays until its final debrief.
