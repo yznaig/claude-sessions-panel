@@ -2479,9 +2479,9 @@ class Hive(unittest.TestCase):
         call, res = self.BG_BASH()
         self.mine(dict(call, timestamp=self.iso(old)), res)
         ticks = self.me['procStart']
-        self.reregister('me-0001', procStart=None, startedAt=int(time.time() * 1000))   # a claimed spare's startedAt
+        self.reregister('me-0001', procStart=None, startedAt=None)
         p = self.run_hive('done', ok=False, full=True)
-        self.assertEqual(p.returncode, 1, 'no procStart: the task still counts, whatever startedAt says')
+        self.assertEqual(p.returncode, 1, 'neither procStart nor startedAt: the task still counts')
         self.reregister('me-0001', procStart=ticks)
         self.assertIn('ready to close', self.run_hive('done'), 'the task died with an earlier process')
         self.mine(dict(call, timestamp=self.iso(time.time())), res)   # started by this process: still open
@@ -2528,7 +2528,7 @@ class Hive(unittest.TestCase):
                         'bgId': 'me-0001'}], f)
         self.transcript('pred-0001', '/work/repo', [{'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': self.iso(at - 600),
                                                      'message': {'content': 'You are **kit-lead-1**, the successor ...'}},
-                                                    *self.MONITOR(at - 300)])
+                                                    *self.MONITOR(time.time() + 1)])   # after its process began: open
         return at
 
     def crew_turn_end(self):
@@ -2568,12 +2568,6 @@ class Hive(unittest.TestCase):
         self.assertEqual([x for x in self.marks() if x.get('fromId') == 'pred-0001'], [], why)
         self.assertNotIn(['stop', 'predjob1'], [s['argv'] for s in self.spawns()], why)
 
-    def test_the_successor_leaves_it_open_when_the_user_typed_to_it_since_the_hand_off(self):
-        at = self.handed_off()
-        self.transcript('pred-0001', '/work/repo', [{'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': self.iso(at + 30),
-                                                     'message': {'content': 'one more thing'}}])
-        self.assert_left_open('typed to since the hand-off')
-
     def test_the_successor_leaves_it_open_while_its_own_background_command_runs(self):
         self.handed_off()
         call, res = self.BG_BASH()
@@ -2602,7 +2596,8 @@ class Hive(unittest.TestCase):
         self.handed_off()
         self.run_hive('role', *self.kit_lead_role(), self_id='pred-0001')
         self.assert_left_open('it still holds the kit-lead role', wait=3)
-        os.remove(os.path.join(self.home, '.claude', 'session-hive', 'closing', 'pred-0001'))   # the ten-minute once-guard
+        self.assertFalse(os.path.exists(os.path.join(self.home, '.claude', 'session-hive', 'closing', 'pred-0001')),
+                         'a passing refusal takes its stamp away, so the next turn end tries again')
         self.run_hive('role', *self.kit_lead_role())   # kit-lead-2 takes it
         self.crew_turn_end()
         self.assertEqual(len(self.closed(wait=15)), 1)
@@ -2630,15 +2625,15 @@ class Hive(unittest.TestCase):
         self.assertEqual([m.get('handoff') for m in self.marks()], [None], 'no task open: the ordinary mark, not sticky')
 
     def test_a_successor_finds_the_session_it_took_over_by_name_only_within_the_crew(self):
-        self.handed_off(pred_name='desk-1', me_name='desk-2')
+        self.handed_off(pred_name='kit-lead-1', me_name='desk-2')
         kids = os.path.join(self.home, '.claude', 'session-hive', 'children.json')
         k = json.load(open(kids))
         k[0]['successorOfId'] = 'an-older-id'   # resumed under a new id since
         json.dump(k, open(kids, 'w'))
-        self.add_log({'at': time.time(), 'dir': 'done', 'from': 'desk-1', 'fromId': 'pred-0001', 'workspace': '/work/repo',
-                      'how': 'handed off to desk-2'})
-        p = self.run_hive('close', '--name', 'desk-1', ok=False, full=True)
-        self.assertIn('is not a sub-session of desk-2', p.stderr, 'a Desk keeps the exact id check')
+        self.add_log({'at': time.time(), 'dir': 'done', 'from': 'kit-lead-1', 'fromId': 'pred-0001', 'workspace': '/work/repo',
+                      'how': 'handed off to desk-2', 'handoff': True})
+        p = self.run_hive('close', '--name', 'kit-lead-1', ok=False, full=True)
+        self.assertIn('is not a sub-session of desk-2', p.stderr, 'a non-crew caller keeps the exact id check')
 
     def test_close_refuses_a_crew_session_typed_to_since_its_hand_off_mark(self):
         at = self.handed_off()
@@ -2648,6 +2643,65 @@ class Hive(unittest.TestCase):
                                                      'message': {'content': 'wait'}}])
         p = self.run_hive('close', '--name', 'kit-lead-1', ok=False, full=True)
         self.assertIn('the user typed to it since', p.stderr)
+
+    def test_a_close_refused_because_the_user_typed_to_it_is_never_tried_again(self):
+        at = self.handed_off()
+        self.transcript('pred-0001', '/work/repo', [{'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': self.iso(at + 60),
+                                                     'message': {'content': 'one more thing'}}])
+        self.crew_turn_end()
+        stamp = os.path.join(self.home, '.claude', 'session-hive', 'closing', 'pred-0001')
+        for _ in range(100):
+            try:
+                if json.load(open(stamp)).get('for good'):
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.05)
+        else:
+            self.fail('no stamp for good')
+        os.utime(stamp, (time.time() - 3600, time.time() - 3600))
+        self.transcript('pred-0001', '/work/repo', [*self.MONITOR(time.time() + 1)])   # even with the turn gone
+        self.assert_left_open('typed to once: never closed for the user', wait=2)
+
+    def test_a_crew_hand_off_with_a_real_command_still_running_is_not_marked_at_the_spawn(self):
+        self.reregister('me-0001', name='runner-builder-a1')
+        self.mine(*self.MONITOR(), *self.BG_BASH())
+        self.assertEqual(self.spawn('runner-builder-a1b', '--successor')['action'], 'started')
+        self.assertEqual(self.marks(), [], 'the bulk close could otherwise stop the running command')
+
+    def test_a_task_counts_as_dead_only_when_it_began_before_both_the_registry_start_and_the_boot_clock_start(self):
+        fake = os.path.join(self.home, 'proc-stat')
+        with open('/proc/stat') as f:
+            real = f.read()
+        btime = int(re.search(r'^btime (\d+)', real, re.M).group(1))
+        with open(fake, 'w') as f:   # WSL stepped the clock forward after the host slept: the process reads 2 h later
+            f.write(re.sub(r'^btime \d+', f'btime {btime + 7200}', real, flags=re.M))
+        self.reregister('me-0001', startedAt=int((time.time() - 120) * 1000))
+        call, res = self.BG_BASH()
+        self.mine(dict(call, timestamp=self.iso(time.time() - 60)), res)   # after startedAt, before the drifted start
+        p = self.run_hive('done', ok=False, full=True, env_extra={'HIVE_PROC_STAT': fake})
+        self.assertEqual(p.returncode, 1, 'still open: a live suite must not read as dead')
+        self.mine(dict(call, timestamp=self.iso(time.time() - 3600)), res)   # before both
+        self.assertIn('ready to close', self.run_hive('done', env_extra={'HIVE_PROC_STAT': fake}))
+
+    def test_the_close_worker_waits_while_the_predecessors_transcript_cannot_be_read(self):
+        self.handed_off()
+        os.remove(os.path.join(self.home, '.claude', 'projects', '-work-repo', 'pred-0001.jsonl'))
+        p = self.run_hive('close', '--name', 'pred-0001', '--handed-off', ok=False, full=True)
+        self.assertIn("its transcript can't be read", p.stderr)
+        self.assertEqual([x for x in self.marks() if x.get('fromId') == 'pred-0001'], [], 'no mark written')
+        self.assertNotIn(['stop', 'predjob1'], [s['argv'] for s in self.spawns()])
+
+    def test_a_crew_errand_started_with_a_state_file_cannot_close_its_lead_by_name(self):
+        self.handed_off(pred_name='kit-lead-1', me_name='runner-triage-2')
+        kids = os.path.join(self.home, '.claude', 'session-hive', 'children.json')
+        k = json.load(open(kids))
+        k[0].update(successor=False, successorOfId='an-older-id')   # an errand of the lead's, not its successor
+        json.dump(k, open(kids, 'w'))
+        self.add_log({'at': time.time(), 'dir': 'done', 'from': 'kit-lead-1', 'fromId': 'pred-0001', 'workspace': '/work/repo',
+                      'how': 'handed off to kit-lead-9', 'handoff': True})
+        p = self.run_hive('close', '--name', 'kit-lead-1', ok=False, full=True)
+        self.assertIn('is not a sub-session of runner-triage-2', p.stderr)
 
     def test_the_successor_leaves_a_vs_code_session_open(self):
         self.handed_off(kind='interactive')

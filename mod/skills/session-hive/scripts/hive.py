@@ -1363,6 +1363,10 @@ CLOSING = os.path.join(HIVE, 'closing')   # <session id>: when a successor last 
 CLOSING_RETRY_SECONDS = 600
 
 
+def closing_stamp(session_id):
+    return os.path.join(CLOSING, re.sub(r'[^A-Za-z0-9-]', '_', session_id or ''))
+
+
 def closed_before(session_id):
     key = f'"toId": {json.dumps(session_id)}'
     try:
@@ -1376,16 +1380,20 @@ def close_handed_off(me, reg, spawn=True):
     """At the end of a crew session's turn: starts closing the session it took over from (e1208-24). Only the cheap
     checks run here, within the Stop hook's ten seconds; the detached worker (`close --handed-off`) runs the full
     check (closable_handed_off) right before it writes the hand-off mark and stops the session. Not again once a
-    close was logged for it, or within ten minutes of the last try. Returns the predecessor's name when started."""
+    close was logged for it, within ten minutes of the last try, or ever once the user typed to it after the hand-off
+    (the worker's stamp says so). Returns the predecessor's name when started."""
     pred, _ = handed_off_from(me, reg)
     if not pred or quick_closable(pred):
         return None
     sid = pred.get('sessionId') or ''
-    stamp = os.path.join(CLOSING, re.sub(r'[^A-Za-z0-9-]', '_', sid))
+    stamp = closing_stamp(sid)
     try:
         if time.time() - os.path.getmtime(stamp) < CLOSING_RETRY_SECONDS:
             return None
-    except OSError:
+        with open(stamp) as f:
+            if json.load(f).get('for good'):   # the user typed to it after the hand-off: never closed for them
+                return None
+    except (OSError, ValueError, AttributeError):
         pass
     if closed_before(sid):
         return None
@@ -1685,7 +1693,10 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
     # Handed off: the session that wrote the state file is done. The kit's crew always is (e1208-24): its open
     # watches go with it, and its successor closes it (turn-end); anyone else only with no task open, as before.
     crew = handoff_record({'state': state, 'successorOf': my_name, 'name': name, 'successor': asked_successor})
-    if state and (crew or not own_open_tasks(me)):
+    left = own_open_tasks(me) if state else []
+    # A crew hand-off is marked with only watches open (they go with it); a real command, agent or workflow still
+    # running leaves it unmarked, and the successor's close worker writes the mark once it can close it.
+    if state and (not left or (crew and all(t.get('tool') == 'Monitor' for t in left))):
         append(LOG, {'at': time.time(), 'dir': 'done', 'from': my_name, 'fromId': me.get('sessionId'),
                      'workspace': os.path.abspath(me.get('cwd') or os.getcwd()), 'how': f'handed off to {name}',
                      **({'handoff': True, 'successorName': name} if crew else {})})
@@ -2270,14 +2281,18 @@ def open_tasks(rows):
     return [t for u, t in starts.items() if u in bg and u not in ended]
 
 
+PROC_STAT = os.environ.get('HIVE_PROC_STAT') or '/proc/stat'   # the boot time (btime); a test may stand in its own
+
+
 def process_began(rec):
     """When (s) the registry record's process started, from its `procStart` (clock ticks after boot, field 22 of
-    /proc/<pid>/stat) and the boot time in /proc/stat, or None. Not the record's `startedAt`: a background job's
-    process may be a spare started long before the session claimed it."""
+    /proc/<pid>/stat) and the boot time in /proc/stat, or None. A background job's `startedAt` can be later (a spare
+    process claimed long after it began); the boot time can be later too, when WSL steps the clock after the host
+    sleeps. own_open_tasks takes the earlier of the two."""
     ticks = rec.get('procStart')
     try:
         ticks = int(str(ticks))
-        with open('/proc/stat') as f:
+        with open(PROC_STAT) as f:
             boot = next(int(l.split()[1]) for l in f if l.startswith('btime '))
         return boot + ticks / os.sysconf('SC_CLK_TCK')
     except (TypeError, ValueError, OSError, StopIteration):
@@ -2288,11 +2303,16 @@ def own_open_tasks(me, rows=None):
     """The session's open background tasks that its current process could still be running. A task started before
     the process did died with an earlier one (a WSL restart, the low-memory reaper, a resume under a new id), and
     no notice of its end ever reaches the transcript (e1208-24: ci1207 counted 17 such tasks). Without the
-    registry's `procStart`, every open task counts."""
+    registry's `procStart` and `startedAt`, every open task counts. A task counts as dead only when it started before
+    both (the earlier of the two): either can read later than the process really began (a claimed spare's
+    `startedAt`; a boot time WSL moved after the host slept), and a live task read as dead lets a debrief through
+    and a close kill it."""
     rows = transcript_rows(transcript_of(me.get('sessionId') or '')) if rows is None else rows
     tasks = open_tasks(rows)
-    began = process_began(me)
-    if began:
+    seen = [x for x in (process_began(me), (me.get('startedAt') / 1000 if isinstance(me.get('startedAt'), (int, float))
+            and not isinstance(me.get('startedAt'), bool) and me.get('startedAt') > 0 else None)) if x]
+    if seen:
+        began = min(seen)
         tasks = [t for t in tasks if not (t.get('started') and t['started'] < began)]
     return tasks
 
@@ -2414,7 +2434,7 @@ def may_close(me, target):
     if mine and mine.get('successorOfId') and mine['successorOfId'] == target.get('sessionId'):
         return 'its successor'
     # Resumed under a new id (a restart, a wake), the session it took over from is the one by that name.
-    if (mine and mine.get('state') and mine.get('successorOf') and mine['successorOf'] == target.get('name')
+    if (handoff_record(mine) and mine['successorOf'] == target.get('name')
             and crew_name(me.get('name')) and crew_name(target.get('name'))):   # the crew only (e1208-24)
         return 'its successor'
     return None
@@ -2445,7 +2465,26 @@ def stop_session(target):
 
 def cmd_close(a):
     """Closes a sub-session that is ready to close (its final debrief went out with no task open, and it has
-    done nothing since) and idle. Its parent, the holder of the role it debriefs, or its successor may."""
+    done nothing since) and idle. Its parent, the holder of the role it debriefs, or its successor may. As a crew
+    successor's close worker (--handed-off), a refusal settles the try's stamp (close_handed_off): taken away, so
+    the next turn end tries again, except after a turn the user typed, which keeps it for good."""
+    out = {}
+    code = close_one(a, out)
+    if getattr(a, 'handed_off', False) and code and out.get('sid'):
+        stamp = closing_stamp(out['sid'])
+        try:
+            if out.get('typed'):
+                os.makedirs(CLOSING, exist_ok=True)
+                with open(stamp, 'w') as f:
+                    f.write(json.dumps({'at': time.time(), 'for good': True, 'why': 'the user typed to it'}))
+            else:
+                os.remove(stamp)
+        except OSError:
+            pass
+    return code
+
+
+def close_one(a, out):
     reg = registry()
     me = find_self(reg, a.self)
     if not me:
@@ -2457,6 +2496,7 @@ def cmd_close(a):
         print(f'Not closed: no live session is called {a.name}.', file=sys.stderr)
         return 1
     name = target.get('name') or a.name
+    out['sid'] = target.get('sessionId')
     why = may_close(me, target)
     if not why:
         print(f"Not closed: {name} is not a sub-session of {me.get('name')}, of a role it holds, or a session it "
@@ -2469,9 +2509,14 @@ def cmd_close(a):
         if not pred or pred.get('sessionId') != target.get('sessionId'):
             print(f"Not closed: {name} is not the crew session {me.get('name')} took over from.", file=sys.stderr)
             return 1
-        rows = transcript_rows(transcript_of(target.get('sessionId') or ''))
+        path = transcript_of(target.get('sessionId') or '')
+        if not path or not os.access(path, os.R_OK):
+            print(f"Not closed: {name} handed off, but its transcript can't be read.", file=sys.stderr)
+            return 1
+        rows = transcript_rows(path)
         held = closable_handed_off(target, since, rows)
         if held:
+            out['typed'] = held.startswith('the user typed')
             print(f'Not closed: {name} handed off, but {held}.', file=sys.stderr)
             return 1
         m = mark_of(target.get('sessionId'))
@@ -2495,11 +2540,21 @@ def cmd_close(a):
         return 1
     rows = transcript_rows(transcript_of(target.get('sessionId') or '')) if rows is None else rows
     if handed and typed_since(rows, mark.get('at') or 0):
+        out['typed'] = True
         print(f'Not closed: {name} handed off, but the user typed to it since.', file=sys.stderr)
         return 1
     tasks = [t for t in own_open_tasks(target, rows) if not (handed and t.get('tool') == 'Monitor')]
     if tasks:
         print(f"Not closed: {name} still has {', '.join(t['what'] for t in tasks)} open.", file=sys.stderr)
+        return 1
+    # The last safe point: the same process, still quiet, and (for a hand-off) still off screen.
+    now = next((r for r in registry().values() if r.get('sessionId') == target.get('sessionId')), None)
+    if (not now or now.get('pid') != target.get('pid') or str(now.get('procStart')) != str(target.get('procStart'))
+            or (now.get('status') or 'idle') not in (('idle', 'watching', 'shell') if handed else ('idle',))):
+        print(f'Not closed: {name} changed while it was being checked; try again.', file=sys.stderr)
+        return 1
+    if handed and on_screen(target.get('sessionId')):
+        print(f'Not closed: {name} is on screen now.', file=sys.stderr)
         return 1
     failed = stop_session(target)
     if failed:
