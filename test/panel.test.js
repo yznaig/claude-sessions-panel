@@ -2276,3 +2276,114 @@ withHarness('asleep: a job retired with a question box still open stays blue', a
   eq(h.row('boxq').attention, 'waiting'); eq(h.row('boxq').waitingFor, 'answer: which one'); eq(h.row('boxq').retired, 'waiting');
   eq(h.badge, 1);
 });
+
+// ---- resumed under a new id (lineage.js) -------------------------------------------------------
+// Resuming a session after a restart starts it under a new id, with the old conversation copied into
+// the new transcript under the same message uuids.
+const UU = n => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const conv = (...ns) => ns.map((n, i) => JSON.stringify(i % 2
+  ? { type: 'assistant', isSidechain: false, uuid: UU(n), message: { content: [{ type: 'text', text: 'reply ' + n }] } }
+  : { type: 'user', isSidechain: false, uuid: UU(n), message: { role: 'user', content: 'ask ' + n } }));
+const derived = (h, name, sessions) => JSON.stringify({ type: 'derived-from', v: 1, sessionId: h.id(name), sessions: sessions.map(s => ({ type: 'claude_code_session', ...s })) });
+const named = (h, handle) => h.rows.filter(r => r.handle === handle);
+// A session that was running when the machine went down: not running after the restart.
+async function downWithTheMachine(h, ...ss) {
+  for (const s of ss) await s.end();
+  h.step(); h.restart();
+}
+
+withHarness('resumed under a new id: the old row gives way to the live copy, which takes its folder, color, note and keep', async h => {
+  const old = h.session('desk-a', { regName: 'desk-86', transcript: conv(1, 2, 3, 4) });
+  h.start();
+  h.answers.push('Desk'); await h.send({ type: 'newFolder', id: old.id });
+  await h.send({ type: 'color', id: old.id, color: '#a8e6cf' });
+  await h.send({ type: 'note', id: old.id, text: 'runs the desk' });
+  await h.send({ type: 'keep', id: old.id });
+  await downWithTheMachine(h, old);
+  eq(h.row('desk-a').status, 'offline'); eq(h.row('desk-a').folder, 'Desk');
+  h.advance(60e3);
+  h.session('desk-b', { regName: 'desk-86', transcript: [...conv(1, 2, 3, 4), ...conv(5, 6)] }); h.step();
+  eq(h.row('desk-a'), undefined, 'the old row leaves, not into Removed');
+  eq(named(h, 'desk-86').length, 1);
+  const r = h.row('desk-b');
+  eq(r.status, 'idle'); eq(r.folder, 'Desk'); eq(r.color, '#a8e6cf'); eq(r.note, 'runs the desk'); eq(r.keep, true);
+  eq(h.snapshot().rows.filter(x => x.name === 'desk-86').length, 1);
+  h.restart(); eq(h.row('desk-a'), undefined, 'still gone after a restart');
+});
+
+withHarness('resumed under a new id: a derived-from record naming the old session is link enough, and it leaves Removed too', async h => {
+  const old = h.session('aws-a', { regName: 'aws-move-op7', transcript: conv(1, 2) });
+  const gone = h.session('rm-a', { regName: 'catchup', transcript: conv(11, 12) });
+  h.start();
+  await h.send({ type: 'color', id: old.id, color: '#ffd3b6' });
+  await downWithTheMachine(h, old, gone);
+  await h.send({ type: 'dismiss', id: gone.id });
+  eq(h.row('rm-a').dismissed, true);
+  h.advance(60e3);
+  h.session('aws-b', { regName: 'aws-move-op7', transcript: [derived(h, 'aws-b', [{ id: h.id('desk'), via: 'launch', started: old.id }, { id: old.id, via: 'fork' }]), ...conv(21, 22)] });
+  h.session('rm-b', { regName: 'catchup', transcript: [derived(h, 'rm-b', [{ id: gone.id, via: 'fork' }]), ...conv(31, 32)] });
+  h.step();
+  eq(h.row('aws-a'), undefined); eq(h.row('aws-b').color, '#ffd3b6');
+  eq(h.row('rm-a'), undefined, 'gone from Removed: the live copy stands for it');
+});
+
+withHarness('resumed again and again: a chain shows once, as its newest; ended, it shows not running once', async h => {
+  const a = h.session('chain-a', { regName: 'kit-lead-76', transcript: conv(1, 2) });
+  h.start();
+  await h.send({ type: 'note', id: a.id, text: 'the kit lead' });
+  await downWithTheMachine(h, a);
+  h.advance(60e3);
+  const b = h.session('chain-b', { regName: 'kit-lead-76', transcript: [...conv(1, 2), ...conv(3, 4)] }); h.step();
+  eq(h.row('chain-a'), undefined); eq(h.row('chain-b').note, 'the kit lead');
+  await downWithTheMachine(h, b);
+  eq(h.row('chain-b').status, 'offline', 'the newest copy ended: not running');
+  eq(named(h, 'kit-lead-76').length, 1, 'once: the oldest stays gone');
+  h.advance(60e3);
+  h.session('chain-c', { regName: 'kit-lead-76', transcript: [...conv(1, 2, 3, 4), ...conv(5, 6)] }); h.step();
+  same(named(h, 'kit-lead-76').map(r => r.id), [h.id('chain-c')]);
+  eq(h.row('chain-c').note, 'the kit lead');
+});
+
+withHarness('resumed under a new id: two stopped links of one chain hand on to the live end, the newer one winning', async h => {
+  // Both saved from before the panel learned to merge them, side by side.
+  h.transcript('two-a', conv(1, 2)); h.transcript('two-b', conv(1, 2, 3, 4));
+  const entry = (name, since) => ({ id: h.id(name), cwd: h.proj, name: 'op', handle: 'op', since, startedAt: since });
+  h.globalState.update(OPEN_KEY, [entry('two-a', h.now - 2 * H), entry('two-b', h.now - H)]);
+  h.globalState.update('claudeSessions.colors', [[h.id('two-a'), '#ff8b94'], [h.id('two-b'), '#dcedc1']]);
+  h.globalState.update('claudeSessions.notes', [[h.id('two-a'), 'from the first']]);
+  h.start();
+  eq(named(h, 'op').length, 2);
+  h.session('two-c', { regName: 'op', transcript: conv(1, 2, 3, 4, 5, 6) }); h.step();
+  same(named(h, 'op').map(r => r.id), [h.id('two-c')]);
+  eq(h.row('two-c').color, '#dcedc1', 'the newer link\'s color'); eq(h.row('two-c').note, 'from the first');
+});
+
+withHarness('not a resume: a same-name session, a sibling fork, a launched sub-session, and a live old id all stay', async h => {
+  const same1 = h.session('same-a', { regName: 'desk-86', transcript: conv(1, 2) });
+  const sib = h.session('sib-a', { regName: 'sib', transcript: conv(11, 12, 13, 14) });
+  const parent = h.session('par-a', { regName: 'desk-90', transcript: conv(21, 22) });
+  const live = h.session('live-a', { regName: 'twin', transcript: conv(31, 32) });
+  h.start();
+  await downWithTheMachine(h, same1, sib, parent);
+  h.advance(60e3);
+  h.session('same-b', { regName: 'desk-86', transcript: conv(5, 6) });
+  h.session('sib-b', { regName: 'sib', transcript: [...conv(11, 12), ...conv(15, 16)] });
+  h.session('par-b', { regName: 'desk-91', transcript: [derived(h, 'par-b', [{ id: parent.id, via: 'launch', started: h.id('par-b') }]), ...conv(25, 26)] });
+  h.session('live-b', { regName: 'twin', transcript: [derived(h, 'live-b', [{ id: live.id, via: 'fork' }]), ...conv(31, 32, 33, 34)] });
+  h.step();
+  eq(h.row('same-a').status, 'offline', 'same name, nothing shared');
+  eq(h.row('sib-a').status, 'offline', 'same start, but its own later turns are not in the other');
+  eq(h.row('par-a').status, 'offline', 'it launched the new one; the new one does not carry it on');
+  eq(h.row('live-a').status, 'idle', 'running itself: never hidden');
+  eq(h.row('live-b').status, 'idle');
+});
+
+withHarness('a fork you went back to: the original, written after the fork started, is not carried on', async h => {
+  const a = h.session('orig', { regName: 'orig', transcript: conv(1, 2) });
+  h.start();
+  h.advance(60e3);
+  const f = h.session('fork', { regName: 'orig-fork', transcript: [derived(h, 'fork', [{ id: a.id, via: 'fork' }]), ...conv(1, 2, 3, 4)] }); h.step();
+  h.advance(5 * 60e3); h.transcript('orig', conv(7, 8)); // you went on in the original
+  await a.end(); h.step(); h.restart();
+  eq(h.row('orig').status, 'offline'); eq(h.row('fork').status, 'idle'); eq(f.id, h.id('fork'));
+});

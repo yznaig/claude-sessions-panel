@@ -13,6 +13,9 @@
 //   list.rows(showAll) -> the rows to show, in order
 //   list.handOver() -> what a Reload Panel passes to the next copy as `carried`
 //
+// A session resumed under a new id (after a restart) carries on the old one: `lineage` (lineage.js)
+// says which, and the old id's row gives way to the live one, which takes its marks (carryOn).
+//
 // It touches no VS Code and no files itself. `store` is VS Code's globalState (get/update, shared by
 // every window); `transcripts` reads Claude Code's transcripts (transcript.js); `procs` checks and
 // stops session processes (procs.js); `hive` reads the session-hive log: whom a session reported to, the role it took (hivelog.js, optional);
@@ -39,6 +42,7 @@ const KEYS = {
   parked: 'claudeSessions.parked',
   colors: 'claudeSessions.colors',
   notes: 'claudeSessions.notes',
+  carriedOn: 'claudeSessions.carriedOn',
 };
 // A session of this window's folder that stops while VS Code keeps running was ended on purpose and
 // leaves the saved list after this long; when VS Code itself closes, the panel is gone well before.
@@ -377,11 +381,33 @@ class Notes {
   }
 }
 
+// ---- Carried on: stopped sessions a live one resumed under a new id (lineage.js) ----------------
+// Saved as [old id, new id], shared by every window. The old id's row leaves the panel (not into
+// Removed) and its marks go to the new one; it stays gone after the new one stops too, so a chain of
+// resumes shows once, as its newest. Let go when the old id runs again.
+class CarriedOn {
+  constructor(store) { this.store = store; }
+  map() {
+    const s = this.store.get(KEYS.carriedOn, []);
+    return new Map((Array.isArray(s) ? s : []).filter(x => Array.isArray(x) && typeof x[0] === 'string' && typeof x[1] === 'string'));
+  }
+  set(from, to) { const m = this.map(); m.delete(from); m.set(from, to); this.save(m); }
+  forget(ids) {
+    const m = this.map();
+    let changed = false;
+    for (const id of ids) if (m.delete(id)) changed = true;
+    if (changed) this.save(m);
+  }
+  save(m) { void this.store.update(KEYS.carriedOn, [...m].slice(-500)); }
+}
+
 // ---- the list ---------------------------------------------------------------------------------
 
 class SessionList {
-  constructor({ store, transcripts, procs, hive, autoColors, noRemovedList, scope, now, removedClearMs, autoCloseMs, live, ended, parkedJob }, carried) {
+  constructor({ store, transcripts, procs, hive, autoColors, noRemovedList, scope, now, removedClearMs, autoCloseMs, live, ended, parkedJob, lineage }, carried) {
     this.hive = hive || null;
+    // Which live session carries on which stopped one (lineage.js); none: no rows are merged.
+    this.lineage = lineage || null;
     // A background session Claude Code retired after an hour at its prompt (jobs.js): kept, as asleep.
     this.parkedJob = parkedJob || (() => null);
     this.autoColors = autoColors || (() => undefined);
@@ -423,6 +449,7 @@ class SessionList {
     this.parked = new Marks(store, KEYS.parked);
     this.colors = new Colors(store);
     this.notes = new Notes(store);
+    this.carriedOn = new CarriedOn(store);
     this.stuck = new Map(); // pid -> when a stop of it did not take
     this.saved = new Saved(store, scope, carried, upgrade, id => this.asleep.has(id) || !!this.parkedJob(id));
     this.folders = new Folders(store);
@@ -558,12 +585,69 @@ class SessionList {
       keep: !this.removed.has(r.sessionId) && !((r.status || 'idle') === 'idle' && this.transcripts.readTranscript(r).closed),
     }));
     const isGhost = (id, e) => now - (e.since || e.startedAt || 0) > GHOST_MS && !this.transcripts.readTranscript({ sessionId: id, cwd: e.cwd }).file;
-    this.saved.rebuild({ live, liveIds: this.liveIds, isRemoved: id => this.removed.has(id), isClosed, isGhost, now });
+    const gone = this.carryOn(regs, now);
+    this.saved.rebuild({ live, liveIds: this.liveIds, isRemoved: id => this.removed.has(id) || gone.has(id), isClosed, isGhost, now });
     this.folders.track(live.map(x => x.entry), this.liveIds, isClosed);
     this.fileByArea(regs, now);
     for (const pid of this.asleep.tidy(regs, now, id => this.saved.listed.has(id) || !!this.folders.of(id) || this.removed.has(id))) this.stuck.set(pid, now);
     this.autoClose(trail, now);
     return sounds;
+  }
+
+  // ---- resumed under a new id (lineage.js) ----
+  // A stopped session that a live one carries on leaves the panel, not into Removed, and the live one
+  // takes its marks. Looked for only among stopped sessions that would show a row, and only against
+  // live ones in the same folder or with the same name. Returns every id carried on.
+  carryOn(regs, now) {
+    let gone = this.carriedOn.map();
+    const back = [...gone.keys()].filter(id => this.liveIds.has(id));
+    if (back.length) { this.carriedOn.forget(back); gone = this.carriedOn.map(); }
+    if (!this.lineage || !regs.length) return new Set(gone.keys());
+    const offline = new Map();
+    const add = (id, e) => { if (e && !this.liveIds.has(id) && !gone.has(id) && !offline.has(id)) offline.set(id, e); };
+    for (const [id, e] of this.saved.listed) add(id, e);
+    for (const [id, f] of this.folders.filed) add(id, f.entry);
+    for (const id of this.removed.at.keys()) add(id, this.saved.known.get(id));
+    const live = regs.map(r => ({ r, names: new Set([r.name, this.transcripts.displayName(r)].filter(Boolean)) }));
+    const found = [];
+    for (const [id, e] of offline) {
+      const names = [e.handle, e.name].filter(Boolean);
+      for (const x of live) {
+        if (x.r.cwd !== e.cwd && !names.some(n => x.names.has(n))) continue;
+        if (this.lineage.continues(x.r, { id, cwd: e.cwd })) { found.push([id, e, x.r]); break; }
+      }
+    }
+    // A chain (A resumed as B resumed as C) hands both on to C; the newer one's marks win.
+    found.sort((a, b) => (b[1].since || 0) - (a[1].since || 0));
+    for (const [id, , r] of found) { this.handOn(id, r, now); gone.set(id, r.sessionId); }
+    return new Set(gone.keys());
+  }
+
+  // The live copy takes what it doesn't have of its own: folder (and whether you moved it there), dot
+  // color, note, keep running, parked, and an unread reply (green, in the order it became ready).
+  handOn(from, r, now) {
+    const to = r.sessionId;
+    const colors = this.colors.map();
+    if (colors.has(from) && !colors.has(to)) this.colors.set(to, colors.get(from));
+    const note = this.notes.get(from);
+    if (note && !this.notes.get(to)) this.notes.set(to, note);
+    for (const m of [this.kept, this.parked]) { const s = m.ids(); if (s.has(from) && !s.has(to)) m.toggle(to); }
+    this.folders.load();
+    const folder = this.folders.of(from);
+    if (folder && !this.folders.of(to)) this.folders.file(to, folder, this.saved.entry(to) || this.entryOf(r, now));
+    if (this.folders.moved.has(from) && !this.folders.moved.has(to)) this.folders.markMoved(to);
+    const a = this.asleep.get(from);
+    const status = r.status || 'idle';
+    if (((a && a.ready) || this.attention.get(from) === 'ready') && !this.attention.has(to) && (status === 'idle' || status === 'watching')) {
+      this.attention.set(to, 'ready');
+      this.readyAt.set(to, this.readyAt.get(from) || (a && a.at) || now);
+      this.readyTurn.delete(to);
+    }
+    this.carriedOn.set(from, to);
+    this.saved.drop(from);
+    this.saved.known.delete(from);
+    this.folders.unfile(from);
+    this.removed.delete(from);
   }
 
   // ---- area folders (e1205-14) ----
@@ -827,9 +911,11 @@ class SessionList {
     const marks = { kept, parked: this.parked.ids(), colors, notes: this.notes.map() };
     this.asleep.load();
     const rows = [];
+    // Carried on by a session resumed under a new id: that one's row stands for it.
+    const gone = this.carriedOn.map();
     // Stopped sessions: on the saved list or in Removed.
     for (const e of this.saved.known.values()) {
-      if (this.liveIds.has(e.id) || this.saved.endedHere(e.id, e.cwd, this.liveIds)) continue;
+      if (this.liveIds.has(e.id) || gone.has(e.id) || this.saved.endedHere(e.id, e.cwd, this.liveIds)) continue;
       const dismissed = this.removed.has(e.id);
       if (!dismissed && !this.saved.listed.has(e.id)) continue;
       if (dismissed && this.removed.expired(e.id, now, clearMs)) continue;
@@ -874,7 +960,7 @@ class SessionList {
     // Filed sessions no list above holds (ended here, or another window's): shown from the folder's copy.
     const listed = new Set(rows.map(x => x.id));
     for (const [id, f] of this.folders.filed) {
-      if (listed.has(id) || this.liveIds.has(id) || this.removed.has(id)) continue;
+      if (listed.has(id) || this.liveIds.has(id) || this.removed.has(id) || gone.has(id)) continue;
       if (!shown(f.entry.cwd)) continue;
       rows.push(this.offlineRow(f.entry, false, marks));
     }
