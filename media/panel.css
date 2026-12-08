@@ -52,6 +52,12 @@ body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size
 .dot.watching i:nth-child(3) { animation-delay: 0.4s; }
 .dot.tinted.watching, .dot.tinted.watching.edge { background: transparent; box-shadow: none; }
 .dot.tinted.watching i { background: var(--c); }
+/* a filled dot whose session also watches a background command: one of the three dots in its
+   center, in the panel's own background color so it reads as a hole, dimming and brightening */
+.dot.pip { display: inline-flex; align-items: center; justify-content: center; }
+.dot.pip i { width: 4px; height: 4px; border-radius: 50%; background: var(--vscode-sideBar-background, var(--vscode-editor-background, #1e1e1e)); animation: pipcycle 1.2s ease-in-out infinite; }
+.row.open .dotcell .dot.pip i { width: 6px; height: 6px; }
+@keyframes pipcycle { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
 @keyframes cycle { 0%, 70%, 100% { opacity: 0.2; } 35% { opacity: 1; } }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes pulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.35); } }

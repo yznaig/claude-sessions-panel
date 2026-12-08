@@ -141,13 +141,19 @@
     return lum < 0.3 || lum > 0.92;
   }
   // The dot, in its own color when it has one; it keeps its shape for the state (spinning, ring,
-  // three dots lighting in turn while it watches a background command).
-  function dot(cls, color) {
+  // three dots lighting in turn while it watches a background command). A filled dot (green, blue,
+  // purple, red) whose session is also watching one carries one of those dots in its center, dimming
+  // and brightening (pip), so "response ready · watching" doesn't read as plain "response ready".
+  function dot(cls, color, pip) {
     const d = el('span', 'dot ' + cls);
     if (cls === 'watching') for (let i = 0; i < 3; i++) d.appendChild(el('i'));
+    if (pip) { d.classList.add('pip'); d.appendChild(el('i')); }
     if (color) { d.classList.add('tinted'); d.style.setProperty('--c', color); if (edgy(color)) d.classList.add('edge'); }
     return d;
   }
+
+  // The filled dots that can sit over a watch (the row says "… · watching"), so carry the center pip.
+  const PIPPED = new Set(['ready', 'waiting', 'relayed', 'closable']);
 
   // The X removes a session from the list and, if it is running in VS Code, stops its process.
   const removeLabel = r => (r.canStop && r.status !== 'asleep' && !r.stopping ? 'Remove from list and stop it' : 'Remove from list');
@@ -256,7 +262,7 @@
     // A closed row with a note: a tiny yellow dot on the edge of its dot (beside it, so it doesn't
     // spin or pulse with it).
     const wrap = el('span', 'dotwrap');
-    wrap.appendChild(dot(kind, r.color));
+    wrap.appendChild(dot(kind, r.color, r.status === 'watching' && PIPPED.has(kind)));
     if (r.note && !isOpen) wrap.appendChild(el('b', 'notemark'));
     cell.appendChild(wrap);
     cell.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); closeMenu(); toggleOpen(r.id); });

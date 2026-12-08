@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.44.0 — 2026-12-08
+**A green row that is also watching shows it on the dot.** A **response ready · watching** row (it answered your prompt and started a watch) had the same plain green dot as a plain **response ready** row; only the words at the far right told them apart, and they are hard to spot in a list. Now its dot carries one of the watching dots in its center, a small hole in the panel's background color that dims and brightens on the same 1.2 s beat as the three dots. The same pip marks any filled dot over a watch: blue (needs you), purple (recapped) and red (ready to close); a tinted dot keeps its color with the pip in it. Plain watching rows keep the three dots, and nothing else about any row changes (`media/panel.js` `dot()`, `media/panel.css` `.dot.pip`).
+Checked by rendering the dot states to PNG at both ends of the pip's beat. Webview-only; the 192 tests still pass.
+
 ## session-trail 0.27.0 (companion mod) and 0.43.0 — 2026-12-08
 **Finished crew sessions close at handoff and leave the panel** (decision e1208-24). On 12-08 the HIRE window's Crew line held 16 rows, 13 of them finished: three builders kit-lead-77 had already closed showed **ready to close · asleep**, six builders and kit-lead-76 that had handed their work to a successor showed asleep, paused or not running, and kit-lead-77 and runner-builder-b214l sat idle at about 330k each after handing off. Four causes:
 - A hand-off marked the old session ready to close only with no background task open, and the crew nearly always hands off with watches running: 37 of 198 hand-offs since 12-01 got no mark, kit-lead-76 → 77 and 77 → 78 among them. No kit lead has ever been closed by its successor. A later edit (even of its own state file) or paused line replaced the mark it did get.
