@@ -188,36 +188,122 @@ withHarness('watching: a reply to your prompt that starts a watch turns green; t
   eq(h.row('a').status, 'watching'); eq(h.row('a').attention, null, 'its own check-in: gray'); same(h.takeSounds(), []);
 });
 
-withHarness('watching: a green reply you have not opened stays green through the turns the session starts itself', async h => {
+withHarness('rocks-push: an unread green reply shows running while the session works on its own, and ends green, watching', async h => {
   // rocks-push-1122, 11-22: it answered you and kept a command running (green), then the command
-  // ended and woke it; that turn of its own cleared the unread green and it went back to watching gray.
+  // ended and woke it; that turn of its own cleared the unread green and it went back to watching gray
+  // (fixed in 0.32.1). Since 0.39.0 (e1207-17) no row is green while it runs: it shows running, and
+  // the unread reply is green again, quietly and in its old place in the queue, when the turn ends.
   const a = h.session('a', { status: 'busy', background: true, transcript: [L.said('yes 1-4', { at: h.now }), L.background('t1', 'Land the ticket edits'), L.started('t1'), L.text('Recorded all four; landing the edits.')] });
+  const b = h.session('b', { status: 'busy', transcript: [L.said('and this', { at: h.now }), L.text('Done.')] });
   await h.pause(100);
   h.start();
   a.set('idle'); h.step();
   eq(h.row('a').attention, 'ready'); same(h.takeSounds(), ['ready']);
+  b.set('idle'); h.step(); h.takeSounds();
+  same(h.order(), ['a', 'b'], 'a turned green first');
   h.transcript('a', [L.notified('t1'), L.background('t2', 'Land again'), L.started('t2')]);
   a.set('busy'); h.step();
-  eq(h.row('a').attention, 'ready', 'its own turn keeps the unread green');
+  eq(h.row('a').status, 'busy'); eq(h.row('a').attention, null, 'running, not green, while it works'); eq(h.row('a').unread, true);
+  eq(h.badge, 1, 'only b counts while a runs');
+  same(h.order(), ['b', 'a']);
   h.transcript('a', [L.text('Not landed yet; trying again.')]);
   a.set('idle'); h.step();
-  eq(h.row('a').status, 'watching'); eq(h.row('a').attention, 'ready', 'still green, unread'); same(h.takeSounds(), [], 'no second sound');
+  eq(h.row('a').status, 'watching'); eq(h.row('a').attention, 'ready', 'green again, unread'); same(h.takeSounds(), [], 'no second sound');
+  same(h.order(), ['a', 'b'], 'back in its place in the queue'); eq(h.badge, 2);
   // Your own next prompt is a new turn: that clears it as before.
   h.transcript('a', [L.said('thanks', { at: h.now + 60_000 })]);
   a.set('busy'); h.step();
-  eq(h.row('a').attention, null, 'your new prompt clears it');
+  eq(h.row('a').attention, null, 'your new prompt clears it'); eq(h.row('a').unread, false);
+  a.set('shell'); h.step();
+  eq(h.row('a').attention, null, 'and it does not come back');
 });
 
-withHarness('an idle green reply stays green through a turn the session starts itself', async h => {
+withHarness('an unread green reply shows running through a turn the session starts itself, and is green again when it goes idle', async h => {
   const a = h.session('a', { status: 'busy', transcript: [L.said('check it', { at: h.now }), L.text('Done; here is what I found.')] });
   h.start();
   a.set('idle'); h.step();
   eq(h.row('a').attention, 'ready'); same(h.takeSounds(), ['ready']);
   h.transcript('a', [L.notified('t9')]);
   a.set('busy'); h.step();
-  eq(h.row('a').attention, 'ready', 'still green while it works on its own');
+  eq(h.row('a').attention, null, 'running, not green'); eq(h.row('a').status, 'busy'); eq(h.badge, 0);
+  eq(h.snapshot().rows.find(r => r.id === a.id).state, 'busy');
   a.set('idle'); h.step();
-  eq(h.row('a').attention, 'ready'); same(h.takeSounds(), [], 'no second sound');
+  eq(h.row('a').attention, 'ready'); same(h.takeSounds(), [], 'no second sound'); eq(h.badge, 1);
+  // Opened while it runs: the unread mark goes; the turn's end is then a new reply, as for any row.
+  h.transcript('a', [L.peer('one more thing', h.now)]);
+  a.set('busy'); h.step();
+  eq(h.row('a').unread, true);
+  await h.send({ type: 'ack', id: a.id });
+  eq(h.row('a').unread, false, 'opening it cleared it');
+  a.set('idle'); h.step();
+  eq(h.row('a').attention, 'ready'); same(h.takeSounds(), ['ready'], 'a new reply sounds');
+});
+
+withHarness('the kit crew never turns green: a peer turn, a wake, a watch; no sound, no badge; needs you still blue', async h => {
+  const k = h.session('k', { regName: 'kit-lead-76', status: 'busy', transcript: [L.peer('Debrief from sub-session runner-builder-hv1207: landed', h.now)] });
+  const b = h.session('b', { regName: 'runner-builder-ci1207', status: 'busy', transcript: [L.said('Wake: carry on the brief', { at: h.now }), L.text('Carrying on.')] });
+  const t = h.session('t', { regName: 'runner-triage-1205d', status: 'busy' });
+  const m = h.session('m', { regName: 'merges-deploys-1207', status: 'busy', transcript: [L.peer('merge it', h.now), L.text('Merged.')] });
+  h.start();
+  k.set('idle'); b.set('idle'); t.set('idle'); m.set('idle'); h.step();
+  eq(h.row('k').attention, null); eq(h.row('b').attention, null); eq(h.row('t').attention, null);
+  eq(h.row('m').attention, 'ready', 'not crew: green as before');
+  same(h.takeSounds(), ['ready'], 'only the ordinary session sounds'); eq(h.badge, 1);
+  t.set('waiting'); h.step();
+  eq(h.row('t').attention, 'waiting', 'needs you: blue'); same(h.takeSounds(), ['waiting']); eq(h.badge, 2);
+  t.set('busy'); h.step(); t.set('idle'); h.step();
+  eq(h.row('t').attention, null); same(h.takeSounds(), []);
+  // The star still marks one, which stays off the badge.
+  await h.send({ type: 'mark', id: k.id });
+  eq(h.row('k').attention, 'ready'); eq(h.badge, 1);
+  h.step(); eq(h.row('k').attention, 'ready', 'a star stays');
+  // Red, paused and ready to close stay as they are.
+  h.hiveMark('b', 'done', { how: 'final debrief' }); h.step();
+  eq(h.row('b').attention, 'closable');
+});
+
+withHarness('a session matching the crew list later loses its automatic green; title starts count too', async h => {
+  const x = h.session('x', { regName: 'foo-1', status: 'busy', transcript: [L.said('go', { at: h.now }), L.text('Done.')] });
+  h.start();
+  x.set('idle'); h.step();
+  eq(h.row('x').attention, 'ready');
+  h.config.noRemovedList = ['foo-']; h.step();
+  eq(h.row('x').attention, null); eq(h.row('x').crew, true); eq(h.badge, 0);
+});
+
+withHarness('crew rows carry their short name and whether they are a kit lead', h => {
+  h.session('b', { regName: 'runner-builder-hv1207' }); h.session('t', { regName: 'runner-triage-1205d' });
+  h.session('k', { regName: 'kit-lead-76' }); h.session('m', { regName: 'merges-deploys-1207' });
+  h.start();
+  eq(h.row('b').short, 'hv1207'); eq(h.row('b').crewLead, false);
+  eq(h.row('t').short, 'triage-1205d');
+  eq(h.row('k').short, 'kit-lead-76'); eq(h.row('k').crewLead, true);
+  eq(h.row('m').crew, false); eq(h.row('m').short, h.row('m').name);
+});
+
+// ---- the Crew line (media/crew.js, layout C, e1207-18) ------------------------------------
+
+test('crew fold: yours first, a crew row that needs you lifts among them, kit leads first under the line', () => {
+  const { split, summary } = require('../media/crew');
+  const R = (id, o = {}) => ({ id, crew: false, status: 'idle', attention: null, ...o });
+  const rows = [
+    R('tw', { crew: true, status: 'waiting', attention: 'waiting' }),
+    R('mine-ready', { attention: 'ready' }),
+    R('hv', { crew: true, status: 'busy' }),
+    R('ci', { crew: true, status: 'watching' }),
+    R('kl', { crew: true, crewLead: true }),
+    R('a7d', { crew: true, attention: 'closable' }),
+    R('b4g', { crew: true, status: 'asleep', attention: 'closable' }),
+    R('a65', { crew: true, status: 'asleep', attention: 'paused' }),
+    R('mine-idle'),
+  ];
+  const { mine, crew } = split(rows);
+  same(mine.map(r => r.id), ['tw', 'mine-ready', 'mine-idle']);
+  same(crew.map(r => r.id), ['kl', 'hv', 'ci', 'a7d', 'b4g', 'a65']);
+  same(summary(crew), [[2, 'running', 'busy'], [2, 'ready to close', 'closable'], [1, 'paused', 'paused'], [1, 'idle', '']]);
+  same(summary([R('a', { crew: true, attention: 'waiting' })]), [[1, 'needs you', 'waiting']]);
+  same(summary([R('a', { attention: 'waiting' }), R('b', { attention: 'waiting' })])[0], [2, 'need you', 'waiting']);
+  same(split([R('x')]).crew, [], 'no crew, no line');
 });
 
 withHarness("a session working in a git worktree of this window's repo is listed here", h => {

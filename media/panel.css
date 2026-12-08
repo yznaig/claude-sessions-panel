@@ -191,3 +191,25 @@ h4 { margin: 10px 0 4px; font-weight: 600; color: var(--vscode-descriptionForegr
 .row .notebox { display: flex; gap: 8px; align-items: center; margin-top: 3px; }
 .notebox input { flex: 1; min-width: 0; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-focusBorder, #0078d4); border-radius: 3px; padding: 2px 6px; font: inherit; font-size: 0.88em; outline: none; }
 .notebox .hint { flex: none; font-size: 0.8em; color: var(--vscode-descriptionForeground); white-space: nowrap; }.tab.areas > span:first-child::before { content: '⬡ '; opacity: 0.6; }
+/* The kit's crew (layout C of branch prototype/crew-section, e1207-18): one line under your own
+   sessions counts what the crew is doing; click it to open the crew rows, a step quieter than yours.
+   A crew row that needs you sits among yours with a small "crew" tag. */
+.fold { display: flex; gap: 8px; align-items: center; margin-top: 10px; padding: 5px 6px; border-radius: 4px; cursor: pointer; border-top: 1px solid var(--vscode-panel-border); color: var(--vscode-descriptionForeground); min-width: 0; }
+.fold:hover { background: var(--vscode-list-hoverBackground); }
+.fold .car { width: 20px; text-align: center; flex: none; }
+.fold .ttl { font-weight: 600; color: var(--vscode-foreground); flex: none; }
+.fold .sum { font-size: 0.92em; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sum .k { white-space: nowrap; }
+.sum .k + .k::before { content: ' · '; opacity: .6; }
+.sum .k.waiting { color: var(--vscode-charts-blue, #3794ff); font-weight: 600; }
+.sum .k.closable { color: var(--vscode-charts-red, #f14c4c); }
+.sum .k.busy { color: var(--vscode-progressBar-background, #0e70c0); }
+.sum .k.paused { color: var(--vscode-charts-yellow, #cca700); }
+.row.crewrow .name { font-weight: 500; }
+.row.crewrow.leadrow .name { font-weight: 600; }
+.row.crewrow { font-size: 0.94em; }
+.row.crewrow:not(.waiting):not(.closable) { opacity: 0.82; }
+.row.crewrow:hover { opacity: 1; }
+.name.tagged { display: flex; align-items: center; min-width: 0; }
+.name.tagged .ntext { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.name .tag { flex: none;  font-size: 0.75em; letter-spacing: .05em; text-transform: uppercase; color: var(--vscode-descriptionForeground); border: 1px solid var(--vscode-panel-border); border-radius: 3px; padding: 0 4px; margin-left: 6px; font-weight: 400; vertical-align: 1px; }

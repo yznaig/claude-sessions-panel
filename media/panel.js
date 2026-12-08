@@ -16,6 +16,13 @@
   // default; kept in the webview's saved state so a redraw or a panel reload leaves them as they were.
   const saved = vscode.getState() || {};
   const opened = new Set(Array.isArray(saved.opened) ? saved.opened : []);
+  // The Crew line (e1207-18): folded by default, open or folded kept the same way.
+  let crewOpen = saved.crewOpen === true;
+  function toggleCrew() {
+    crewOpen = !crewOpen;
+    vscode.setState({ ...(vscode.getState() || {}), crewOpen });
+    render();
+  }
   function toggleOpen(id) {
     if (opened.has(id)) opened.delete(id); else opened.add(id);
     vscode.setState({ ...(vscode.getState() || {}), opened: [...opened] });
@@ -221,7 +228,9 @@
     return chip;
   }
 
-  function row(r) {
+  // `crewRow`: drawn under the Crew line, a step quieter, by its short name. `lifted`: crew that needs
+  // you, drawn among yours with a "crew" tag.
+  function row(r, { crewRow = false, lifted = false } = {}) {
     const kind = r.closed ? 'closed' : (r.attention || r.status);
     const offline = r.status === 'offline';
     const asleep = r.status === 'asleep';
@@ -236,6 +245,9 @@
     const isOpen = opened.has(r.id) || !!(noteEdit && noteEdit.id === r.id);
     const hasLines = !!(r.recap || r.note);
     if (isOpen) d.classList.add('open');
+    if (crewRow) d.classList.add('crewrow');
+    if (crewRow && r.crewLead) d.classList.add('leadrow');
+    if (r.unread) d.title += '\nIts reply is still unread: green again when this turn ends.';
     const cell = el('span', 'dotcell' + (hasLines ? ' folds' : ''));
     cell.title = (hasLines ? (isOpen ? 'Click to hide what it was asked and where it stands' : 'Click to show what it was asked and where it stands') + (r.note ? ', and your note' : '') : 'No recap yet') +
       '\nRight-click for a color' + (r.autoColor && !r.manualColor ? ' (this one is automatic, from its name or role)' : '');
@@ -248,7 +260,11 @@
     cell.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); closeMenu(); toggleOpen(r.id); });
     cell.addEventListener('contextmenu', ev => { ev.preventDefault(); ev.stopPropagation(); colorMenu(r, ev.clientX, ev.clientY); });
     d.appendChild(cell);
-    d.appendChild(el('span', 'name', r.name));
+    const nm = el('span', 'name', crewRow ? r.short || r.name : r.name);
+    if (crewRow && nm.textContent !== r.name) d.title = r.name + '\n' + d.title;
+    // The tag stays in sight when a long name is cut short.
+    if (lifted) { nm.replaceChildren(el('span', 'ntext', r.name), el('span', 'tag', 'crew')); nm.classList.add('tagged'); }
+    d.appendChild(nm);
     const repo = el('span', 'repo', clip(r.repo, REPO_LABEL_MAX));
     if (r.repo.length > REPO_LABEL_MAX) repo.title = r.repo + '\n' + d.title;
     d.appendChild(repo);
@@ -449,18 +465,37 @@
       else if (live.length) msg = 'Nothing on Main: every session here is in a folder.';
       list.appendChild(el('div', 'empty', msg));
     }
-    const costed = shown.filter(r => r.cost);
+    // Your sessions first (a crew one that needs you among them), then the crew folded into one line.
+    const { mine, crew } = window.crewFold.split(shown);
+    const costed = mine.filter(r => r.cost);
     list.classList.toggle('costs', costed.length > 0);
-    for (const r of shown) list.appendChild(row(r));
+    for (const r of mine) list.appendChild(row(r, { lifted: !!r.crew }));
     if (costed.length > 1) {
       const total = costed.reduce((n, r) => n + r.cost.minutes, 0);
       list.appendChild(el('div', 'costsum', `${costed.length} ready · about ${Math.max(1, Math.round(total))} min of you · first ready on top`));
+    }
+    if (crew.length) {
+      list.appendChild(crewLine(crew));
+      if (crewOpen) for (const r of crew) list.appendChild(row(r, { crewRow: true }));
     }
     dismissedEl.replaceChildren();
     if (state.showDismissed && gone.length) {
       dismissedEl.appendChild(el('h4', '', 'Removed — click ↩ to bring one back; any new activity brings it back on its own'));
       for (const r of gone) dismissedEl.appendChild(row(r));
     }
+  }
+
+  // The Crew line: a caret, "Crew", and what the crew is doing (2 running · 3 ready to close · …).
+  function crewLine(crew) {
+    const f = el('div', 'fold' + (crewOpen ? ' open' : ''));
+    f.appendChild(el('span', 'car', crewOpen ? '▾' : '▸'));
+    f.appendChild(el('span', 'ttl', 'Crew'));
+    const sum = el('span', 'sum');
+    for (const [c, words, k] of window.crewFold.summary(crew)) sum.appendChild(el('span', 'k ' + k, c + ' ' + words));
+    f.appendChild(sum);
+    f.title = (crewOpen ? 'Fold the kit\'s crew away' : 'Show the kit\'s crew') + ` (${crew.length}: builders, triage and kit leads)\nOne that needs you shows above, among yours.`;
+    f.addEventListener('click', ev => { ev.stopPropagation(); closeMenu(); toggleCrew(); });
+    return f;
   }
 
   // ---- search: a box over every session, and Ask Claude ----

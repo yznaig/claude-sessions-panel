@@ -69,6 +69,23 @@ const byId = (a, b) => (a.id < b.id ? -1 : 1);
 // Saved as [id, removedAt]; versions before 0.7.0 saved bare ids, counted as removed now.
 // Same list as the claudeSessions.noRemovedList default.
 const NO_REMOVED_LIST = ['runner-builder-', 'runner-triage-', 'kit-lead-'];
+// The crew start a name matches ('' = none), and the name the crew fold shows for it: a builder by
+// what follows its start (hv1207), triage as triage-1205d, a kit lead (or any other start) whole.
+function crewStart(starts, names) {
+  for (const n of names) {
+    const low = String(n || '').toLowerCase();
+    const s = low && starts.find(x => low.startsWith(x));
+    if (s) return s;
+  }
+  return '';
+}
+function crewShort(name, start) {
+  const n = String(name || '');
+  if (!start || !n.toLowerCase().startsWith(start) || n.length === start.length) return n;
+  if (start === 'runner-builder-') return n.slice(start.length);
+  if (start === 'runner-triage-') return 'triage-' + n.slice(start.length);
+  return n;
+}
 
 class Removed {
   constructor(store, { liveIds, carried, now }) {
@@ -414,6 +431,12 @@ class SessionList {
   get folderNames() { this.folders.load(); return this.folders.names; }
   filedIn(name) { return this.folders.count(name); }
   running() { return this.regs; }
+  // The name starts of the kit's crew (setting claudeSessions.noRemovedList), lower case.
+  crewStarts() {
+    const starts = this.noRemovedList();
+    return (Array.isArray(starts) ? starts : NO_REMOVED_LIST).map(s => String(s).toLowerCase()).filter(Boolean);
+  }
+  isCrew(r) { return !!crewStart(this.crewStarts(), [r.name, this.transcripts.displayName(r)]); }
 
   handOver() {
     return { prevStatus: [...this.prevStatus], attention: [...this.attention], greenTurn: [...this.greenTurn], readyTurn: [...this.readyTurn], readyAt: [...this.readyAt], ...this.saved.handOver() };
@@ -458,6 +481,7 @@ class SessionList {
       const status = r.status || 'idle';
       const prev = this.prevStatus.get(id);
       const t = this.transcripts.readTranscript(r);
+      const crew = this.isCrew(r);
       if (status === 'idle' && t.closed) {
         // anything-left said "Good to close": done, not waiting on you.
         this.attention.delete(id);
@@ -476,7 +500,8 @@ class SessionList {
       }
       if (status === 'busy') {
         // Working again clears green, unless the reply is still unread and this turn isn't a new
-        // prompt of yours: then it stays green until you open it.
+        // prompt of yours: then it is kept as unread (the row shows running meanwhile, e1207-17) and
+        // is green again when this turn ends, until you open it.
         const unread = this.attention.get(id) === 'ready' && this.readyTurn.has(id) && (t.turnByPeer || t.turnAt === this.readyTurn.get(id));
         if (!unread) this.attention.delete(id);
         if (prev !== undefined && prev !== 'busy') this.restore(id);
@@ -486,6 +511,11 @@ class SessionList {
           this.restore(id);
           if (!this.firstLoad && this.scope.shows(r.cwd)) sounds.push('waiting');
         }
+      } else if (crew) {
+        // The kit's crew never turns green (e1207-17): its turns are other sessions' messages, its
+        // lead's timer and wakes, not replies for you. An automatic green left from before goes; the star stays.
+        if (this.attention.get(id) === 'ready' && this.readyTurn.has(id)) { this.attention.delete(id); this.readyTurn.delete(id); this.readyAt.delete(id); }
+        if (status === 'idle' && (prev === 'busy' || prev === 'watching')) this.restore(id);
       } else if ((status === 'idle' && (prev === 'busy' || prev === 'watching')) || (status === 'watching' && prev === 'busy' && this.repliedToYou(id, t))) {
         // Green: its turn ended. A watching one only when that turn answered your own prompt in
         // words (it replied and started a watch, maybe on you); a turn it began itself to check on
@@ -684,7 +714,7 @@ class SessionList {
         if (reg && (reg.status === 'busy' || reg.status === 'watching')) break; // it turns green by itself when done
         const now = this.attention.get(a.id);
         if (now === 'ready') this.attention.delete(a.id);
-        else if (!now) { this.attention.set(a.id, 'ready'); this.readyAt.set(a.id, this.now()); }
+        else if (!now) { this.attention.set(a.id, 'ready'); this.readyAt.set(a.id, this.now()); this.readyTurn.delete(a.id); }
         break;
       }
       // The X: off the list, and with `stop` its process ended too.
@@ -785,6 +815,10 @@ class SessionList {
       const id = r.sessionId;
       const status = r.status || 'idle';
       let attention = this.attention.get(id) || null;
+      // No row is green while it runs (e1207-17): an unread reply shows running and is green again
+      // when the turn ends.
+      const unread = status === 'busy' && attention === 'ready';
+      if (unread) attention = null;
       const t0 = this.transcripts.readTranscript(r);
       const mark = status === 'idle' && !t0.closed ? this.markOf(r) : null;
       const relayedTo = attention === 'ready' && !mark ? this.relayOf(r) : null;
@@ -808,7 +842,7 @@ class SessionList {
         answered: answered && (attention === 'closable' || attention === 'paused'),
         keep: kept.has(id), stopping: !!(this.asleep.get(id) && this.asleep.get(id).pid === r.pid), canStop: this.stoppable(r),
         parked: marks.parked.has(id), ...this.dotColor(id, colors.get(id), [r.name, this.transcripts.displayName(r)]),
-        note: marks.notes.get(id) || '',
+        note: marks.notes.get(id) || '', unread,
       });
     }
     // Filed sessions no list above holds (ended here, or another window's): shown from the folder's copy.
@@ -820,9 +854,15 @@ class SessionList {
     }
     // Sessions started many times a day (a kit's builders, triage, kit leads: the crew) leave no row in
     // Removed: removing one cuts it from the panel. New activity still brings it back.
-    const starts = this.noRemovedList();
-    const cut = (Array.isArray(starts) ? starts : NO_REMOVED_LIST).map(s => String(s).toLowerCase()).filter(Boolean);
-    for (const x of rows) x.crew = [x.handle, x.name].some(n => n && cut.some(s => n.toLowerCase().startsWith(s)));
+    // In the panel they fold into one Crew line under your own sessions (e1207-18): `short` is the name
+    // shown there, `crewLead` puts kit leads first.
+    const cut = this.crewStarts();
+    for (const x of rows) {
+      const start = crewStart(cut, [x.handle, x.name]);
+      x.crew = !!start;
+      x.crewLead = !!start && start.startsWith('kit-lead');
+      x.short = start ? crewShort(x.name, crewStart(cut, [x.name]) || start) : x.name;
+    }
     for (let i = rows.length - 1; i >= 0; i--) if (rows[i].dismissed && rows[i].crew) rows.splice(i, 1);
     const rank = x => (x.attention === 'waiting' ? 0 : x.attention === 'ready' ? 1 : x.attention === 'relayed' ? 1.5 : x.attention === 'closable' ? 1.75 : x.status === 'busy' || x.status === 'watching' ? 2 : x.closed ? 4 : 3);
     // Ready sessions queue in the order they became ready, the first one on top.

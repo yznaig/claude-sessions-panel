@@ -655,8 +655,9 @@ class Provider {
     writeSnapshot(live, this.showAll);
     // A filed session counts only when it needs you; its ready shows as a dot on its folder's tab.
     // One that reported to the Desk is answered there, so it doesn't count either. A red (ready to
-    // close) or paused one answering your own prompt counts like green.
-    const needing = live.filter(r => r.attention === 'waiting' || ((r.attention === 'ready' || r.answered) && !r.folder)).length;
+    // close) or paused one answering your own prompt counts like green. The kit's crew counts only
+    // when it needs you (e1207-17).
+    const needing = live.filter(r => r.attention === 'waiting' || ((r.attention === 'ready' || r.answered) && !r.folder && !r.crew)).length;
     if (this.viewFolder && !folders.includes(this.viewFolder)) this.showFolder('');
     if (this.view) {
       this.view.badge = needing ? { value: needing, tooltip: `${needing} Claude session${needing === 1 ? '' : 's'} need${needing === 1 ? 's' : ''} you` } : undefined;
@@ -759,11 +760,13 @@ function writeSnapshot(rows, showAll) {
 function html(webview, rootUri) {
   const nonce = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
   const script = webview.asWebviewUri(vscode.Uri.joinPath(rootUri, 'media', 'panel.js'));
+  const crew = webview.asWebviewUri(vscode.Uri.joinPath(rootUri, 'media', 'crew.js'));
   const style = webview.asWebviewUri(vscode.Uri.joinPath(rootUri, 'media', 'panel.css'));
   return `<!DOCTYPE html><html><head><meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
 <link rel="stylesheet" href="${style}"><title>Claude Sessions</title></head>
 <body><div id="bar"></div><div id="search" hidden></div><div id="list"></div><div id="dismissed"></div>
+<script nonce="${nonce}" src="${crew}"></script>
 <script nonce="${nonce}" src="${script}"></script></body></html>`;
 }
 

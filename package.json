@@ -2,7 +2,7 @@
   "name": "claude-sessions-panel",
   "displayName": "Claude Sessions",
   "description": "A bottom-panel tab listing your live Claude Code sessions: running, response ready (green), needs an answer (blue). Click to focus the session. Plus a Usage view: the current usage windows of every Claude Code and Codex login on the machine.",
-  "version": "0.38.0",
+  "version": "0.39.0",
   "publisher": "yznaig",
   "license": "MIT",
   "author": "yznaig",
@@ -183,7 +183,7 @@
           "type": "array",
           "default": ["runner-builder-", "runner-triage-", "kit-lead-"],
           "items": { "type": "string" },
-          "description": "Sessions whose name starts with one of these leave no row in Removed when you remove them: they are cut from the panel. For sessions started many times a day. New activity in one still brings it back. Case doesn't matter."
+          "description": "The kit's crew: sessions whose name starts with one of these. They fold into one Crew line under your own sessions, never turn green (one that needs you still turns blue and lifts into your part of the list), and leave no row in Removed when you remove them: they are cut from the panel. New activity in one still brings it back. Case doesn't matter."
         },
         "claudeSessions.offerAreaFolders": {
           "type": "boolean",
