@@ -60,6 +60,9 @@ const FILED_COPY_STALE_MS = 10 * 60e3;
 // not stopped, and left alone for STUCK_RETRY_MS before it is tried again.
 const STOP_GRACE_MS = 60e3;
 const STUCK_RETRY_MS = 3600e3;
+// A session the hive closed counts as closed while its transcript was written no later than this after the close
+// (a stop can flush the last lines); a later write means it was opened again.
+const CLOSED_MOVED_ON_MS = 60e3;
 // An asleep record no list holds is let go after this: another window may not have seen the list yet.
 const UNHELD_ASLEEP_MS = 24 * 3600e3;
 // Only sessions of Claude Code's VS Code extension are stopped: they wake by a click. A terminal
@@ -586,12 +589,45 @@ class SessionList {
     }));
     const isGhost = (id, e) => now - (e.since || e.startedAt || 0) > GHOST_MS && !this.transcripts.readTranscript({ sessionId: id, cwd: e.cwd }).file;
     const gone = this.carryOn(regs, now);
+    this.closedToRemoved();
     this.saved.rebuild({ live, liveIds: this.liveIds, isRemoved: id => this.removed.has(id) || gone.has(id), isClosed, isGhost, now });
     this.folders.track(live.map(x => x.entry), this.liveIds, isClosed);
     this.fileByArea(regs, now);
     for (const pid of this.asleep.tidy(regs, now, id => this.saved.listed.has(id) || !!this.folders.of(id) || this.removed.has(id))) this.stuck.set(pid, now);
     this.autoClose(trail, now);
     return sounds;
+  }
+
+  // ---- closed by the hive, handed off (e1208-24) ----
+  // `hive.py close` stops a session with `claude stop`, and a job that had already settled keeps a record saying
+  // done, which jobs.js reads as retired by Claude Code: the closed session came back as asleep (190 of 300 closes
+  // 12-01..12-08). Read from the hive's own closed record instead, unless its transcript moved on since.
+  closedOff(id, cwd) {
+    const at = this.hive && this.hive.closedAt ? this.hive.closedAt(id) : 0;
+    return !!at && this.transcripts.lastWrite({ sessionId: id, cwd }) <= at + CLOSED_MOVED_ON_MS;
+  }
+  // A stopped crew session that is finished leaves the panel, not into Removed: the hive closed it, or it handed
+  // its work to a successor (its hand-off mark, or a successor's record naming it). One that died with nobody
+  // carrying its work keeps its row.
+  crewFinished(e) {
+    if (!crewStart(this.crewStarts(), [e.handle, e.name])) return false;
+    if (this.closedOff(e.id, e.cwd)) return true;
+    return !!(this.hive && this.hive.handedOff && this.hive.handedOff(e.id, [e.handle, e.name]));
+  }
+  // Any other session the hive closed (a sub-session its parent closed) goes into Removed once, where a click
+  // brings it back; brought back, it stays.
+  closedToRemoved() {
+    if (!this.hive || !this.hive.closedAt) return;
+    const cut = this.crewStarts();
+    for (const e of this.saved.known.values()) {
+      if (this.liveIds.has(e.id) || this.removed.has(e.id) || (!this.saved.listed.has(e.id) && !this.folders.of(e.id))) continue;
+      if (crewStart(cut, [e.handle, e.name])) continue;
+      const at = this.hive.closedAt(e.id);
+      const key = `closed:${e.id}:${at}`;
+      if (!at || this.autoClosed.has(key) || !this.closedOff(e.id, e.cwd)) continue;
+      this.dismiss(e.id);
+      this.markAutoClosed(key);
+    }
   }
 
   // ---- resumed under a new id (lineage.js) ----
@@ -926,6 +962,7 @@ class SessionList {
       if (!dismissed && !this.saved.listed.has(e.id)) continue;
       if (dismissed && this.removed.expired(e.id, now, clearMs)) continue;
       if (!shown(e.cwd)) continue;
+      if (this.crewFinished(e)) continue;
       rows.push(this.offlineRow(e, dismissed, marks));
     }
     // Running sessions.
@@ -967,7 +1004,7 @@ class SessionList {
     const listed = new Set(rows.map(x => x.id));
     for (const [id, f] of this.folders.filed) {
       if (listed.has(id) || this.liveIds.has(id) || this.removed.has(id) || gone.has(id)) continue;
-      if (!shown(f.entry.cwd)) continue;
+      if (!shown(f.entry.cwd) || this.crewFinished(f.entry)) continue;
       rows.push(this.offlineRow(f.entry, false, marks));
     }
     // Sessions started many times a day (a kit's builders, triage, kit leads: the crew) leave no row in

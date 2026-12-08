@@ -1234,10 +1234,15 @@ def cmd_turn_end(a):
     """For the Stop hook, at each turn's end: prints what sends a role holder on TURN_END_HANDOFF back to hand off
     (past HANDOFF_TOKENS, no successor started), else nothing. Nothing a second time for one turn: the telling is
     written down first, so a session that was told is never sent back again by it."""
-    me = find_self(registry(), a.self) or {}
+    reg = registry()
+    me = find_self(reg, a.self) or {}
     sid = me.get('sessionId')
     if not sid or not a.turn:
         return 0
+    try:   # never in the way of the turn's end or the hand-off telling below
+        close_handed_off(me, reg)
+    except Exception:
+        pass
     tokens = a.tokens or context_tokens(transcript_of(sid))
     if not tokens or tokens < HANDOFF_TOKENS:
         return 0
@@ -1262,6 +1267,83 @@ def cmd_turn_end(a):
     os.replace(tmp, TURN_ENDS)
     print(turn_end_text(tokens, role, TURN_END_HANDOFF[role_key(role, TURN_END_HANDOFF)], typed))
     return 0
+
+
+# ---------- a crew session's predecessor closes once it handed off (e1208-24) ----------
+# A crew session (crew_name) that hands its work to a successor writes its hand-off mark at the spawn. Its successor
+# closes it at the end of any of the successor's turns, once it can: still live, a background job (never a VS Code
+# tab), idle or only watching, no background command, agent or workflow of its own still open, nobody typed to it
+# since the hand-off, and not on screen in VS Code. Every other hand-off (a Desk, an operator, a sit-down) is left
+# as it was: the user goes on talking to those (17 of 99 non-crew hand-offs 11-25..12-08; 0 of 174 crew ones).
+TRAIL = os.path.join(HOME, '.claude', 'session-trail')   # <session id>.json: the session-trail mod's shown/hidden
+
+
+def typed_since(rows, since):
+    """Whether the user typed a turn (or a prompt queued while it ran) into this transcript after `since` (s)."""
+    for r in rows:
+        human = r.get('type') == 'user' and (r.get('origin') or {}).get('kind') == 'human' and human_text(r)
+        if (human or queued_text(r)) and when_ts(r.get('timestamp') or '') > since:
+            return True
+    return False
+
+
+def on_screen(session_id):
+    try:
+        with open(os.path.join(TRAIL, f'{session_id}.json')) as f:
+            return bool(json.load(f).get('shown'))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def handed_off_from(me, reg):
+    """(the live session `me` took over from, when) for a crew hand-off, else (None, None)."""
+    if not crew_name(me.get('name')):
+        return None, None
+    kid = parent_of(me)
+    if not kid or not kid.get('state') or not kid.get('successorOf'):
+        return None, None
+    live = [r for r in reg.values() if r.get('sessionId') != me.get('sessionId')]
+    pred = next((r for r in live if kid.get('successorOfId') and r.get('sessionId') == kid['successorOfId']), None) or \
+        next((r for r in live if r.get('name') == kid['successorOf']), None)
+    return (pred, kid.get('at') or 0) if pred else (None, None)
+
+
+def closable_handed_off(pred, since):
+    """Why the crew session that handed off can't be closed yet, or None when it can."""
+    if not crew_name(pred.get('name')):
+        return 'not a crew session'
+    if pred.get('kind') != 'bg':
+        return 'not a background job'
+    if (pred.get('status') or 'idle') not in ('idle', 'watching', 'shell'):
+        return f"it is {pred.get('status')}"
+    if any(t.get('tool') != 'Monitor' for t in own_open_tasks(pred)):
+        return 'its own background work is still open'
+    if typed_since(transcript_rows(transcript_of(pred.get('sessionId') or '')), since):
+        return 'the user typed to it since the hand-off'
+    if on_screen(pred.get('sessionId')):
+        return 'it is on screen'
+    return None
+
+
+def close_handed_off(me, reg, spawn=True):
+    """At the end of a crew session's turn: closes the session it took over from when it can (closable_handed_off),
+    writing its hand-off mark first when the hand-off predates the mark (e1208-24). The stop runs detached, so the
+    Stop hook stays within its ten seconds. Returns the predecessor's name when a close was started."""
+    pred, since = handed_off_from(me, reg)
+    if not pred or closable_handed_off(pred, since):
+        return None
+    m = mark_of(pred.get('sessionId'))
+    if not (m and m.get('handoff')):
+        append(LOG, {'at': time.time(), 'dir': 'done', 'from': pred.get('name'), 'fromId': pred.get('sessionId'),
+                     'workspace': os.path.abspath(pred.get('cwd') or os.getcwd()),
+                     'how': f"handed off to {me.get('name')}", 'handoff': True, 'successorName': me.get('name'),
+                     'by': me.get('name')})
+    if spawn:
+        import subprocess
+        subprocess.Popen([sys.executable, '-I', os.path.abspath(__file__), '--self', me.get('sessionId'), 'close',
+                          '--name', pred.get('sessionId')], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, cwd=HOME)
+    return pred.get('name')
 
 
 def took_role(session_id, route, since):
@@ -1545,9 +1627,13 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                  + (f'{kind}: ' if kind else '') + first_line(brief), **({'state': state} if state else {}),
                  **({'overCeiling': over} if over else {}), **({'config': config} if config else {}),
                  **({'loginNote': login_note} if login_note else {})})
-    if state and not own_open_tasks(me):   # handed off: the session that wrote the state file is done
+    # Handed off: the session that wrote the state file is done. The kit's crew always is (e1208-24): its open
+    # watches go with it, and its successor closes it (turn-end); anyone else only with no task open, as before.
+    crew = crew_name(my_name)
+    if state and (crew or not own_open_tasks(me)):
         append(LOG, {'at': time.time(), 'dir': 'done', 'from': my_name, 'fromId': me.get('sessionId'),
-                     'workspace': os.path.abspath(me.get('cwd') or os.getcwd()), 'how': f'handed off to {name}'})
+                     'workspace': os.path.abspath(me.get('cwd') or os.getcwd()), 'how': f'handed off to {name}',
+                     **({'handoff': True, 'successorName': name} if crew else {})})
     out = {'action': 'started', 'name': name, 'where': where, 'id': the_id}
     if kid.get('bgId') or (where == 'background' and the_id):
         out['jobDir'] = os.path.join(config or DEFAULT_CONFIG, 'jobs', kid.get('bgId') or the_id)
@@ -1601,6 +1687,12 @@ def update_child(token, remove=False, **fields):
                         k[key] = v
             kids.append(k)
         save_children(kids)
+
+
+def crew_name(name):
+    """Whether a session's name opens as a crew session's does on some LEAN_START route (HIRE's kit: kit-lead-,
+    runner-triage-, runner-builder-), the same names the Claude Sessions panel folds into its Crew line."""
+    return bool(name) and any(pattern.match(name) for crew in LEAN_START.values() for pattern, _, _ in crew)
 
 
 def lean_start(route, name, kind=None):
@@ -2076,7 +2168,8 @@ def open_tasks(rows):
     """The background tasks a transcript started and has not seen end, oldest first: [{"tool", "what", "id"}].
     A start is a Bash call with run_in_background, or an Agent, Monitor or Workflow call, counted once its
     result says it went to the background (a Monitor always does). It ends with a task notification naming
-    it (by tool-use id or task id) or a TaskStop. Tasks a session started outside its own tools aren't seen."""
+    it (by tool-use id or task id) or a TaskStop. Tasks a session started outside its own tools aren't seen.
+    Each carries `started`, its start in seconds (None when its row has no time)."""
     starts, bg, alias, ended = {}, set(), {}, set()
     def end(key):
         if key:
@@ -2094,7 +2187,8 @@ def open_tasks(rows):
                     end(inp.get('task_id') or inp.get('shell_id'))
                 elif (nm == 'Bash' and inp.get('run_in_background')) or nm in BG_TOOLS:
                     what = inp.get('description') or inp.get('command') or inp.get('prompt') or nm
-                    starts[b.get('id')] = {'tool': nm, 'what': short(str(what), 80), 'id': b.get('id')}
+                    starts[b.get('id')] = {'tool': nm, 'what': short(str(what), 80), 'id': b.get('id'),
+                                           'started': when_ts(r.get('timestamp') or '')}
         elif ty == 'queue-operation' and r.get('operation') == 'enqueue' and isinstance(r.get('content'), str):
             end(notified_id(r['content']))
         elif ty == 'user':
@@ -2117,7 +2211,15 @@ def open_tasks(rows):
 
 
 def own_open_tasks(me):
-    return open_tasks(transcript_rows(transcript_of(me.get('sessionId') or '')))
+    """The session's open background tasks that its current process could still be running. A task started before
+    the process did died with an earlier one (a WSL restart, the low-memory reaper, a resume under a new id), and
+    no notice of its end ever reaches the transcript (e1208-24: ci1207 counted 17 such tasks). Without the
+    registry's `startedAt` (ms), every open task counts."""
+    tasks = open_tasks(transcript_rows(transcript_of(me.get('sessionId') or '')))
+    began = me.get('startedAt')
+    if isinstance(began, (int, float)) and not isinstance(began, bool) and began > 0:
+        tasks = [t for t in tasks if not (t.get('started') and t['started'] * 1000 < began)]
+    return tasks
 
 
 def refusal(tasks, what, name):
@@ -2135,8 +2237,10 @@ def mark_kind(text):
 
 
 def mark_of(session_id):
-    """This session's latest done, paused or cleared record, or None."""
-    latest, key = None, f'"fromId": {json.dumps(session_id)}'
+    """This session's latest done, paused or cleared record, or None. A crew hand-off's mark (`handoff`) holds
+    whatever the session writes after it (e1208-24): it handed its work on, so a paused line or an edit of its own
+    state file is no new work of its own."""
+    latest, handed, key = None, None, f'"fromId": {json.dumps(session_id)}'
     try:
         with open(LOG, errors='replace') as f:
             for l in f:
@@ -2146,12 +2250,15 @@ def mark_of(session_id):
                     r = json.loads(l)
                 except ValueError:
                     continue
-                if isinstance(r, dict) and r.get('dir') in MARKS and r.get('fromId') == session_id and (
-                        latest is None or r.get('at', 0) >= latest.get('at', 0)):
+                if not isinstance(r, dict) or r.get('dir') not in MARKS or r.get('fromId') != session_id:
+                    continue
+                if latest is None or r.get('at', 0) >= latest.get('at', 0):
                     latest = r
+                if r.get('dir') == 'done' and r.get('handoff') and (handed is None or r.get('at', 0) >= handed.get('at', 0)):
+                    handed = r
     except OSError:
         pass
-    return latest
+    return handed or latest
 
 
 def set_mark(me, a, kind, **fields):
@@ -2161,7 +2268,7 @@ def set_mark(me, a, kind, **fields):
 def clear_mark(me, a, by):
     """New work: a done or paused mark no longer holds. Returns whether one was cleared."""
     m = me.get('sessionId') and mark_of(me['sessionId'])
-    if not m or m.get('dir') == 'cleared':
+    if not m or m.get('dir') == 'cleared' or m.get('handoff'):   # a crew hand-off's mark holds
         return False
     set_mark(me, a, 'cleared', by=short(by, 80), was=m['dir'])
     return True
@@ -2231,6 +2338,9 @@ def may_close(me, target):
     mine = parent_of(me)
     if mine and mine.get('successorOfId') and mine['successorOfId'] == target.get('sessionId'):
         return 'its successor'
+    # Resumed under a new id (a restart, a wake), the session it took over from is the one by that name.
+    if mine and mine.get('state') and mine.get('successorOf') and mine['successorOf'] == target.get('name'):
+        return 'its successor'
     return None
 
 
@@ -2283,10 +2393,13 @@ def cmd_close(a):
             else 'started new work after its debrief')
         print(f'Not closed: {name} is not ready to close; it {state}.', file=sys.stderr)
         return 1
-    if (target.get('status') or 'idle') != 'idle':
+    # A crew session that handed its work on may still be watching (a Monitor): the watch goes with it. Its own
+    # running work (a background command, an agent, a workflow) still holds it open.
+    handed = bool(mark.get('handoff'))
+    if (target.get('status') or 'idle') not in (('idle', 'watching', 'shell') if handed else ('idle',)):
         print(f"Not closed: {name} is {target.get('status')}, not idle.", file=sys.stderr)
         return 1
-    tasks = own_open_tasks(target)
+    tasks = [t for t in own_open_tasks(target) if not (handed and t.get('tool') == 'Monitor')]
     if tasks:
         print(f"Not closed: {name} still has {', '.join(t['what'] for t in tasks)} open.", file=sys.stderr)
         return 1
@@ -2294,6 +2407,8 @@ def cmd_close(a):
     if failed:
         print(f'Not closed: {failed}.', file=sys.stderr)
         return 1
+    if handed:
+        why += ' (handed off)'
     append(LOG, {'at': time.time(), 'dir': 'closed', **stamp_of(me, a), 'to': name, 'toId': target.get('sessionId'),
                  'as': why})
     print(f'Closed {name} ({why}; it was ready to close). Tell the user in one line.')

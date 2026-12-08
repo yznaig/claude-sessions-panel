@@ -2417,3 +2417,107 @@ withHarness('auto-close: a lead resumed under a new id keeps its role\'s protect
   h.step(5 * H); await other.gone(); h.step();
   assert.ok(b.alive(), 'the resumed desk is not stopped'); eq(h.row('other').status, 'asleep');
 });
+
+// ---- finished crew sessions leave; closed sessions are not read as asleep (e1208-24) ----------
+
+// `hive.py close` as it logs it: `by` closed `name`.
+function hiveClosed(h, name, regName, by = 'kit-lead-9', as = 'its parent') {
+  h.hive({ dir: 'closed', from: by, fromId: h.id(by), workspace: h.proj, to: regName, toId: h.id(name), as });
+}
+// A successor's sub-session record (children.json) naming the session it carries on.
+function successorOf(h, next, name, regName) {
+  h.hiveChild(next, 'kit-lead-9', { state: '/work/state.md', successorOf: regName, successorOfId: h.id(name) });
+}
+
+withHarness('a crew session the hive closed leaves the panel, though its job record still says done', async h => {
+  const s = h.session('b1close', { bg: true, regName: 'runner-builder-b1', transcript: [L.stamped('Debrief sent.', h.now)] });
+  h.start();
+  bgJob(h, 'b1close', { state: 'done', needs: '' });
+  h.hiveMark('b1close', 'done', { how: 'final debrief' });
+  await s.end(); h.step(); h.step(31e3);
+  eq(h.row('b1close').attention, 'closable', 'before the close: ready to close, asleep');
+  hiveClosed(h, 'b1close', 'runner-builder-b1');
+  h.step();
+  eq(h.row('b1close'), undefined, 'closed: gone, not into Removed');
+  h.restart();
+  eq(h.row('b1close'), undefined, 'still gone after a restart');
+});
+
+withHarness('a closed session opened again since its close is no longer read as closed', async h => {
+  const s = h.session('b2again', { bg: true, regName: 'runner-builder-b2', transcript: [L.stamped('Debrief sent.', h.now)] });
+  h.start();
+  hiveClosed(h, 'b2again', 'runner-builder-b2');
+  h.advance(5 * 60e3);
+  h.transcript('b2again', [L.stamped('One more thing, done.', h.now)]);   // written well after the close
+  bgJob(h, 'b2again', { state: 'done', needs: '' });   // and retired again since
+  await s.end(); h.step(); h.step(31e3);
+  eq(h.row('b2again').status, 'asleep');
+});
+
+withHarness('any other session the hive closed goes into Removed once, and brought back it stays', async h => {
+  const s = h.session('kidclose', { bg: true, transcript: [L.stamped('Debrief sent.', h.now)] });
+  h.start();
+  bgJob(h, 'kidclose', { state: 'done', needs: '' });
+  h.hiveMark('kidclose', 'done', { how: 'final debrief' });
+  hiveClosed(h, 'kidclose', 'kidclose', 'desk-88');
+  await s.end(); h.step(); h.step(31e3);
+  eq(h.row('kidclose').dismissed, true, 'in Removed');
+  await h.send({ type: 'restore', id: s.id }); h.step(); h.step();
+  eq(h.row('kidclose').dismissed, false, 'brought back');
+  h.step(31e3);
+  eq(h.row('kidclose').dismissed, false, 'and it stays');
+});
+
+withHarness('a crew session that handed its work to a successor leaves once it stops, asleep or not running', async h => {
+  const a = h.session('a1hand', { bg: true, regName: 'runner-builder-a1', transcript: [L.stamped('Handed off.', h.now)] });
+  const k = h.session('k6hand', { bg: true, regName: 'kit-lead-6', transcript: [L.stamped('Handed off.', h.now)] });
+  h.start();
+  bgJob(h, 'a1hand', { state: 'done', needs: '' });
+  h.hiveMark('a1hand', 'paused', { what: 'your landing word' });   // its last line before the hand-off
+  successorOf(h, 'runner-builder-a1b', 'a1hand', 'runner-builder-a1');
+  await a.end(); h.step(); h.step(31e3);
+  eq(h.row('a1hand'), undefined, 'asleep and handed off: gone');
+  await k.end(); h.step(); h.restart();   // ended in a crash: not running
+  eq(h.row('k6hand').status, 'offline', 'no successor yet: it keeps its row');
+  successorOf(h, 'kit-lead-7', 'k6hand', 'kit-lead-6');
+  h.step();
+  eq(h.row('k6hand'), undefined, 'not running and handed off: gone');
+});
+
+withHarness('a crew session handed off under another id is found by its name', async h => {
+  const k = h.session('k6bname', { bg: true, regName: 'kit-lead-6', transcript: [L.stamped('Handed off.', h.now)] });
+  h.start();
+  bgJob(h, 'k6bname', { state: 'done', needs: '' });
+  h.hiveChild('kit-lead-7', 'kit-lead-5', { state: '/work/state.md', successorOf: 'kit-lead-6', successorOfId: 'some-older-id' });
+  await k.end(); h.step(); h.step(31e3);
+  eq(h.row('k6bname'), undefined);
+});
+
+withHarness('a crew session that died with nobody carrying its work keeps its row', async h => {
+  const b = h.session('b3dead', { bg: true, regName: 'runner-builder-b3', transcript: [L.stamped('Running the suites.', h.now)] });
+  h.start();
+  await b.end(); h.step(); h.restart();
+  eq(h.row('b3dead').status, 'offline');
+});
+
+withHarness('a running crew session that handed off stays, ready to close, whatever it wrote after the hand-off', h => {
+  h.session('k77live', { regName: 'kit-lead-77', transcript: [L.stamped('Handed to kit-lead-78.', h.now)] });
+  h.start();
+  h.hiveMark('k77live', 'done', { how: 'handed off to kit-lead-78', handoff: true, successorName: 'kit-lead-78' });
+  successorOf(h, 'kit-lead-78', 'k77live', 'kit-lead-77');
+  h.step();
+  h.hiveMark('k77live', 'paused', { what: 'the suites' });
+  h.hiveMark('k77live', 'cleared', { by: 'an edit of state.md', was: 'paused' });
+  h.step();
+  eq(h.row('k77live').status, 'idle'); eq(h.row('k77live').attention, 'closable');
+});
+
+withHarness('a Desk that handed off is left as it was: asleep, never hidden', async h => {
+  const d = h.session('d1desk', { bg: true, regName: 'desk-87', transcript: [L.stamped('Handed to desk-88.', h.now)] });
+  h.start();
+  bgJob(h, 'd1desk', { state: 'done', needs: '' });
+  h.hiveMark('d1desk', 'done', { how: 'handed off to desk-88' });
+  successorOf(h, 'desk-88', 'd1desk', 'desk-87');
+  await d.end(); h.step(); h.step(31e3);
+  eq(h.row('d1desk').status, 'asleep'); eq(h.row('d1desk').dismissed, false);
+});

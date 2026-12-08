@@ -2442,6 +2442,166 @@ class Hive(unittest.TestCase):
         self.assertIn('# Subagent reports received:', out)
 
 
+    # --- a crew session that hands off is done, and its successor closes it (e1208-24) ---
+
+    @staticmethod
+    def iso(t):
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(t, timezone.utc).isoformat().replace('+00:00', 'Z')
+
+    def reregister(self, sid, **fields):
+        for f in os.listdir(self.sessions):
+            path = os.path.join(self.sessions, f)
+            with open(path) as fh:
+                rec = json.load(fh)
+            if rec.get('sessionId') == sid:
+                rec.update(fields)
+                with open(path, 'w') as fh:
+                    json.dump(rec, fh)
+                return rec
+        raise AssertionError(f'{sid} is not registered')
+
+    def mark_now(self, sid):
+        """hive.py's mark_of for a session, read as the panel and close read it."""
+        code = (f'import sys; sys.path.insert(0, {os.path.dirname(HIVE)!r}); import json, hive; '
+                f'print(json.dumps(hive.mark_of({sid!r})))')
+        p = subprocess.run([sys.executable, '-I', '-c', code], capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, HOME=self.home))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    MONITOR = staticmethod(lambda at=None: (dict(Hive.call('w1', 'Monitor', description='watch the suites', command='tail -F x'),
+                                                 **({'timestamp': Hive.iso(at)} if at else {})),
+                                            Hive.result('w1', 'Monitor started')))
+
+    def test_a_task_started_before_the_sessions_current_process_is_no_longer_open(self):
+        old = time.time() - 3600
+        call, res = self.BG_BASH()
+        self.mine(dict(call, timestamp=self.iso(old)), res)
+        p = self.run_hive('done', ok=False, full=True)
+        self.assertEqual(p.returncode, 1, 'no startedAt: the task still counts')
+        self.reregister('me-0001', startedAt=int((old + 60) * 1000))   # restarted since: the task died with the old process
+        self.assertIn('ready to close', self.run_hive('done'))
+        self.mine(dict(call, timestamp=self.iso(time.time())), res)   # started by this process: still open
+        self.assertEqual(self.run_hive('done', ok=False, full=True).returncode, 1)
+
+    def test_a_crew_session_that_hands_off_is_marked_done_with_a_watch_still_open(self):
+        self.reregister('me-0001', name='runner-builder-a1')
+        self.mine(*self.MONITOR())
+        self.assertEqual(self.spawn('runner-builder-a1b', '--successor')['action'], 'started')
+        m = self.marks()[-1]
+        self.assertEqual((m['dir'], m['how'], m.get('handoff'), m.get('successorName')),
+                         ('done', 'handed off to runner-builder-a1b', True, 'runner-builder-a1b'))
+
+    def test_any_other_session_that_hands_off_with_a_task_open_is_not_marked_as_before(self):
+        self.mine(*self.MONITOR())
+        self.assertEqual(self.spawn('work-next', '--successor')['action'], 'started')
+        self.assertEqual(self.marks(), [])
+        self.mine()
+        self.spawn('work-next-2', '--successor')
+        m = self.marks()[-1]
+        self.assertEqual((m['dir'], m.get('handoff')), ('done', None), 'no task open: done, with no hand-off mark')
+
+    def test_a_crew_hand_off_mark_holds_through_later_edits_and_paused_lines(self):
+        self.reregister('me-0001', name='kit-lead-1')
+        self.spawn('kit-lead-2', '--successor')
+        self.run_hive('work', '--what', 'an edit of state.md')
+        self.run_hive('sent', '--to', 'desk-4', stdin='Paused from sub-session kit-lead-1: waiting on the merge word')
+        self.assertNotIn('cleared', [m['dir'] for m in self.marks()])
+        m = self.mark_now('me-0001')
+        self.assertEqual((m['dir'], m['handoff']), ('done', True))
+
+    def handed_off(self, pred_name='kit-lead-1', me_name='kit-lead-2', kind='bg', status='idle', at=None):
+        """pred-0001 (pred_name), a live crew session that handed its work to me-0001 (me_name) at `at`."""
+        at = at or time.time() - 120
+        self.reregister('me-0001', name=me_name)
+        p = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.register(p.pid, 'pred-0001', pred_name, '/work/repo')
+        self.reregister('pred-0001', kind=kind, status=status, jobId='predjob1')
+        os.makedirs(os.path.join(self.home, '.claude', 'session-hive'), exist_ok=True)
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json'), 'w') as f:
+            json.dump([{'name': me_name, 'parent': pred_name, 'parentId': 'pred-0001', 'at': at, 'successor': True,
+                        'state': '/work/state.md', 'successorOf': pred_name, 'successorOfId': 'pred-0001',
+                        'bgId': 'me-0001'}], f)
+        self.transcript('pred-0001', '/work/repo', [{'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': self.iso(at - 600),
+                                                     'message': {'content': 'You are **kit-lead-1**, the successor ...'}},
+                                                    *self.MONITOR(at - 300)])
+        return at
+
+    def crew_turn_end(self):
+        self.run_hive('turn-end', '--turn', 't1')
+
+    def closed(self, wait=0):
+        for _ in range(int(wait * 20) + 1):
+            c = [x for x in self.log() if x.get('dir') == 'closed'] if os.path.exists(
+                os.path.join(self.home, '.claude', 'session-hive', 'log.ndjson')) else []
+            if c or not wait:
+                return c
+            time.sleep(0.05)
+        return []
+
+    def test_a_crew_successor_closes_the_session_it_took_over_from_at_its_turn_end(self):
+        self.handed_off()
+        self.crew_turn_end()
+        closed = self.closed(wait=15)
+        self.assertEqual(len(closed), 1)
+        self.assertEqual((closed[0]['to'], closed[0]['toId'], closed[0]['from']), ('kit-lead-1', 'pred-0001', 'kit-lead-2'))
+        self.assertTrue(closed[0]['as'].endswith('(handed off)'), closed[0]['as'])
+        self.assertIn(['stop', 'predjob1'], [s['argv'] for s in self.spawns()])
+        m = [x for x in self.marks() if x.get('fromId') == 'pred-0001']
+        self.assertEqual((m[-1]['dir'], m[-1]['handoff'], m[-1]['by']), ('done', True, 'kit-lead-2'),
+                         'a hand-off from before the mark gets it first')
+
+    def test_a_crew_successor_closes_one_that_is_only_watching(self):
+        self.handed_off(status='shell')
+        self.crew_turn_end()
+        self.assertEqual(len(self.closed(wait=15)), 1)
+
+    def assert_left_open(self, why):
+        self.crew_turn_end()
+        time.sleep(0.3)
+        self.assertEqual(self.closed(), [], why)
+        self.assertEqual([x for x in self.marks() if x.get('fromId') == 'pred-0001'], [], why)
+        self.assertNotIn(['stop', 'predjob1'], [s['argv'] for s in self.spawns()], why)
+
+    def test_the_successor_leaves_it_open_when_the_user_typed_to_it_since_the_hand_off(self):
+        at = self.handed_off()
+        self.transcript('pred-0001', '/work/repo', [{'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': self.iso(at + 30),
+                                                     'message': {'content': 'one more thing'}}])
+        self.assert_left_open('typed to since the hand-off')
+
+    def test_the_successor_leaves_it_open_while_it_is_busy(self):
+        self.handed_off(status='busy')
+        self.assert_left_open('busy')
+
+    def test_the_successor_leaves_it_open_while_its_own_background_command_runs(self):
+        at = self.handed_off()
+        call, res = self.BG_BASH()
+        self.transcript('pred-0001', '/work/repo', [dict(call, timestamp=self.iso(at - 30)), res])
+        self.assert_left_open('a background command of its own')
+
+    def test_the_successor_leaves_a_non_crew_session_open(self):
+        self.handed_off(pred_name='desk-1', me_name='desk-2')
+        self.assert_left_open('a Desk hand-off')
+
+    def test_a_crew_successor_leaves_a_non_crew_predecessor_open(self):
+        self.handed_off(pred_name='desk-1')
+        self.assert_left_open('the predecessor is no crew session')
+
+    def test_the_successor_leaves_a_vs_code_session_open(self):
+        self.handed_off(kind='interactive')
+        self.assert_left_open('a VS Code tab')
+
+    def test_the_successor_leaves_it_open_while_it_is_on_screen(self):
+        self.handed_off()
+        trail = os.path.join(self.home, '.claude', 'session-trail')
+        os.makedirs(trail, exist_ok=True)
+        with open(os.path.join(trail, 'pred-0001.json'), 'w') as f:
+            json.dump({'sessionId': 'pred-0001', 'shown': True, 'shownAt': int(time.time() * 1000)}, f)
+        self.assert_left_open('on screen')
+
+
 class Asleep(unittest.TestCase):
     """Background sessions Claude Code's daemon retired after an hour at their prompt: listed, and woken by a message.
     Borrows Hive's fixtures, not its tests."""

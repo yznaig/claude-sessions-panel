@@ -17,14 +17,18 @@
 //   hive.areaOf(sessionId, name) -> { workspace, area } the session works in, or null: the area of the role
 //     it last took, else the area its sub-session record routes to, else its starter's, up the chain
 //   hive.areas() -> every area some session took a role in: { workspace, area, first, last, holders }, newest first
-//   hive.markOf(sessionId) -> { kind: 'done' | 'paused', what, at } while one holds, or null
+//   hive.markOf(sessionId) -> { kind: 'done' | 'paused', what, at, handoff? } while one holds, or null; a crew
+//     hand-off's done mark (`handoff`, e1208-24) holds whatever that session writes after it
+//   hive.closedAt(sessionId) -> when (ms) `hive.py close` last closed it, or 0
+//   hive.handedOff(sessionId, names) -> true once it handed its work to a successor: its hand-off mark, or a
+//     sub-session record (children.json) naming it, by id or by one of its names, as the session it carries on
 'use strict';
 const fs = require('fs');
 const path = require('path');
 
 const KEEP = 20; // messages remembered per session: only the latest turn's matter
 const MARKS = new Set(['done', 'paused', 'cleared']);
-const MARK_HINT = /"dir": ?"(?:done|paused|cleared)"/;
+const MARK_HINT = /"dir": ?"(?:done|paused|cleared|closed)"/;
 const CHAIN = 6; // starters followed up from a sub-session with no role of its own
 // Roles other sessions report to while you are away: their holder is never auto-closed, since a stopped VS Code
 // session takes no message until you click it (the hive wakes only Claude Code's retired background jobs).
@@ -39,6 +43,7 @@ class HiveLog {
     this.parents = new Map(); // sub-session name -> the session that started it
     this.routes = new Map();  // sub-session name -> the area its debrief goes to: { workspace, area }
     this.sitDowns = [];       // sit-down sub-sessions: { sessionId, bgId }
+    this.successorOf = new Set(); // names and ids of sessions a successor carries on (children.json)
     this.kidsStamp = null;
   }
   reset() {
@@ -50,6 +55,8 @@ class HiveLog {
     this.named = new Map(); // session name -> { workspace, area } of the role it last took
     this.areaList = new Map(); // areaKey -> { workspace, area, first, last, holders: Map role -> name }
     this.marks = new Map(); // session id -> its latest done, paused or cleared record
+    this.handoffs = new Map(); // session id -> its latest crew hand-off mark (sticky, e1208-24)
+    this.closed = new Map(); // session id -> when (ms) `hive.py close` last closed it
     this.leads = new Map(); // areaKey + role -> session id of the newest to take that lead role
   }
 
@@ -79,12 +86,15 @@ class HiveLog {
       this.parents = new Map();
       this.routes = new Map();
       this.sitDowns = [];
+      this.successorOf = new Set();
       try {
         for (const k of JSON.parse(fs.readFileSync(kids, 'utf8'))) {
           if (!k || !k.name || !k.parent) continue;
           this.parents.set(k.name, k.parent);
           if (k.route && k.route.area) this.routes.set(k.name, { workspace: String(k.route.workspace || ''), area: String(k.route.area) });
           if (k.kind === 'sit-down') this.sitDowns.push({ sessionId: k.sessionId || '', bgId: k.bgId || '' });
+          if (k.state && k.successorOf) this.successorOf.add(String(k.successorOf));
+          if (k.state && k.successorOfId) this.successorOf.add(String(k.successorOfId));
         }
       } catch { /* none */ }
     }
@@ -103,6 +113,11 @@ class HiveLog {
       const at = (r.at || 0) * 1000;
       const was = this.marks.get(r.fromId);
       if (!was || at >= was.at) this.marks.set(r.fromId, { kind: r.dir, what: String(r.what || ''), at });
+      const handed = this.handoffs.get(r.fromId);
+      if (r.dir === 'done' && r.handoff && (!handed || at >= handed.at)) this.handoffs.set(r.fromId, { kind: 'done', what: '', at, handoff: true });
+    } else if (r.dir === 'closed' && r.toId) {
+      const at = (r.at || 0) * 1000;
+      if (at >= (this.closed.get(r.toId) || 0)) this.closed.set(r.toId, at);
     } else if (r.dir === 'role' && r.from) {
       const ws = String(r.workspace || ''), area = String(r.area || ''), role = String(r.role || '');
       if (r.fromId) this.roles.set(r.fromId, { workspace: ws, area, role });
@@ -137,8 +152,19 @@ class HiveLog {
 
   markOf(sessionId) {
     this.refresh();
-    const m = this.marks.get(sessionId);
+    const m = this.handoffs.get(sessionId) || this.marks.get(sessionId);
     return m && m.kind !== 'cleared' ? m : null;
+  }
+
+  closedAt(sessionId) {
+    this.refresh();
+    return this.closed.get(sessionId) || 0;
+  }
+
+  handedOff(sessionId, names = []) {
+    this.refresh();
+    if (this.handoffs.has(sessionId) || this.successorOf.has(sessionId)) return true;
+    return names.some(n => n && this.successorOf.has(String(n)));
   }
 
   // A sit-down sub-session waits for the user, so quiet is not finished: its row stays until its final debrief.
