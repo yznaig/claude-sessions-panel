@@ -13,6 +13,7 @@
 //   hive.reportedTo(sessionId, sinceMs) -> the Desk or parent it reported to at or after sinceMs, or null
 //   hive.keepsRow(sessionId) -> true for a sit-down sub-session that has not sent its final debrief
 //   hive.roleOf(sessionId) -> { area, role } it last took, or null
+//   hive.holdsLead(sessionId) -> true while it is the newest to take a lead role (LEAD_ROLES) in some area
 //   hive.areaOf(sessionId, name) -> { workspace, area } the session works in, or null: the area of the role
 //     it last took, else the area its sub-session record routes to, else its starter's, up the chain
 //   hive.areas() -> every area some session took a role in: { workspace, area, first, last, holders }, newest first
@@ -25,6 +26,9 @@ const KEEP = 20; // messages remembered per session: only the latest turn's matt
 const MARKS = new Set(['done', 'paused', 'cleared']);
 const MARK_HINT = /"dir": ?"(?:done|paused|cleared)"/;
 const CHAIN = 6; // starters followed up from a sub-session with no role of its own
+// Roles other sessions report to while you are away: their holder is never auto-closed, since a stopped VS Code
+// session takes no message until you click it (the hive wakes only Claude Code's retired background jobs).
+const LEAD_ROLES = new Set(['desk', 'kit-lead', 'operator']);
 // One key per area: the same name in two workspaces is two areas; the case of the name doesn't count.
 const areaKey = (workspace, area) => (workspace || '') + '\0' + String(area || '').toLowerCase();
 
@@ -46,6 +50,7 @@ class HiveLog {
     this.named = new Map(); // session name -> { workspace, area } of the role it last took
     this.areaList = new Map(); // areaKey -> { workspace, area, first, last, holders: Map role -> name }
     this.marks = new Map(); // session id -> its latest done, paused or cleared record
+    this.leads = new Map(); // areaKey + role -> session id of the newest to take that lead role
   }
 
   refresh() {
@@ -101,6 +106,7 @@ class HiveLog {
     } else if (r.dir === 'role' && r.from) {
       const ws = String(r.workspace || ''), area = String(r.area || ''), role = String(r.role || '');
       if (r.fromId) this.roles.set(r.fromId, { workspace: ws, area, role });
+      if (r.fromId && LEAD_ROLES.has(role)) this.leads.set(areaKey(ws, area) + '\0' + role, String(r.fromId));
       if (area) {
         const at = (r.at || 0) * 1000;
         this.named.set(String(r.from), { workspace: ws, area });
@@ -141,6 +147,12 @@ class HiveLog {
     const m = this.marks.get(sessionId);
     if (m && m.kind === 'done') return false;
     return this.sitDowns.some(k => (k.sessionId && k.sessionId === sessionId) || (k.bgId && sessionId.startsWith(k.bgId)));
+  }
+
+  holdsLead(sessionId) {
+    this.refresh();
+    for (const id of this.leads.values()) if (id === sessionId) return true;
+    return false;
   }
 
   roleOf(sessionId) {

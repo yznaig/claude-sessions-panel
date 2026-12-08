@@ -750,18 +750,24 @@ class SessionList {
   }
 
   // Stops sessions with nothing going on for autoCloseMs: not working, not waiting on you, not kept
-  // running, not on screen, not watching a background command, nothing written by them or a subagent, not shown
-  // or hidden. Needs the session-trail mod, and leaves a process that ignored a stop for an hour.
+  // running, not holding a lead role in the hive (desk, kit lead, operator), not on screen, not watching a
+  // background command, nothing written by them or a subagent, not shown or hidden. Needs the session-trail mod, and leaves a process that ignored a stop for an hour.
   autoClose(trail, now) {
     const ms = this.autoCloseMs();
     // Without the session-trail mod nothing says which sessions are on screen.
     if (!(ms > 0) || !trail.size) return;
     const kept = this.kept.ids();
+    // A lead resumed under a new id holds its role under the old one until it takes it again.
+    const was = new Map();
+    for (const [from, to] of this.carriedOn.map()) was.set(to, [...(was.get(to) || []), from]);
+    const holds = this.hive && this.hive.holdsLead ? x => this.hive.holdsLead(x) : () => false;
+    const leads = id => holds(id) || (was.get(id) || []).some(holds);
     for (const r of this.regs) {
       const id = r.sessionId;
       if ((r.status || 'idle') !== 'idle' || this.attention.get(id) === 'waiting') continue;
       if (kept.has(id) || this.asleep.has(id) || !this.stoppable(r)) continue;
       if (this.hive && this.hive.keepsRow && this.hive.keepsRow(id)) continue;   // a sit-down waits for the user until its debrief
+      if (leads(id)) continue; // others report to it (desk, kit lead, operator)
       if (now - (this.stuck.get(r.pid) || -Infinity) < STUCK_RETRY_MS) continue;
       const t = trail.get(id);
       // On screen in some window: Claude Code would show an error banner in its place.

@@ -1001,6 +1001,23 @@ withHarness("auto-close keeps a sit-down's row until its final debrief", async h
   eq(h.row('sd').status, 'asleep');
 });
 
+withHarness('auto-close never stops the holder of a lead role (desk, kit lead, operator); a builder role or a handed-on one does not count', async h => {
+  const desk = h.session('desk'); const op = h.session('op'); const kl = h.session('kl');
+  const old = h.session('old'); const bld = h.session('bld');
+  h.hive({ dir: 'role', from: 'old', fromId: old.id, workspace: h.proj, area: 'hire', role: 'desk' });
+  h.hive({ dir: 'role', from: 'desk', fromId: desk.id, workspace: h.proj, area: 'Hire', role: 'desk' });
+  h.hive({ dir: 'role', from: 'op', fromId: op.id, workspace: h.proj, area: 'aws-move', role: 'operator' });
+  h.hive({ dir: 'role', from: 'kl', fromId: kl.id, workspace: h.proj, area: 'runner', role: 'kit-lead' });
+  h.hive({ dir: 'role', from: 'bld', fromId: bld.id, workspace: h.proj, area: 'runner-kit', role: 'builder-a' });
+  h.start(); h.step(5 * H);
+  await old.gone(); await bld.gone(); h.step();
+  eq(h.row('old').status, 'asleep', 'the desk it handed on no longer keeps it up');
+  eq(h.row('bld').status, 'asleep', 'a builder role is not a lead role');
+  for (const s of [desk, op, kl]) assert.ok(s.alive(), s.id);
+  h.step(10 * H); await h.pause();
+  for (const s of [desk, op, kl]) assert.ok(s.alive(), s.id);
+});
+
 withHarness('auto-close: 0 hours turns it off', async h => {
   h.config.autoCloseHours = 0;
   const a = h.session('a');
@@ -2386,4 +2403,17 @@ withHarness('a fork you went back to: the original, written after the fork start
   h.advance(5 * 60e3); h.transcript('orig', conv(7, 8)); // you went on in the original
   await a.end(); h.step(); h.restart();
   eq(h.row('orig').status, 'offline'); eq(h.row('fork').status, 'idle'); eq(f.id, h.id('fork'));
+});
+
+withHarness('auto-close: a lead resumed under a new id keeps its role\'s protection until it takes the role again', async h => {
+  const old = h.session('desk-a', { regName: 'desk-87', transcript: conv(1, 2, 3, 4) });
+  h.hive({ dir: 'role', from: 'desk-87', fromId: old.id, workspace: h.proj, area: 'hire', role: 'desk' });
+  h.start();
+  await downWithTheMachine(h, old);
+  h.advance(60e3);
+  const b = h.session('desk-b', { regName: 'desk-87', transcript: [...conv(1, 2, 3, 4), ...conv(5, 6)] });
+  const other = h.session('other', { transcript: conv(21, 22) });
+  h.step(); eq(h.row('desk-a'), undefined, 'carried on');
+  h.step(5 * H); await other.gone(); h.step();
+  assert.ok(b.alive(), 'the resumed desk is not stopped'); eq(h.row('other').status, 'asleep');
 });
