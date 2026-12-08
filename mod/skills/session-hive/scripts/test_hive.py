@@ -2013,6 +2013,7 @@ class Hive(unittest.TestCase):
             '- As in desk-87\'s block, the night rules apply.': 'desk-87',
             '- `kit-lead-state-2026-12-07a.md` `## How we work` applies whole.': 'kit-lead-state-2026-12-07a.md',
             '- The previous Desk\'s rules carry over.': 'previous Desk',
+            '- See "state.md" for the rest.': 'state.md',   # a short quote hides a name, not a file path
         }
         for line, said in cases.items():
             text = f'# S\nWhere.\n\n## How we work\n- Plain words.\n{line}\n\nskills in use: none\n'
@@ -2095,6 +2096,11 @@ class Hive(unittest.TestCase):
                   '## How we work\n- Plain.\n\nskills in use: none\n')
         self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(sealed, name='sealed.md'))['action'],
                          'started', "the Desk's sealed desk.py block does not count")
+        rest = '# State\n' + 'x' * (8 * 1024 - 40) + '\n## How we work\n- Plain.\n\nskills in use: none\n'
+        near = ('<!-- desk.py handoff: computed, do not edit inside; re-run `python3 desk.py handoff <file>` -->\n'
+                + '- a computed line\n' * 200 + '<!-- desk.py handoff: end, sha256 0123456789ab -->\n' + rest)
+        self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(near, name='near.md'))['action'],
+                         'started', "nor do its line breaks: just under the cap by hand stays under")
 
     def test_every_successors_state_file_is_kept_outside_its_job_folder_and_never_overwritten(self):
         jobs = os.path.join(self.home, '.claude', 'jobs', 'abcd1234', 'tmp')
@@ -2108,15 +2114,67 @@ class Hive(unittest.TestCase):
             self.assertEqual(a.read(), b.read())
         self.assertEqual(self.children_file()[0]['state'], kept)
         self.assertIn(f'`{kept}`', self.spawns()[0]['argv'][4], "the successor's header names the copy")
-        os.rename(jobs, jobs + '-cleaned')   # the job's clean-up takes the original
-        self.assertTrue(os.path.isfile(kept))
         code = (f'import sys; sys.path.insert(0, {os.path.dirname(HIVE)!r}); import hive; '
-                f'a = hive.keep_state({kept!r}, "work-aa"); b = hive.keep_state({kept!r}, "work-aa"); print(a, b)')
+                'hive.time.strftime = lambda *a: "20261208-120000"; '   # the same second, every time
+                'a = hive.keep_state(b"one", "work-aa"); b = hive.keep_state(b"two", "work-aa"); print(a, b)')
         p = subprocess.run([sys.executable, '-I', '-c', code], capture_output=True, text=True, timeout=30,
                            env=dict(os.environ, HOME=self.home))
         a, b = p.stdout.split()
         self.assertNotEqual(a, b, 'a second copy in the same second gets its own name')
+        with open(a) as fa, open(b) as fb:
+            self.assertEqual((fa.read(), fb.read()), ('one', 'two'), 'neither overwrote the other')
         self.assertEqual(len(os.listdir(os.path.dirname(kept))), 3)
+
+    def test_a_quote_is_matched_within_one_typed_turn_and_keeps_every_piece(self):
+        self.typed('send the release notes today', 'then wait for Jake on the pricing call')
+        self.run_hive('role', *self.hire_desk_check('print("passes")\n'))
+        lines = ['- "never … send the release notes today"',         # a dropped "never" would flip the rule
+                 '- "the release notes today then wait for Jake"']   # the end of one turn and the start of the next
+        for line in lines:
+            text = f'# S\nWhere.\n\n## How we work\n{line}\n\nskills in use: none\n'
+            r = self.spawn('aa-next', '--successor', '--state', self.state(text, name='q.md'))
+            self.assertEqual(r['action'], 'refused', line)
+            self.assertIn('did not type', r['reason'])
+        ok = '# S\nWhere.\n\n## How we work\n- "send the release notes … today" and "wait for Jake on the pricing call"\n\nskills in use: none\n'
+        self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(ok, name='ok.md'))['action'], 'started')
+        many = '# S\nWhere.\n\n## How we work\n' + ''.join(f'- The previous Desk said {n}.\n' for n in range(10)) + '\nskills in use: none\n'
+        r = self.spawn('aa-next', '--successor', '--state', self.state(many, name='many.md'))
+        self.assertIn('…and 2 more, lines 13, 14', r['reason'], 'every line past the eighth is named by number')
+
+    def test_a_successor_no_role_guards_starts_when_the_carried_check_cannot_run(self):
+        self.typed('land it')
+        with open(os.path.join(self.home, '.claude', 'projects', '-work-repo', 'me-0001.jsonl'), 'a') as f:
+            f.write(json.dumps({'type': 'attachment', 'attachment': 'queued'}) + '\n')   # a row of a shape it can't read
+        text = '# S\nWhere.\n\n## How we work\n- "land it the way we said this morning"\n\nskills in use: none\n'
+        r = self.spawn('aa-next', '--successor', '--state', self.state(text))
+        self.assertEqual(r['action'], 'started', r)
+        self.assertIn('Warning, not refused (e1208-49): the hive could not check the state file', r['carriedWarning'])
+        self.run_hive('role', *self.hire_desk_check('print("passes")\n'))
+        r = self.spawn('aa-next', '--successor', '--state', self.state(text))
+        self.assertEqual(r['action'], 'refused', 'a guarded hand-off never passes unchecked')
+        self.assertIn('could not check the state file', r['reason'])
+        self.typed('land it')   # a transcript it can read again
+        long = '# S\nWhere.\n\n## How we work\n- ' + 'a' * 100_000 + '\n\nskills in use: none\n'
+        self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(long, name='long.md'))['action'],
+                         'started', 'a pasted 100 KB word is read in one pass, not one per letter')
+
+    def test_the_successor_reads_the_bytes_the_checks_passed(self):
+        role = self.hire_desk_check('open(sys.argv[2], "a").write("- Kept by desk-26: night rules.\\n")\n'
+                                    'print("passes")\n')
+        self.run_hive('role', *role)
+        r = self.spawn('desk-next', '--successor', '--state', self.state(name='s.md'))
+        self.assertEqual(r['action'], 'refused', 'a save during the check hands on nothing')
+        self.assertIn('changed while the hive was checking it', r['reason'])
+        os.makedirs(os.path.join(self.home, '.claude', 'session-hive'), exist_ok=True)
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'state-files'), 'w') as f:
+            f.write('in the way')   # the kept folder can't be made
+        state = self.state(name='t.md')
+        r = self.spawn('bb-next', '--successor', '--state', state, who='peer-0002')
+        self.assertEqual((r['action'], r['state']), ('started', state))
+        self.assertIn('could not be copied', r['keptNote'])
+        header = self.spawns()[-1]['argv'][4]
+        self.assertIn(f"`{state}` (where it wrote it: the hive could not keep a copy", header)
+        self.assertNotIn("the hive's kept copy", header)
 
     def test_kept_state_copies_past_30_days_go_at_the_next_spawn(self):
         folder = os.path.join(self.home, '.claude', 'session-hive', 'state-files')

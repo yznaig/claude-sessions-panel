@@ -47,9 +47,17 @@ Checked against the real machine (read-only replay of the 76 successor `spawn` r
 - Lines by reason: Desk 247 quotes and 6 names; kit lead 11 pointers (the "`kit-lead-state-…md` binds you whole" line) and 3 names; builders 11 quotes, 17 names and 5 pointers; others 172 quotes and 4 names.
 - By distinct file, 9 of 59 are over 8 KB (aws-move `state.md` at 63.9 KB the largest). aws-move `state.md` is a living file, so it was read as it is today.
 - 52 quotes matched the session's own typed turns and passed.
-- Every new test fails without its change. 276 hive tests (270 before), 192 panel tests, unchanged.
+- Every new test fails without its change. 287 hive tests (278 before), 192 panel tests, unchanged.
 
-Not yet blind-reviewed.
+Blind review fixes (round 1, a Claude reader and Codex, staging `C:\HQ\review\20261208-hive-statefile`):
+- **The spawn can't crash on the check.** A transcript row of a shape it can't read raised inside the spawn, before any successor started (a malformed row and an unwritable log were both checked). Now a check that can't run refuses a guarded hand-off and warns any other, naming the error; a `carried` record that can't be written is skipped.
+- **The bytes checked are the bytes kept.** The cap, the carried check and the kept copy each read the file separately, so a save in between could hand on text no check saw. `state_file` now reads it once: the carried check reads those bytes and the kept copy is them. After a workspace check (the Desk's `desk.py`), which reads the file itself, a file that changed refuses with "spawn again".
+- **A failed copy leaves nothing and says so.** A copy that fails partway is removed, and the successor's header says it reads the file where it was written rather than calling it a kept copy.
+- **One pass over a long word.** The state-file pointer pattern was quadratic on a long word (20 KB took 3.3 s, 80 KB 60 s, in an uncapped How-we-work block); it now reads the line's words once (`state_pointer`), and a session-name match looks at six parts at most.
+- **Quotes.** A quote matches within one typed turn, not across two, and an ellipsis keeps every piece in order, so `"never … send the release notes today"` no longer passes on "send the release notes today" alone. A short quote hides a session name but no longer a file path or carrying words.
+- **Smaller.** The kit lead's check is strict whenever the session holds that role, even with the Desk role taken later. The sealed block's line breaks no longer count toward the cap. Past eight carried lines, the rest are named by line number. `reread` reads the transcript once. The unused `carried_refusal` is gone.
+
+Left as they are (suggestions, not defects): a `carried` record is per spawn attempt, so the 12-10 check-back counts attempts (one per state file gives hand-offs); a kept copy is known by its name's shape in the hive's own folder, not by a record of its own; single-quoted spans, `>` quote lines and question-box answers are not read as the user's words; any `.md` whose name holds "state" is a pointer (`state-file-retro-…md` included); a `# How we work` heading counts every deeper section below it as the block, and the sealed block is honored by its markers for any session.
 
 ## session-trail 0.27.1 (companion mod) — 2026-12-08
 **A closed crew session's mail goes to its successor, and the hive's own prompts aren't the user typing** (decision e1208-24, first real run). At 12:12 runner-builder-a267i handed off to runner-builder-a267j, and a267j's turn end closed it at 12:14, as meant. At 12:22 kit-lead-78 wrote to a267i: the hive took the closed session for one Claude Code had retired and woke it as a new copy, which relayed the note to a267j, sent kit-lead-78 a Thread moved, and sat there live again. Its wake prompt is stamped `human` in the transcript like a typed turn, so a267j's close worker read it as the user typing to it and stamped it never to be closed.

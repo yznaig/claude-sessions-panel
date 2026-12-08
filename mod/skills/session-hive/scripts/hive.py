@@ -148,9 +148,9 @@ HANDOFF_CHECKS = {           # (workspace, area, role): the check a holder's suc
     # The kit lead's is the hive's own (HIVE_CHECK): its How-we-work lines may not carry another session's rules
     # ("Kept by kit-lead-N", "binds you", an older state file), as the Desk's `pointer` check refuses (e1208-42);
     # strict, so a quote it cannot match against the lead's own typed turns refuses rather than passes.
-    (os.path.expanduser('~/hire'), 'runner', 'kit-lead'): ('hive', 'carried-strict'),
+    (os.path.expanduser('~/hire'), 'runner', 'kit-lead'): ('hive',),   # HIVE_CHECK: always strict
 }
-HIVE_CHECK = 'hive'          # a HANDOFF_CHECKS entry run inside hive.py (carried_refusal), not a workspace script
+HIVE_CHECK = 'hive'          # a HANDOFF_CHECKS entry run inside hive.py (carried_at_spawn), not a workspace script
 STATE_CAP_BYTES = 8 * 1024   # hand-written text a state file may hold outside its How-we-work block and the Desk's
                              # sealed desk.py block (e1208-43): state-file-retro's own default, loosen it if it pinches
 STATE_KEPT = os.path.join(HIVE, 'state-files')   # every successor's state file, copied at spawn (e1208-45)
@@ -159,7 +159,6 @@ QUOTE_WORDS = 5              # a quote this long in a How-we-work line must be t
 QUOTED = re.compile(r'"[^"\n]+"|“[^”\n]+”')
 RULE_HOME = re.compile(r'standing\.md|session-rules\.md|crew-rules\.md|SKILL\.md|\.claude/skills/|CLAUDE\.md|kernel\.md'
                        r'|max-lanes-brief\.md|GLOSSARY\.md|decide --standing', re.I)   # a line naming a rule's one home
-OLD_STATE = re.compile(r'[\w./~…-]*(?:state|hand-?offs?)[\w.…-]*\.md\b|\bhandoffs/[\w.-]+', re.I)   # a state file path
 CARRY_WORDS = re.compile(r"\bbinds?\s+(?:you|whole)\b|\bcarried\s+(?:over|forward|from)\b|\bpredecessor\b"
                          r"|\b(?:previous|prior|earlier|older|former)\s+(?:session|desk|(?:kit\s+)?lead|hand-?off"
                          r"|state\s+file|block)\b", re.I)
@@ -1494,32 +1493,35 @@ STATE_FRESH_SECONDS = 3600   # a successor's state file is written just before t
 
 
 def state_file(path):
-    """The state file a successor starts from: (its absolute path, None) or (None, why it won't do). It must be
-    there, fresh, and hold a `## How we work` block (the method rules the user set, which compaction drops) and a
-    `skills in use` line, and the rest stays under STATE_CAP_BYTES (e1208-43). Whether its How-we-work block carries
-    another session's rules is carried_check's, at the spawn."""
+    """The state file a successor starts from: (its absolute path, None, the bytes checked) or (None, why it won't do,
+    None). It must be there, fresh, and hold a `## How we work` block (the method rules the user set, which
+    compaction drops) and a `skills in use` line, and the rest stays under STATE_CAP_BYTES (e1208-43). The bytes
+    returned are the ones checked: the carried check reads them and the kept copy is them (e1208-45), so a later
+    save can't slip past. Whether its How-we-work block carries another session's rules is carried_at_spawn's."""
     if not path:
-        return None, ('a successor starts from ' + STATE_ASK + '; commit, write it, then pass it with --state FILE')
+        return None, ('a successor starts from ' + STATE_ASK + '; commit, write it, then pass it with --state FILE'), None
     path = os.path.abspath(os.path.expanduser(path))
     try:
-        with open(path, encoding='utf-8', errors='replace') as f:
-            text = f.read()
+        with open(path, 'rb') as f:
+            data = f.read()
         age = time.time() - os.path.getmtime(path)
     except OSError:
-        return None, f'no state file at {path}: write it first, then spawn the successor'
+        return None, f'no state file at {path}: write it first, then spawn the successor', None
+    text = data.decode('utf-8', errors='replace')
     if not text.strip():
-        return None, f'the state file {path} is empty: write where things stand and what is next first'
-    if not HOW_WE_WORK.search(text):
-        return None, (f'the state file {path} has no `## How we work` block: quote each method rule the user set in '
-                      'this session word for word, exceptions included (or say there were none), then spawn again')
-    if not SKILLS_IN_USE.search(text):
-        return None, (f'the state file {path} has no `skills in use: …` line: name the skills whose steps this session is '
-                      'partway through, or write `skills in use: none`, so the successor reloads them; then spawn again')
-    if age > STATE_FRESH_SECONDS:
-        return None, (f'the state file {path} was last written {round(age / 60)} minutes ago: bring it up to date '
-                      'first, then spawn again')
-    why = size_refusal(path, text)
-    return (None, why) if why else (path, None)
+        why = f'the state file {path} is empty: write where things stand and what is next first'
+    elif not HOW_WE_WORK.search(text):
+        why = (f'the state file {path} has no `## How we work` block: quote each method rule the user set in '
+               'this session word for word, exceptions included (or say there were none), then spawn again')
+    elif not SKILLS_IN_USE.search(text):
+        why = (f'the state file {path} has no `skills in use: …` line: name the skills whose steps this session is '
+               'partway through, or write `skills in use: none`, so the successor reloads them; then spawn again')
+    elif age > STATE_FRESH_SECONDS:
+        why = (f'the state file {path} was last written {round(age / 60)} minutes ago: bring it up to date '
+               'first, then spawn again')
+    else:
+        why = size_refusal(path, text)
+    return (None, why, None) if why else (path, None, data)
 
 
 def how_we_work_lines(text, headings=False):
@@ -1542,16 +1544,21 @@ def how_we_work_lines(text, headings=False):
     return out
 
 
-def unsealed(text):
-    """The text with the Desk's sealed `desk.py handoff` block blanked (its lines kept, so line numbers hold)."""
-    return SEALED_BLOCK.sub(lambda m: '\n' * m.group(0).count('\n'), text)
+def unsealed(text, mark=''):
+    """The text with the Desk's sealed `desk.py handoff` block blanked (its lines kept, so line numbers hold), each of
+    its lines `mark` alone."""
+    return SEALED_BLOCK.sub(lambda m: (mark + '\n') * m.group(0).count('\n') + mark, text)
+
+
+SEALED_LINE = '\x00sealed\x00'   # a sealed block's line, as hand_written blanks it: counted by nothing
 
 
 def hand_written(text):
     """The state file's text less its How-we-work sections and the Desk's sealed `desk.py handoff` block (computed,
-    not written by hand): what STATE_CAP_BYTES caps."""
+    not written by hand, its line breaks too): what STATE_CAP_BYTES caps."""
     how = {n for n, _ in how_we_work_lines(text, headings=True)}
-    return '\n'.join(ln for n, ln in enumerate(unsealed(text).splitlines(), 1) if n not in how)
+    return '\n'.join(ln for n, ln in enumerate(unsealed(text, SEALED_LINE).splitlines(), 1)
+                     if n not in how and ln != SEALED_LINE)
 
 
 def size_refusal(path, text):
@@ -1600,7 +1607,7 @@ def named_session(line, own, known):
     own = (own or '').lower()
     for m in re.finditer(r'(?<![\w/.])[A-Za-z][\w-]*\d[\w-]*', line):
         parts = m.group(0).lower().split('-')
-        for end in range(len(parts), 1, -1):
+        for end in range(min(len(parts), 6), 1, -1):   # a session name is a few parts; a long word stays linear
             cand = '-'.join(parts[:end])
             if cand == own:
                 break
@@ -1614,12 +1621,13 @@ def plain_words(text):
     return re.sub(r'[^a-z0-9]+', ' ', (text or '').lower().replace('’', "'").replace("'", '')).strip()
 
 
-def typed_turns(path):
+def typed_turns(path, rows=None):
     """(the opening brief a spawn gave the session or None, [(timestamp, text)] of the user's own typed turns, queued
-    ones included) from a transcript."""
+    ones included, how many turns the hive wrote) from a transcript, or from its `rows` already read."""
     turns = []
-    for r in transcript_rows(os.path.expanduser(path)):
-        if r.get('type') == 'user' and (r.get('origin') or {}).get('kind') == 'human':
+    for r in (transcript_rows(os.path.expanduser(path)) if rows is None else rows):
+        origin = r.get('origin')
+        if r.get('type') == 'user' and isinstance(origin, dict) and origin.get('kind') == 'human':
             t = human_text(r)
         else:
             t = queued_text(r)
@@ -1631,34 +1639,64 @@ def typed_turns(path):
     return brief, typed, len(rest) - len(typed)
 
 
+def state_pointer(line):
+    """The first path to a state or hand-off file in a line (a `.md` whose last part names a state or hand-off, or
+    anything under `handoffs/`), or None. One pass over the line's words, so a long pasted word can't stall a spawn."""
+    for tok in re.findall(r'[^\s`*"“”()\[\]<>,;:|]+', line):
+        tok = tok.rstrip('.!?\'')
+        last = tok.rsplit('/', 1)[-1]
+        if ((last.lower().endswith('.md') and re.search(r'state|hand-?offs?', last, re.I))
+                or re.search(r'(?:^|/)handoffs/[\w.-]', tok)):
+            return tok
+    return None
+
+
+def typed_has(typed, quote):
+    """Whether a quote is the user's words: its pieces (split at an ellipsis, each kept, however short) appear in
+    order within one of the session's typed turns (`typed`, each turn's plain words), never across two."""
+    pieces = [p for p in (plain_words(x) for x in re.split(r'…|\.\.\.', quote)) if p]
+    for turn in typed:
+        at, turn = 0, f' {turn} '
+        for p in pieces:
+            at = turn.find(f' {p} ', at)
+            if at < 0:
+                break
+            at += len(p) + 1
+        else:
+            return True
+    return False
+
+
 def carried_lines(text, own=None, typed=None, known=None):
     """[(line number, line, why)] of the How-we-work lines that carry another session's rules (e1208-32, e1208-42):
     a path to a state or hand-off file, a session other than `own` named outside quoted words ("Kept by
     kit-lead-26", "Aaron in desk-84", "as in desk-87's"), the words of carrying ("binds you", "carried from", "the
     previous Desk"), or a quote of QUOTE_WORDS or more words that is not in `typed`, this session's own typed turns
-    (plain words, joined). With `typed` None (no transcript to read) quotes pass unread, each line that has one
-    named as unverified (why starts 'unverified'). A line naming a rule's one home (standing.md, a skill, crew-rules.md)
-    may name a session; it may not point at a state file."""
+    (each turn's plain words; typed_has). With `typed` None (no transcript to read) quotes pass unread, each line that
+    has one named as unverified (why starts 'unverified'). A line naming a rule's one home (standing.md, a skill,
+    crew-rules.md) may name a session; it may not quote words not typed here, point at a state file or carry. A
+    short quote hides a session name but not a file path or carrying words."""
     known = known or session_names()
+    if isinstance(typed, str):
+        typed = [typed]
     out = []
     for n, ln in how_we_work_lines(text):
         if not ln.strip() or SKILLS_IN_USE.match(ln):
             continue
-        why, unverified, said = None, False, ln
+        why, unverified, said, said_long = None, False, ln, ln
         for q in QUOTED.findall(ln):
-            words = plain_words(q)
-            if len(words.split()) >= QUOTE_WORDS:
-                parts = [p for p in (plain_words(x) for x in re.split(r'…|\.\.\.', q)) if len(p.split()) >= 2]
+            if len(plain_words(q).split()) >= QUOTE_WORDS:
                 if typed is None:
                     unverified = True
-                elif not all(f' {p} ' in f' {typed} ' for p in parts or [words]):
+                elif not typed_has(typed, q):
                     why = f'it quotes words the user did not type in this session: {short(q, 70)}'
                     break
+                said_long = said_long.replace(q, ' QUOTE ', 1)
             said = said.replace(q, ' QUOTE ', 1)
         if not why:
-            path = next((m.group(0) for m in OLD_STATE.finditer(said) if m.group(0).strip('`*')), None)
+            path = state_pointer(said_long)
             who = None if RULE_HOME.search(said) else named_session(said, own, known)
-            carry = CARRY_WORDS.search(said)
+            carry = CARRY_WORDS.search(said_long)
             why = (f'it points at a state or hand-off file ({path}), which goes when its job is cleaned up' if path
                    else f'it names another session ({who}): its rules are that session\'s, not this one\'s' if who
                    else f'it carries rules forward ("{carry.group(0)}")' if carry
@@ -1674,7 +1712,7 @@ def carried_check(text, own, transcript, strict=False):
     are left out, unless `strict` (the kit lead's HANDOFF_CHECKS check, which never passes silently)."""
     typed = None
     if transcript and os.path.isfile(os.path.expanduser(transcript)):
-        typed = ' '.join(plain_words(t) for _, t in typed_turns(transcript)[1])
+        typed = [plain_words(t) for _, t in typed_turns(transcript)[1]]
     return [x for x in carried_lines(text, own, typed) if strict or not x[2].startswith('unverified')]
 
 
@@ -1688,7 +1726,7 @@ def carried_text(path, bad, refused=True):
     """What a session is told about the carried lines `bad` of its state file: a refusal, or (e1208-49) the same
     words as a warning for a successor no HANDOFF_CHECKS role guards."""
     shown = '\n'.join(f'- line {n}: {short(ln, 110)}: {why}' for n, ln, why in bad[:8])
-    more = f'\n…and {len(bad) - 8} more' if len(bad) > 8 else ''
+    more = (f'\n…and {len(bad) - 8} more, lines ' + ', '.join(str(n) for n, *_ in bad[8:])) if len(bad) > 8 else ''
     return (('' if refused else 'Warning, not refused (e1208-49): ') +
             f'the state file {path} has How-we-work lines that carry rules from outside this session (e1208-32): the '
             'block quotes only method rules the user typed in this session, word for word. A rule that must outlast '
@@ -1696,12 +1734,6 @@ def carried_text(path, bad, refused=True):
             'that owns it), not into the hand-off; a rule your predecessor quoted bound you, but it is not yours to '
             'carry on. ' + ('Remove or re-home these lines, then spawn again' if refused else
                             'Re-home these lines before your successor hands off in turn') + f':\n{shown}{more}')
-
-
-def carried_refusal(path, text, own, transcript, strict=False):
-    """Why a state file's How-we-work block won't do (carried_check), or None."""
-    bad = carried_check(text, own, transcript, strict)
-    return carried_text(path, bad) if bad else None
 
 
 STATE_KEPT_DAYS = 30         # a kept copy older than this goes at the next spawn (my default; loosen it)
@@ -1724,11 +1756,10 @@ def retire_kept(now=None):
             continue
 
 
-def keep_state(path, name):
-    """Copy a successor's state file into STATE_KEPT, outside any job folder (e1208-45): <yyyymmdd-hhmmss>-<name>.md,
-    never over an earlier copy; copies past STATE_KEPT_DAYS go first. Returns the copy's path; raises OSError when it
-    can't be written."""
-    import shutil
+def keep_state(data, name):
+    """Keep a successor's state file, the bytes the hive checked, in STATE_KEPT, outside any job folder (e1208-45):
+    <yyyymmdd-hhmmss>-<name>.md, never over an earlier copy; copies past STATE_KEPT_DAYS go first. Returns the copy's
+    path; raises OSError when it can't be written, and then leaves no partial copy behind."""
     os.makedirs(STATE_KEPT, exist_ok=True)
     retire_kept()
     base = time.strftime('%Y%m%d-%H%M%S') + '-' + (re.sub(r'[^A-Za-z0-9._-]+', '-', name or 'session').strip('-') or 'session')
@@ -1738,39 +1769,65 @@ def keep_state(path, name):
             fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
         except FileExistsError:
             continue
-        with os.fdopen(fd, 'wb') as out, open(path, 'rb') as src:
-            shutil.copyfileobj(src, out)
+        try:
+            with os.fdopen(fd, 'wb') as out:
+                out.write(data)
+        except OSError:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+            raise
         return dest
     raise OSError(f'no free name for {base}.md in {STATE_KEPT}')
 
 
-def carried_at_spawn(me, state):
+def carried_at_spawn(me, state, text):
     """(why the successor of `me` may not start, or None; a warning to pass on, or None) for the How-we-work lines
-    of its `state` file that carry another session's rules (e1208-32). A holder of a HANDOFF_CHECKS role is refused
-    (strict, so an unverifiable quote refuses too, for a hive-internal entry: the kit lead's, e1208-42); every other
-    successor starts, warned in the same words (e1208-49). Either way one `carried` record goes to the log, with the
-    counts by reason, which the 12-10 check-back (e1208-43) reads."""
-    guard = next(((r, role_key(r, HANDOFF_CHECKS)) for r in roles_of(me.get('sessionId'))
-                  if role_key(r, HANDOFF_CHECKS)), None)
-    strict = bool(guard) and HANDOFF_CHECKS[guard[1]][0] == HIVE_CHECK
+    of its `state` file (`text`, as state_file read it) that carry another session's rules (e1208-32). A holder of a
+    HANDOFF_CHECKS role is refused (strict, so an unverifiable quote refuses too, when any role it holds has a
+    hive-internal entry: the kit lead's, e1208-42); every other successor starts, warned in the same words
+    (e1208-49). Either way one `carried` record goes to the log, with the counts by reason, which the 12-10
+    check-back (e1208-43) reads. A check that fails (a transcript or a record it can't read) refuses the guarded
+    and warns everyone else, naming the error; a log it can't write is said, never a reason not to start."""
+    guard = None
     try:
-        with open(state, encoding='utf-8', errors='replace') as f:
-            text = f.read()
-    except OSError as e:
-        return f'the state file {state} could not be read ({e}). Not started', None
-    bad = carried_check(text, me.get('name'), transcript_of(me.get('sessionId') or ''), strict)
+        guards = [(r, role_key(r, HANDOFF_CHECKS)) for r in roles_of(me.get('sessionId')) if role_key(r, HANDOFF_CHECKS)]
+        guard = guards[0] if guards else None
+        strict = any(HANDOFF_CHECKS[k][0] == HIVE_CHECK for _, k in guards)
+        bad = carried_check(text, me.get('name'), transcript_of(me.get('sessionId') or ''), strict)
+    except Exception as e:   # noqa: BLE001 (a check that can't run never blocks a successor no role guards)
+        what = f'the hive could not check the state file {state} for carried rules ({type(e).__name__}: {e})'
+        if guard:
+            return f"the {guard[1][2]} role for {guard[1][1]}'s hand-off check refused it: {what}. Not started", None
+        return None, f'Warning, not refused (e1208-49): {what}'
     counts = {}
     for *_, why in bad:
         counts[carried_kind(why)] = counts.get(carried_kind(why), 0) + 1
-    append(LOG, {'at': time.time(), 'dir': 'carried', 'from': me.get('name'), 'fromId': me.get('sessionId'),
-                 'workspace': os.path.abspath(me.get('cwd') or os.getcwd()),
-                 'role': f"{guard[1][2]} for {guard[1][1]}" if guard else 'none', 'counts': counts, 'state': state,
-                 'outcome': ('refused' if guard else 'warned') if bad else 'clean'})
+    try:
+        append(LOG, {'at': time.time(), 'dir': 'carried', 'from': me.get('name'), 'fromId': me.get('sessionId'),
+                     'workspace': os.path.abspath(me.get('cwd') or os.getcwd()),
+                     'role': f"{guard[1][2]} for {guard[1][1]}" if guard else 'none', 'counts': counts,
+                     'state': state, 'outcome': ('refused' if guard else 'warned') if bad else 'clean'})
+    except OSError:
+        pass   # the count is the check-back's, not the spawn's
     if not bad:
         return None, None
     if guard:
         return f"the {guard[1][2]} role for {guard[1][1]}'s hand-off check refused it: " + carried_text(state, bad), None
     return None, carried_text(state, bad, refused=False)
+
+
+def changed_since(path, data):
+    """Why the state file at `path` no longer holds the bytes `data` the hive checked, or None: a workspace's check
+    reads the file itself, and a save in between would hand on text no check saw."""
+    try:
+        with open(path, 'rb') as f:
+            now = f.read()
+    except OSError as e:
+        return f'the state file {path} could not be read again after its check ({e}): spawn again'
+    return None if now == data else (f'the state file {path} changed while the hive was checking it: spawn again, '
+                                      'once nothing else is writing it')
 
 
 def handoff_refusal(held, state):
@@ -1863,13 +1920,16 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
     kind = None if successor else kind
     if not successor and kind not in KINDS:
         return {'action': 'refused', 'reason': 'name the kind: --kind errand or --kind sit-down', 'test': list(VERB_TEST)}
-    checked, carried_warning = None, None   # what a passing hand-off check said; carried lines let through
+    checked, carried_warning, snapshot = None, None, None   # what a passing hand-off check said; carried lines let through
     if successor:
-        state, why = state_file(state)
+        state, why, snapshot = state_file(state)
         if not why:
-            why, carried_warning = carried_at_spawn(me, state)
+            why, carried_warning = carried_at_spawn(me, state, snapshot.decode('utf-8', errors='replace'))
         if not why:
             why, checked = handoff_refusal(roles_of(me.get('sessionId')), state)
+        if not why and any(role_key(r, HANDOFF_CHECKS) and HANDOFF_CHECKS[role_key(r, HANDOFF_CHECKS)][0] != HIVE_CHECK
+                           for r in roles_of(me.get('sessionId'))):
+            why = changed_since(state, snapshot)   # a workspace check read the file itself: the same bytes, or not started
         if why:
             return {'action': 'refused', 'reason': why}
     import fcntl
@@ -1908,10 +1968,13 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         written, kept_note = state, None
         if successor:   # the successor reads a kept copy, outside any job folder a clean-up may take (e1208-45)
             try:
-                state = keep_state(written, my_name)
+                state = keep_state(snapshot, my_name)
             except OSError as e:
                 kept_note = f'the state file could not be copied into {STATE_KEPT} ({e}), so the successor reads {written}'
-        read_state = (f"Read {my_name}'s state file first: `{state}` (the hive's kept copy of what {my_name} wrote). Its "
+        read_state = (f"Read {my_name}'s state file first: `{state}` ("
+                      + (f"the hive's kept copy of what {my_name} wrote" if state != written else
+                         "where it wrote it: the hive could not keep a copy, so read it before its job folder goes")
+                      + "). Its "
                       f"How-we-work block holds the method rules the user set in {my_name}; they bind you as they bound "
                       "it, but your own hand-off quotes only the rules the user types in your session (one that must "
                       "outlast you goes to its home: `decide --standing`, its skill or rules file). "
@@ -3421,7 +3484,7 @@ def cmd_reread(a):
               ": pass --transcript FILE (a successor's spawn record names its predecessor's)"), file=sys.stderr)
         return 1
     rows = transcript_rows(os.path.expanduser(path))
-    brief, typed, wrote = typed_turns(path)
+    brief, typed, wrote = typed_turns(path, rows)   # one read: the turns and the reports from the same rows
     out = [f"# The user's own turns in {os.path.basename(path)}: {len(typed)}"
            + (' (the opening brief a spawn gave it is left out)' if brief else '')
            + (f' ({wrote} prompt(s) the hive wrote, such as a wake, left out)' if wrote else '')]
