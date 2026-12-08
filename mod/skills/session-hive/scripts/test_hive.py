@@ -2663,6 +2663,51 @@ class Hive(unittest.TestCase):
         self.transcript('pred-0001', '/work/repo', [*self.MONITOR(time.time() + 1)])   # even with the turn gone
         self.assert_left_open('typed to once: never closed for the user', wait=2)
 
+    WAKE_ROW = staticmethod(lambda at: {'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': Hive.iso(at),
+                                        'message': {'content': '[session hive] Claude Code retired this session '
+                                                               '(kit-lead-1) after an hour at its prompt, and a message '
+                                                               'from kit-lead-9 woke it: you carry on.'}})
+
+    def test_the_hives_own_prompts_are_not_the_user_typing_and_a_typed_turn_still_is(self):
+        at = self.handed_off()
+        hive_rows = [self.WAKE_ROW(at + 60)] + [
+            {'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': self.iso(at + 70), 'message': {'content': t}}
+            for t in ('You are **kit-lead-1**, the successor that kit-lead-0 started to carry on its work.',
+                      '[keep going] the lock is free', '[new job] build the poses (e1107-40)',
+                      '<cross-session-message from="kit-lead-9">Question: x?</cross-session-message>',
+                      '<task-notification>\n<task-id>b1</task-id></task-notification>')]
+        self.transcript('pred-0001', '/work/repo', hive_rows)
+        p = self.run_hive('close', '--name', 'pred-0001', '--handed-off', ok=False, full=True)
+        self.assertNotIn('typed', p.stderr, 'a wake, a brief, a note: none is the user typing')
+        self.transcript('pred-0001', '/work/repo', hive_rows + [
+            {'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': self.iso(at + 90), 'message': {'content': 'hold on'}}])
+        p = self.run_hive('close', '--name', 'pred-0001', '--handed-off', ok=False, full=True)
+        self.assertIn('the user typed to it since the hand-off', p.stderr)
+
+    def test_a_session_woken_after_its_hand_off_is_still_closed(self):
+        at = self.handed_off()
+        self.transcript('pred-0001', '/work/repo', [self.WAKE_ROW(at + 60)])
+        self.crew_turn_end()
+        self.assertEqual(len(self.closed(wait=15)), 1)
+
+    def test_a_for_good_stamp_from_before_the_wake_fix_is_checked_again_once(self):
+        at = self.handed_off()
+        self.transcript('pred-0001', '/work/repo', [self.WAKE_ROW(at + 60)])
+        stamps = os.path.join(self.home, '.claude', 'session-hive', 'closing')
+        os.makedirs(stamps, exist_ok=True)
+        stamp = os.path.join(stamps, 'pred-0001')
+        with open(stamp, 'w') as f:   # as 0.27.0 wrote it from the wake's prompt
+            json.dump({'at': time.time() - 3600, 'for good': True, 'why': 'the user typed to it'}, f)
+        os.utime(stamp, (time.time() - 3600, time.time() - 3600))
+        self.crew_turn_end()
+        self.assertEqual(len(self.closed(wait=15)), 1)
+
+    def test_reread_leaves_out_the_prompt_a_wake_gave(self):
+        rows = self.digest_rows() + [self.WAKE_ROW(time.time())]
+        out = self.run_hive('reread', '--transcript', self.write_transcript('old-0000', rows))
+        self.assertNotIn('Claude Code retired this session', out)
+        self.assertIn('1 prompt(s) the hive wrote, such as a wake, left out', out)
+
     def test_a_crew_hand_off_with_a_real_command_still_running_is_not_marked_at_the_spawn(self):
         self.reregister('me-0001', name='runner-builder-a1')
         self.mine(*self.MONITOR(), *self.BG_BASH())
@@ -2975,6 +3020,64 @@ class Asleep(unittest.TestCase):
         self.assertEqual(json.loads(self.run_hive('redirect', '--to', 'desk-34', stdin='Question: x?')),
                          {'action': 'keep', 'asleep': True})
         self.assertEqual(json.loads(self.run_hive('redirect', '--to', 'work-bb', stdin='Question: x?')), {'action': 'keep'})
+
+    # --- a crew session the hive closed after its hand-off: its mail goes to its successor (0.27.1) ---
+
+    def closed_crew(self, name='runner-builder-a1', short='aaaa1111', to='runner-builder-a2', closed=True):
+        """A crew session that handed its work to `to` and that the hive then closed (the job retired, as 12-08's)."""
+        sid = self.job(name, short)
+        self.add_log({'at': time.time() - 3900, 'dir': 'done', 'from': name, 'fromId': sid, 'workspace': '/work/repo',
+                      'how': f'handed off to {to}', 'handoff': True, 'successorName': to})
+        if closed:
+            self.add_log({'at': time.time() - 3800, 'dir': 'closed', 'from': to, 'fromId': 'x', 'workspace': '/work/repo',
+                          'to': name, 'toId': sid, 'as': 'its successor (handed off)'})
+        return sid
+
+    def live(self, sid, name):
+        p = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.register(p.pid, sid, name, self.repo)
+
+    def redirect(self, to, text='kit-lead-78: lane A gains (12il)', self_id='me-0001'):
+        return json.loads(self.run_hive('redirect', '--to', to, stdin=text, self_id=self_id))
+
+    def test_a_message_to_a_crew_session_closed_after_its_hand_off_reaches_its_live_successor_and_wakes_nothing(self):
+        self.closed_crew()
+        self.live('succ-0002', 'runner-builder-a2')
+        v = self.redirect('runner-builder-a1')
+        self.assertEqual((v['action'], v['to']), ('redirect', 'runner-builder-a2'))
+        self.assertIn('sent to runner-builder-a1, which handed its work to runner-builder-a2 and was closed', v['text'])
+        self.assertTrue(v['text'].endswith('kit-lead-78: lane A gains (12il)'))
+        self.assertEqual(self.spawns(), [])
+        self.assertNotIn('woke', [r.get('dir') for r in self.log()])
+
+    def test_the_message_follows_the_hand_offs_to_the_newest_live_session(self):
+        self.closed_crew()
+        self.closed_crew('runner-builder-a2', 'bbbb2222', to='runner-builder-a3')
+        self.live('succ-0003', 'runner-builder-a3')
+        self.assertEqual(self.redirect('runner-builder-a1')['to'], 'runner-builder-a3')
+
+    def test_with_no_live_successor_the_message_waits_for_the_newest_and_wakes_nothing(self):
+        self.closed_crew()
+        succ = self.job('runner-builder-a2', 'bbbb2222')
+        self.assertEqual(self.redirect('runner-builder-a1'), {'action': 'keep', 'asleep': True})
+        v = self.wake('runner-builder-a1', 'kit-lead-78: lane A gains (12il)')
+        self.assertEqual(v['action'], 'hold')
+        self.assertIn('runner-builder-a2, who carries that work now, is not live', v['reason'])
+        self.assertEqual(self.spawns(), [], 'neither the closed session nor its successor is woken')
+        notes = self.run_hive('held', self_id=succ)
+        self.assertIn('lane A gains (12il)', notes)
+        self.assertIn('held for runner-builder-a1', notes)
+
+    def test_a_crew_session_never_closed_and_a_closed_non_crew_one_wake_as_before(self):
+        self.closed_crew(closed=False)
+        self.assertEqual(self.redirect('runner-builder-a1'), {'action': 'keep', 'asleep': True})
+        self.assertEqual(self.wake('runner-builder-a1')['action'], 'woke')
+        sid = self.job('desk-34', 'd8dd355a')
+        self.add_log({'at': time.time() - 3900, 'dir': 'done', 'from': 'desk-34', 'fromId': sid, 'how': 'debrief'})
+        self.add_log({'at': time.time() - 3800, 'dir': 'closed', 'from': 'work-aa', 'to': 'desk-34', 'toId': sid})
+        self.assertEqual(self.redirect('desk-34'), {'action': 'keep', 'asleep': True})
+        self.assertEqual(self.wake('desk-34')['action'], 'woke')
 
     def test_debrief_and_who_name_a_retired_parent_as_asleep(self):
         sid = self.job('desk-34', 'd8dd355a')

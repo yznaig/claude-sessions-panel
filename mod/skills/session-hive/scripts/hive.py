@@ -862,6 +862,9 @@ def cmd_wake(a):
     me = find_self(reg, a.self) or {}
     sender = me.get('name') or a.self or 'another session'
     named = name_of_socket(a.to, reg) or (None if a.to.startswith('uds:') else a.to)
+    crew = crew_route(named, reg) if named else None
+    if crew:
+        return hold_for_successor(named, crew[1], sender, text, reg)
     st = retired_named(named, reg) if named else None
     if not st:
         print(json.dumps({'action': 'none'}))
@@ -917,6 +920,26 @@ def cmd_wake(a):
     print(json.dumps({'action': 'hold', 'reason': f'{named} is asleep (Claude Code retired it after an hour at its '
                       f'prompt) and was not woken: {reason}. The message waits for it and reaches it when it is next '
                       'opened.'}))
+    return 0
+
+
+def hold_for_successor(named, chain, sender, text, reg):
+    """A message to a crew session the hive closed after it handed off, with no one down its chain live (crew_route):
+    never woken; it waits for the newest session in the chain and reaches it when that one is next opened or woken."""
+    newest = chain[-1]
+    sid = session_id_of(newest, reg)
+    if not sid:
+        print(json.dumps({'action': 'none'}))
+        return 0
+    now, flagged = time.time(), unrecorded_approval(text)
+    reason = f'asleep: {named} handed its work to {chain[0]} and was closed; {newest} carries it and is not live'
+    append(os.path.join(HELD, sid + '.ndjson'), {'at': now, 'from': sender, 'reason': reason, 'text': text,
+                                                 'forwardedFrom': named, **({'unrecorded': True} if flagged else {})})
+    append(LOG, {'at': now, 'dir': 'in', 'from': sender, 'to': newest, 'was': named, 'action': 'hold', 'reason': reason,
+                 'busy': False, 'away': away(), 'first': first_line(text)})
+    print(json.dumps({'action': 'hold', 'reason': f'{named} handed its work to {chain[0]} and the hive closed it, so it '
+                      f'was not woken. {newest}, who carries that work now, is not live: the message waits for it and '
+                      'reaches it when it is next opened or woken.'}))
     return 0
 
 
@@ -1278,13 +1301,28 @@ def cmd_turn_end(a):
 TRAIL = os.path.join(HOME, '.claude', 'session-trail')   # <session id>.json: the session-trail mod's shown/hidden
 
 
+HIVE_PROMPT = re.compile(r'\s*(?:\[session hive\b|\[keep going\]|\[new job\]|\[Subagent hand-back\]'
+                         r'|<cross-session-message\b|<agent-message\b|<task-notification>)')
+
+
+def hive_prompt(text):
+    """Whether a user turn's words are a prompt the hive or Claude Code wrote, not the user's typing: a wake's prompt,
+    a spawn's brief, a `[keep going]` or `[new job]` note, another session's or a subagent's message, a task
+    notification. Claude Code stamps the prompt a session is resumed with `human`, like a typed one (12-08: the
+    wake of a closed runner-builder-a267i read as the user typing to it, and kept it from closing for good)."""
+    return bool(text) and bool(HIVE_PROMPT.match(text) or BRIEF_OPENING.match(text))
+
+
+def typed_text(r):
+    """The words the user typed in a transcript row (a turn, or a prompt queued while one ran), else None."""
+    t = human_text(r) if r.get('type') == 'user' and (r.get('origin') or {}).get('kind') == 'human' else None
+    t = t or queued_text(r)
+    return t if t and not hive_prompt(t) else None
+
+
 def typed_since(rows, since):
     """Whether the user typed a turn (or a prompt queued while it ran) into this transcript after `since` (s)."""
-    for r in rows:
-        human = r.get('type') == 'user' and (r.get('origin') or {}).get('kind') == 'human' and human_text(r)
-        if (human or queued_text(r)) and when_ts(r.get('timestamp') or '') > since:
-            return True
-    return False
+    return any(typed_text(r) and when_ts(r.get('timestamp') or '') > since for r in rows)
 
 
 def on_screen(session_id):
@@ -1361,6 +1399,7 @@ def closable_handed_off(pred, since, rows=None):
 
 CLOSING = os.path.join(HIVE, 'closing')   # <session id>: when a successor last started closing it (once-guard)
 CLOSING_RETRY_SECONDS = 600
+TYPED_CHECK = 2   # the typed_since a "for good" stamp was written by: 2 leaves out the hive's own prompts (0.27.1)
 
 
 def closing_stamp(session_id):
@@ -1391,9 +1430,12 @@ def close_handed_off(me, reg, spawn=True):
         if time.time() - os.path.getmtime(stamp) < CLOSING_RETRY_SECONDS:
             return None
         with open(stamp) as f:
-            if json.load(f).get('for good'):   # the user typed to it after the hand-off: never closed for them
-                return None
-    except (OSError, ValueError, AttributeError):
+            kept = json.load(f)
+        # The user typed to it after the hand-off: never closed for them. A stamp from before the hive's own prompts
+        # stopped counting as typing (no `check`) is checked again once.
+        if kept.get('for good') and kept.get('check', 0) >= TYPED_CHECK:
+            return None
+    except (OSError, ValueError, AttributeError, TypeError):
         pass
     if closed_before(sid):
         return None
@@ -2476,7 +2518,8 @@ def cmd_close(a):
             if out.get('typed'):
                 os.makedirs(CLOSING, exist_ok=True)
                 with open(stamp, 'w') as f:
-                    f.write(json.dumps({'at': time.time(), 'for good': True, 'why': 'the user typed to it'}))
+                    f.write(json.dumps({'at': time.time(), 'for good': True, 'why': 'the user typed to it',
+                                        'check': TYPED_CHECK}))
             else:
                 os.remove(stamp)
         except OSError:
@@ -2851,6 +2894,58 @@ def replaced_by(name):
     return found
 
 
+def crew_route(name, reg):
+    """For a crew session the hive closed after its crew hand-off (a `closed` record for it after its hand-off mark,
+    e1208-24) and that nobody runs under its name now: (the newest live session down its chain of hand-offs, or
+    None; the chain's names, oldest first). Else None: a message to it goes as before. Mail to it belongs to the
+    session carrying its work: waking it (12-08: runner-builder-a267i, closed 12:14, woken 12:22 by kit-lead-78)
+    only has it relay the note and sit there live again."""
+    if not name or not crew_name(name) or any(r.get('name') == name for r in reg.values()):
+        return None
+    marks, closed = {}, {}
+    try:
+        with open(LOG, errors='replace') as f:
+            for l in f:
+                if '"handoff": true' not in l and '"dir": "closed"' not in l:
+                    continue
+                try:
+                    r = json.loads(l)
+                except ValueError:
+                    continue
+                at = r.get('at') if isinstance(r, dict) and isinstance(r.get('at'), (int, float)) else None
+                if at is None or isinstance(at, bool):
+                    continue
+                if r.get('dir') == 'done' and r.get('handoff') is True and r.get('from') and r.get('successorName'):
+                    if at >= marks.get(r['from'], {}).get('at', -1):
+                        marks[r['from']] = r
+                elif r.get('dir') == 'closed' and r.get('to'):
+                    closed[r['to']] = max(closed.get(r['to'], at), at)
+    except OSError:
+        return None
+    mark = marks.get(name)
+    if not mark or closed.get(name, -1) < mark['at']:
+        return None
+    live = {r.get('name'): r for r in reg.values() if r.get('name')}
+    chain, now, nxt = [], None, mark['successorName']
+    while nxt and nxt != name and nxt not in chain:
+        chain.append(nxt)
+        now = live.get(nxt) or now
+        nxt = (marks.get(nxt) or {}).get('successorName')
+    return now, chain
+
+
+def session_id_of(name, reg):
+    """The session id a name was last seen with: live, its newest background job, else the hive log."""
+    hit = next((r for r in reg.values() if r.get('name') == name and r.get('sessionId')), None)
+    if hit:
+        return hit['sessionId']
+    mine = [st for _, st in job_files() if st.get('name') == name and st.get('sessionId')]
+    if mine:
+        return max(mine, key=lambda st: (when_ts(st.get('createdAt') or ''), when_ts(st.get('updatedAt') or '')))['sessionId']
+    ids = [r for r in read_lines(LOG) if r.get('from') == name and isinstance(r.get('fromId'), str)]
+    return max(ids, key=lambda r: r.get('at', 0))['fromId'] if ids else None
+
+
 def cmd_redirect(a):
     """Prints one JSON line for a message about to be sent (text on stdin): {"action": "keep"} or
     {"action": "redirect", "to", "text", "name"} when `--to` is a session that handed its role on and the role's
@@ -2862,6 +2957,21 @@ def cmd_redirect(a):
     me = find_self(reg, a.self) or {}
     if not named or first_line(text, None).startswith(MOVED):
         print(json.dumps(keep))
+        return 0
+    crew = crew_route(named, reg)
+    if crew:
+        now, chain = crew
+        if now and now.get('sessionId') != me.get('sessionId'):
+            new_name = now.get('name') or now['sessionId'][:8]
+            note = (f"[session hive: this was sent to {named}, which handed its work to {chain[0]} and was closed; it "
+                    f"reached {new_name}, who carries that work now.]\n\n")
+            append(LOG, {'at': time.time(), 'dir': 'redirected', **stamp_of(me, a), 'to': new_name, 'was': named,
+                         'first': first_line(text)[:120]})
+            print(json.dumps({'action': 'redirect', 'to': new_name, 'name': new_name, 'text': note + text}))
+            return 0
+        # No one down the chain is live: the send hook asks `wake`, which holds it for the newest; never woken.
+        # (Its own successor writing to it: sent as addressed, so nothing wakes it.)
+        print(json.dumps({'action': 'keep', **({} if now else {'asleep': True})}))
         return 0
     hit = replaced_by(named)
     if not hit or hit[1].get('sessionId') == me.get('sessionId'):
@@ -3019,9 +3129,11 @@ def cmd_reread(a):
         if t:
             turns.append((r.get('timestamp') or '', t))
     brief = turns[0] if turns and BRIEF_OPENING.match(turns[0][1]) else None
-    typed = turns[1:] if brief else turns
+    typed = [t for t in (turns[1:] if brief else turns) if not hive_prompt(t[1])]
+    wrote = len(turns) - (1 if brief else 0) - len(typed)   # a wake's prompt, a note: the hive's words, not the user's
     out = [f"# The user's own turns in {os.path.basename(path)}: {len(typed)}"
-           + (' (the opening brief a spawn gave it is left out)' if brief else '')]
+           + (' (the opening brief a spawn gave it is left out)' if brief else '')
+           + (f' ({wrote} prompt(s) the hive wrote, such as a wake, left out)' if wrote else '')]
     for n, (ts, t) in enumerate(typed, 1):
         out.append(f"\n## Turn {n} ({ts[:16].replace('T', ' ')})\n{t}")
     reports = hand_backs(rows)
