@@ -1,5 +1,8 @@
 # Changelog
 
+## session-trail 0.28.1 (companion mod) — 2026-12-09
+**read-sessions fires on "did this land?"** (decision e1209-83). A 7-day count of the user's own prompts found 6 turns where read-sessions applied and did not load: "did this stuff already land?", "check if anything is already addressed", "look through [my sessions] and order them". Each time the session read the hive log by hand instead. The description now names that case, including the one where the hive log looks like enough (the clause Addy Osmani measured as what moves firing). Description only; no code change.
+
 ## session-trail 0.28.0 (companion mod) — 2026-12-08
 **Hand-off state files carry only this session's rules, stay under 8 KB, and are kept** (decisions e1208-32, e1208-42, e1208-43, e1208-45, scoped by e1208-49). state-file-retro (`~/hire/docs/pass-off/sessions/state-file-retro-2026-12-08.md`) measured the hand-offs from 11-08 to 12-08 and found that they pile up rather than lose things:
 - The Desk's How-we-work block grew from 1.8 KB to 6.5 KB: 33 quoted lines, the oldest from desk-47, of which 24 were spent or held elsewhere.

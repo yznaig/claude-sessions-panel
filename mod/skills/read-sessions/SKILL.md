@@ -1,6 +1,6 @@
 ---
 name: read-sessions
-description: Find and read the user's other Claude Code sessions to build a consolidated picture before the work at hand. Use when they point at their sessions as context — "the sessions in my panel", "my recent sessions on X", "all the sessions that touched X", "read that session", "catch up on the other sessions", "consolidate where everything stands" — or ask which session did something.
+description: Find and read the user's other Claude Code sessions to build a consolidated picture before the work at hand. Use when they point at their sessions as context — "the sessions in my panel", "my recent sessions on X", "all the sessions that touched X", "read that session", "catch up on the other sessions", "consolidate where everything stands" — or ask which session did something. Fire too when they ask whether something already landed or was picked up elsewhere ("did this already land?", "is any of this already addressed?"), or ask to order their open sessions, even when the hive log looks like enough.
 ---
 
 # Read sessions
