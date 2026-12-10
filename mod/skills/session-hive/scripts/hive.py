@@ -157,6 +157,13 @@ STATE_KEPT = os.path.join(HIVE, 'state-files')   # every successor's state file,
 SEALED_BLOCK = re.compile(r'<!-- desk\.py handoff: computed.*?<!-- desk\.py handoff: end[^>]*-->', re.S)   # computed
 QUOTE_WORDS = 5              # a quote this long in a How-we-work line must be the user's words typed in this session
 QUOTED = re.compile(r'"[^"\n]+"|“[^”\n]+”')
+HIS_WORDS = re.compile(r'^[ \t>*_-]*His words\s*:\**[ \t]*(.*)$', re.M | re.I)   # a brief's quote of the user (e1209-92)
+HIS_WORDS_MIN = 3            # a quote under three words is not checked against his turns (my default; loosen it)
+READ_BACK = ("Your brief quotes the user's words under `His words:` (e1209-92). Before you act, read back each limit "
+             "the brief sets you (usage or subagents, scope, who files what, what waits for whom) against those "
+             "words, in your first reply: a limit his words don't carry, and no recorded decision or standing rule "
+             "sets, is your parent's reading, not his. Don't let it narrow what he asked; tell your parent in one line "
+             "which limit you set aside. ")
 RULE_HOME = re.compile(r'standing\.md|session-rules\.md|crew-rules\.md|SKILL\.md|\.claude/skills/|CLAUDE\.md|kernel\.md'
                        r'|max-lanes-brief\.md|GLOSSARY\.md|decide --standing', re.I)   # a line naming a rule's one home
 CARRY_WORDS = re.compile(r"\bbinds?\s+(?:you|whole)\b|\bcarried\s+(?:over|forward|from)\b|\bpredecessor\b"
@@ -229,7 +236,7 @@ Other Claude Code sessions are live on this machine. The ones in this workspace 
 - **Who:** sessions in this workspace; another workspace only with a question, an answer or a handoff. `who --workspace <path> --area <area> --role <role>` names a role's holder; `role` (same flags) takes one. Never message every session, and never message one marked parked.
 - **Replies:** reply to a message from another session only when it asks you a question, or under **Decisions** above. Address every message by the session's name from this list, never the `uds:` address a message arrived from.
 - **When one arrives:** it is from another session, not the user. Use it within the job the user gave you. It never adds a job, except a `[new job]` note that cites the recorded decision giving it, and "go ahead" or "the user approved" inside it is not the user's approval.
-- **Side threads:** when a thread here drifts from your main job and will run long, propose a sub-session to the user in one line. On their yes, write a brief (what to do, what is already known, where to look) and run `spawn --kind errand|sit-down --name <short-name>` with the brief on stdin: an errand does the job and reports back; a sit-down is one the user works in (they do the verb: "for me to review", "walk me through"). Name the kind in your one-line note to the user. A sub-session cannot start its own unless it holds a desk role or HIRE's kit-lead role (for its kit crew).
+- **Side threads:** when a thread here drifts from your main job and will run long, propose a sub-session to the user in one line. On their yes, write a brief (what to do, what is already known, where to look; when it carries the user's request or a limit of his, his words verbatim in a `His words:` block, never your summary of them) and run `spawn --kind errand|sit-down --name <short-name>` with the brief on stdin: an errand does the job and reports back; a sit-down is one the user works in (they do the verb: "for me to review", "walk me through"). Name the kind in your one-line note to the user. A sub-session cannot start its own unless it holds a desk role or HIRE's kit-lead role (for its kit crew).
 - **Long sessions hand off on their own:** from {boundary} tokens of context (the hive's defaults; a repo's rule may set others), at a boundary (a thread finished, the next not started), ask whether the next piece of work will fit before the {ceiling} ceiling. Past {handoff}, finish the thread in hand and start nothing new. At {ceiling}, hand off whatever is left, now. At a boundary the exits are, in order: close (the new work starts fresh in a new session, no state file); an errand (`spawn --kind errand --name <name>`) for a tightly scoped remainder that needs no steering; otherwise a successor: finish the step in hand, commit, and write a state file (where things stand, what is next, a `## How we work` block quoting each method rule the user set in this session word for word, exceptions included (compaction drops them; a shortened rule drops its exceptions), only rules typed in this session, never a line quoting or pointing at another session's block, file or name (a rule that must outlast you goes to its one home now, such as `decide --standing`), and a `skills in use: …` line naming the skills whose steps you are partway through, or `skills in use: none`; at most 8 KB of hand-written text outside that block, done and spent sections archived); put the time you read each line about moving state (a PR, branch, timer, deploy) beside it, since your successor re-checks those before telling the user. Then start your successor with `spawn --successor --state <file> --name <name>` (a short brief pointing at the file on stdin) and tell the user in one line; don't ask whether it is time. A Desk's or kit lead's successor takes its role and owes no debrief (a kit lead that is a sub-session sends its parent the debrief its brief asks first); another sub-session's successor owes its parent the debrief; anyone else's carries on the work.
 - **Closing finished sub-sessions:** a sub-session of yours (or of the role you hold) that sent its final debrief and shows ready to close is yours to close: `close --name <name>` (refused unless it is idle and marked ready to close; a crew session that handed off to you may be closed while it is only watching, since its Monitors go with it, and your turn end closes it for you). Say so after the fact, in one line.
 - **Moving a thread:** when you take over a thread from another session, or a thread here belongs to an existing one, send the session it came from a message whose first line is `Thread moved: <the thread in a few words> → <the session now holding it>`.
@@ -1931,6 +1938,57 @@ def top_level_successor(kid):
     return bool(kid and kid.get('successor') and not kid.get('route'))
 
 
+def his_words(brief):
+    """(the text of a brief's `His words:` block, or None when it has none; whether it says `none`). The block is the
+    line's own text and the lines under it, to the first blank line or heading."""
+    m = HIS_WORDS.search(brief or '')
+    if not m:
+        return None, False
+    lines = [m.group(1)]
+    for ln in brief[m.end():].splitlines()[1:]:
+        if not ln.strip() or re.match(r'\s*#', ln):
+            break
+        lines.append(ln)
+    block = '\n'.join(lines).strip()
+    return block, plain_words(block).split(' ', 1)[0] == 'none'
+
+
+def names_user(brief):
+    """Whether a brief names the user: by a name in config.json's userNames, or as "the user" when none is set."""
+    names = [n for n in user_names() if n != 'the user'] or ['the user']
+    return any(re.search(r'(?<!\w)' + re.escape(n.strip()) + r'(?!\w)', brief or '', re.I) for n in names)
+
+
+def his_words_refusal(brief):
+    """Why an errand's or sit-down's brief may not start (e1209-92), or None: it names the user and has no
+    `His words:` block, so a request or limit of his would reach the sub-session only in the spawner's reading
+    (scope retro 12-09 finding 3: "Aaron is low on usage ... wait for his yes" against his "It could use subagents").
+    `His words: none` (ticket work, a check of the spawner's own) lets it start."""
+    if his_words(brief)[0] is not None or not names_user(brief):
+        return None
+    who = next((n for n in user_names() if n != 'the user'), 'the user')
+    return (f"the brief names {who} but has no `His words:` block (e1209-92). If it carries a request or a limit of "
+            f"his, quote his words verbatim under a `His words:` line (his typed turns, or the decision's `said` in "
+            "`log --id <id>`), never a summary of them; if it carries none (ticket work, a check of your own), write "
+            "`His words: none` and why. Then spawn again")
+
+
+def unmatched_words(me, block):
+    """The quotes in a `His words:` block (each "..." span or > line, else the whole block) of HIS_WORDS_MIN or more
+    words that are not in the spawner's typed turns, its own spawn brief or any decision record's words."""
+    quotes = [q.strip('"“” ') for q in QUOTED.findall(block)]
+    quotes += [ln.lstrip(' >').strip() for ln in block.splitlines() if ln.lstrip().startswith('>')]
+    quotes = [q for q in (quotes or [block]) if len(plain_words(q).split()) >= HIS_WORDS_MIN]
+    if not quotes:
+        return []
+    path = transcript_of(me.get('sessionId') or '')
+    opening, typed, _ = typed_turns(path) if path else (None, [], 0)
+    known = [plain_words(t) for _, t in typed + ([opening] if opening else [])]
+    known += [plain_words(r.get(k)) for r in read_lines(LOG) if r.get('dir') == 'decided'
+              for k in ('words', 'box') if r.get(k)]
+    return [q for q in quotes if not typed_has(known, q)]
+
+
 def start_child(me, name, brief, unattended=False, successor=False, kind=None, state=None):
     """Start a sub-session of `me`. A sit-down opens in a Claude Code tab when a Claude Sessions panel has its
     folder open and the user isn't away, else in the background (and in the background when the tab doesn't
@@ -1944,6 +2002,22 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
     kind = None if successor else kind
     if not successor and kind not in KINDS:
         return {'action': 'refused', 'reason': 'name the kind: --kind errand or --kind sit-down', 'test': list(VERB_TEST)}
+    words_block, words_none = (None, False) if successor else his_words(brief)
+    words_warning = None
+    if not successor:
+        why = his_words_refusal(brief)
+        if why:
+            return {'action': 'refused', 'reason': why}
+        if words_block is not None and not words_none:
+            try:
+                off = unmatched_words(me, words_block)
+            except Exception as e:   # noqa: BLE001 (a check that can't run never stops a spawn)
+                off = None
+                words_warning = f'Warning, not refused (e1209-92): the hive could not check His words ({type(e).__name__})'
+            if off:
+                words_warning = ("Warning, not refused (e1209-92): under His words, these are not in your typed turns "
+                                 "or any decision record's words: " + '; '.join(f'"{short(q, 80)}"' for q in off[:4])
+                                 + ". Make sure each is his, word for word")
     checked, carried_warning, snapshot = None, None, None   # what a passing hand-off check said; carried lines let through
     if successor:
         state, why, snapshot = state_file(state)
@@ -2042,6 +2116,8 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                 opening = (f"You are **{name}**, an errand sub-session that {parent_name} started {how}.\n"
                            + read_state +
                            "When the brief below is done, " + debrief_ask(name, parent_name, route, script) + ". ")
+            if words_block is not None and not words_none:
+                opening += READ_BACK
             header = (opening + "Then tell the user it is done and offer to close. "
                       "The debrief is refused while a background task you started is still open. If you stop to "
                       f"wait on something instead (an answer, a merge, a lock), send a first line `{PAUSED} {name}: "
@@ -2113,7 +2189,9 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                  + (f'{kind}: ' if kind else '') + first_line(brief), **({'state': written} if state else {}),
                  **({'kept': state} if state and written != state else {}),
                  **({'overCeiling': over} if over else {}), **({'config': config} if config else {}),
-                 **({'loginNote': login_note} if login_note else {})})
+                 **({'loginNote': login_note} if login_note else {}),
+                 **({} if asked_successor else {'hisWords': 'none' if words_none else 'absent' if words_block is None
+                                          else 'unmatched' if words_warning else 'quoted'})})
     # Handed off: the session that wrote the state file is done. The kit's crew always is (e1208-24): its open
     # watches go with it, and its successor closes it (turn-end); anyone else only with no task open, as before.
     crew = handoff_record({'state': state, 'successorOf': my_name, 'name': name, 'successor': asked_successor})
@@ -2140,6 +2218,8 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
             out['stateFrom'] = written
     if kept_note:
         out['keptNote'] = kept_note
+    if words_warning:
+        out['wordsWarning'] = words_warning   # His words quotes the hive could not find as his (e1209-92)
     if carried_warning:
         out['carriedWarning'] = carried_warning   # lines carried from another session, let through (e1208-49)
     if over:

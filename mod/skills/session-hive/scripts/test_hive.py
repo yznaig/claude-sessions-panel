@@ -416,6 +416,94 @@ class Hive(unittest.TestCase):
         self.assertIn('--kind errand or --kind sit-down', r['reason'])
         self.assertIn('The verb test', p.stderr)
 
+    # --- a brief carrying the user's request quotes him under His words, and the child reads limits back (e1209-92) ---
+
+    def spawn_log(self):
+        try:
+            return [r for r in self.log() if r.get('dir') == 'spawn']
+        except OSError:
+            return []
+
+    def test_a_brief_naming_the_user_with_no_his_words_block_is_refused(self):
+        self.user_names('Sam')
+        for kind in ('errand', 'sit-down'):
+            r = self.spawn('runner-health', '--kind', kind,
+                           brief='Sam is low on usage: wait for his yes before dispatching subagents. Review the runner.')
+            self.assertEqual(r['action'], 'refused', kind)
+            self.assertIn('names Sam but has no `His words:` block (e1209-92)', r['reason'])
+            self.assertIn('`His words: none`', r['reason'], 'the way out for a brief that carries no request of his')
+        self.assertEqual(self.spawns(), [], 'nothing started')
+        self.assertEqual(self.spawn_log(), [])
+
+    def test_his_words_quoted_from_his_typed_turn_start_it_and_the_child_reads_limits_back(self):
+        self.user_names('Sam')
+        self.typed('Review the runner. It could use subagents, since this is really quite valuable.')
+        brief = ('Review the runner architecture for Sam.\n\nHis words: "It could use subagents, since this is really '
+                 'quite valuable."\n\nDone check: the review file lists every finding.')
+        r = self.spawn('runner-architecture', '--kind', 'errand', brief=brief)
+        self.assertEqual(r['action'], 'started')
+        self.assertNotIn('wordsWarning', r)
+        header, sent = self.spawns()[0]['argv'][4].split('## Brief', 1)
+        self.assertIn("Your brief quotes the user's words under `His words:` (e1209-92)", header)
+        self.assertIn('read back each limit the brief sets you (usage or subagents, scope, who files what', header)
+        self.assertIn("is your parent's reading, not his", header)
+        self.assertIn('His words: "It could use subagents', sent, 'the block reaches the child whole')
+        self.assertEqual(self.spawn_log()[-1]['hisWords'], 'quoted')
+
+    def test_a_sit_down_gets_the_read_back_too(self):
+        self.user_names('Sam')
+        self.typed('walk me through the menu, and make Catalyst look designed, not generated')
+        r = self.spawn('menu', '--kind', 'sit-down',
+                       brief='For Sam to walk through.\nHis words:\n> make Catalyst look designed, not generated\n')
+        self.assertEqual(r['action'], 'started')
+        self.assertNotIn('wordsWarning', r)
+        self.assertIn('read back each limit', self.spawns()[0]['argv'][4].split('## Brief')[0])
+
+    def test_his_words_none_starts_it_without_the_read_back(self):
+        self.user_names('Sam')
+        r = self.spawn('builder', '--kind', 'errand',
+                       brief='Build ticket CAT-12 (Sam approved the batch, e1209-80).\nHis words: none, ticket work.')
+        self.assertEqual(r['action'], 'started')
+        self.assertNotIn('wordsWarning', r)
+        self.assertNotIn('read back each limit', self.spawns()[0]['argv'][4])
+        self.assertEqual(self.spawn_log()[-1]['hisWords'], 'none')
+
+    def test_a_brief_that_never_names_the_user_starts_as_before(self):
+        self.user_names('Sam')
+        r = self.spawn('notice drafts', '--kind', 'errand', brief='Dig into the delay-notice drafts.')
+        self.assertEqual(r['action'], 'started')
+        self.assertNotIn('read back each limit', self.spawns()[0]['argv'][4])
+        self.assertEqual(self.spawn_log()[-1]['hisWords'], 'absent')
+
+    def test_his_words_not_found_as_his_start_it_with_a_warning(self):
+        self.user_names('Sam')
+        self.typed('Review the runner. It could use subagents.')
+        r = self.spawn('runner-speed', '--kind', 'errand',
+                       brief='His words: "Sam is low on usage, so wait for his yes before subagents"\nReview it.')
+        self.assertEqual(r['action'], 'started', 'a quote the hive cannot find warns; it never blocks')
+        self.assertIn('Warning, not refused (e1209-92)', r['wordsWarning'])
+        self.assertIn('Sam is low on usage', r['wordsWarning'])
+        self.assertEqual(self.spawn_log()[-1]['hisWords'], 'unmatched')
+
+    def test_his_words_from_a_decision_record_count_as_his(self):
+        self.user_names('Sam')
+        self.run_hive('decide', '--words', 'yes to recs, item 3, briefs quote his words', '--workspace', '/work/repo',
+                      '--area', 'sessions', 'briefs quote his words')
+        r = self.spawn('retro-guards', '--kind', 'errand',
+                       brief='Build Sam\'s pick.\nHis words: "yes to recs ... briefs quote his words"')
+        self.assertEqual(r['action'], 'started')
+        self.assertNotIn('wordsWarning', r)
+
+    def test_a_successor_brief_needs_no_his_words_block(self):
+        self.user_names('Sam')
+        self.run_hive('role', *self.DESK_ROLE)
+        r = self.spawn('desk-next', '--successor', brief="Carry on Sam's list from the state file.")
+        self.assertEqual(r['action'], 'started')
+        self.assertNotIn('hisWords', self.spawn_log()[-1])
+
+    def test_the_house_rules_ask_for_his_words_in_a_brief(self):
+        self.assertIn("his words verbatim in a `His words:` block, never your summary of them", self.run_hive('peers'))
+
     # --- sub-sessions in a VS Code tab ---
 
     def tab_setup(self, folder=None):
