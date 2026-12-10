@@ -582,7 +582,7 @@ def cmd_peers(a):
             continue
         out.append('\n' + title)
         for name, what, st in group[:ASLEEP_CAP]:
-            if login_dead(st.get('linkScanPath'), st):   # not a question for the user: it can't run (e1210-17 D)
+            if login_dead(transcript_of(st.get('sessionId') or '') or st.get('linkScanPath'), st):   # not a question: it can't run (e1210-17 D)
                 out.append(f"- **{name}** — {what} · {CANT_RUN} (its login expired; a message won't run it. Its lead "
                            f"closes it once its work has a new holder: `close --name {name} --moved-to <holder>`)")
                 continue
@@ -1369,8 +1369,8 @@ def cmd_turn_end(a):
         close_handed_off(me, reg)
     except Exception:
         pass
-    try:   # a lead's finished asleep crew (e1210-17 C)
-        close_asleep_crew(me)
+    try:   # a lead's finished asleep crew (e1210-17 C), in a detached worker: nothing read here
+        start_crew_sweep(me)
     except Exception:
         pass
     tokens = a.tokens or context_tokens(transcript_of(sid))
@@ -2383,7 +2383,7 @@ def routed_crew(key, reg=None, jobs=None, now=None, handed=False):
     "asleep", "sessionId", "mark" (its mark's dir, or None), "handoff", "kid", "job" (asleep: its job record)}].
     Crew: every children.json record routed to the role but the role's own successors (kit-lead-N). Live: a running
     session, by the record's id or its name (a wake resumes it under a new id). Asleep: its newest job sits retired
-    (`retired`, which a hive close ends) and it started within ASLEEP_DAYS, as `peers` lists the asleep. A crew
+    (`retired`, which a hive close ends) and it fell asleep within ASLEEP_DAYS. A crew
     hand-off (its mark, e1208-24) is left out unless `handed`: the successor it names carries the work."""
     reg = registry() if reg is None else reg
     now = now or time.time()
@@ -2404,8 +2404,6 @@ def routed_crew(key, reg=None, jobs=None, now=None, handed=False):
         if hit:
             sid, where = hit.get('sessionId'), 'live'
         else:
-            if now - (k.get('at') or 0) > ASLEEP_DAYS * 86400:
-                continue
             if newest is None:   # read once: each name's newest job, and what carried on since the window opened
                 jobs = job_files() if jobs is None else jobs
                 newest = {}
@@ -2416,7 +2414,9 @@ def routed_crew(key, reg=None, jobs=None, now=None, handed=False):
                         newest[n] = (t, st)
                 carried = carried_on_ids(jobs, now - ASLEEP_DAYS * 86400 - 3600)
             job = (newest.get(name) or (None, None))[1]
-            if not job or not retired(job, live, carried=carried):
+            if not job or now - when_ts(job.get('updatedAt') or '') > ASLEEP_DAYS * 86400:
+                continue   # asleep longer than the asleep window, counted from when it fell asleep
+            if not retired(job, live, carried=carried):
                 continue
             if closed_since(job.get('sessionId'), when_ts(job.get('updatedAt') or '') - MOVED_ON_S):
                 continue   # closed asleep, or closed live with the daemon's record saying done after
@@ -2425,7 +2425,8 @@ def routed_crew(key, reg=None, jobs=None, now=None, handed=False):
         if mark.get('handoff') and not handed:
             continue
         out.append({'name': name, 'where': where, 'sessionId': sid, 'mark': mark.get('dir'),
-                    'handoff': bool(mark.get('handoff')), 'kid': k, 'job': job})
+                    'handoff': bool(mark.get('handoff')), 'successorName': mark.get('successorName'), 'kid': k,
+                    'job': job})
     return sorted(out, key=lambda c: c['kid'].get('at') or 0)
 
 
@@ -2443,7 +2444,11 @@ def cap_refusal(me, held):
     key = held_key(held, CREW_CAP)
     if not key:
         return None
-    live = [c for c in routed_crew(key) if c['where'] == 'live' and c['sessionId'] != me.get('sessionId')]
+    reg = registry()
+    running = {r.get('name') for r in reg.values()}
+    # A live session that handed off keeps its place until its successor runs (then the successor holds it).
+    live = [c for c in routed_crew(key, reg=reg, handed=True) if c['where'] == 'live'
+            and c['sessionId'] != me.get('sessionId') and not (c['handoff'] and c['successorName'] in running)]
     cap = CREW_CAP[key]
     if len(live) < cap:
         return None
@@ -2464,7 +2469,7 @@ def crew_left_out(me, held, text):
         for c in routed_crew(key):
             if c['sessionId'] == me.get('sessionId'):
                 continue
-            if not re.search(r'(?<![\w-])' + re.escape(c['name']) + r'(?![\w-])', text, re.I):
+            if not re.search(r'(?<![\w.-])' + re.escape(c['name']) + r'(?![\w-]|\.[\w-])', text, re.I):
                 missing.append(c)
     if not missing:
         return None
@@ -3140,7 +3145,7 @@ def cmd_paused(a):
     was = mark_of(me.get('sessionId')) or {}
     was = was if was.get('dir') == 'paused' else {}
     until = until_id(a.until) if a.until else was.get('until')
-    if a.until and not until:
+    if a.until and not re.fullmatch(r'[A-Za-z]?\d+[A-Za-z0-9.-]*', until or ''):
         print('hive.py: --until needs a D-number (D598) or a kit item id (12hx).', file=sys.stderr)
         return 1
     what = a.what or was.get('what') or (f'the landing of {until}' if until else 'something')
@@ -3169,9 +3174,22 @@ def cmd_waiting_on(a):
             where, name = 'live', live[sid].get('name') or m.get('from')
         else:
             jobs = job_files() if jobs is None else jobs
-            st = next((j for _, j in jobs if j.get('sessionId') == sid), None)
-            where = 'asleep' if st and retired(st, set(live), jobs=jobs) else 'not running'
-            name = m.get('from') or (st or {}).get('name') or sid[:8]
+            name = m.get('from') or next((j.get('name') for _, j in jobs if j.get('sessionId') == sid), None) or sid[:8]
+            # Woken since (a resume forks a new id under the same name): the newest copy carries the pause, unless
+            # it marked anything of its own since (new work clears it, a new pause replaces it).
+            copies = [j for _, j in jobs if j.get('name') == name and j.get('sessionId') != sid
+                      and when_ts(j.get('createdAt') or '') > m.get('at', 0)]
+            if copies:
+                st = max(copies, key=lambda j: when_ts(j.get('createdAt') or ''))
+                own = log_index()['marks'].get(st.get('sessionId'))
+                if own and own.get('at', 0) > m.get('at', 0):
+                    continue
+                sid = st.get('sessionId')
+            else:
+                st = next((j for _, j in jobs if j.get('sessionId') == sid), None)
+            if closed_since(sid, m.get('at', 0)):
+                continue
+            where = 'live' if sid in live else 'asleep' if st and retired(st, set(live), jobs=jobs) else 'not running'
         out.append({'name': name, 'sessionId': sid, 'where': where, 'at': m.get('at'), 'what': m.get('what') or '',
                     'to': m.get('to') or ''})
     out.sort(key=lambda x: x['at'] or 0)
@@ -3273,11 +3291,8 @@ def close_one(a, out):
             print(f'Not closed: no live session is called {a.name}.', file=sys.stderr)
             return 1
         return close_asleep(a, me, reg)
-    if getattr(a, 'moved_to', None):
-        print(f'Not closed: --moved-to is for an asleep session whose login expired; {target.get("name") or a.name} '
-              'is live.', file=sys.stderr)
-        return 1
     name = target.get('name') or a.name
+    moved = getattr(a, 'moved_to', None)
     out['sid'] = target.get('sessionId')
     why = may_close(me, target)
     if not why:
@@ -3308,6 +3323,20 @@ def close_one(a, out):
                          'how': f"handed off to {me.get('name')}", 'handoff': True,
                          'successorName': me.get('name'), 'by': me.get('name')})
     mark = mark_of(target.get('sessionId'))
+    if moved:   # an expired login (e1210-17 D): closed once its work has a new holder, with no debrief of its own
+        if mark and mark.get('dir') == 'done':
+            print(f'Not closed: --moved-to is for a session whose login expired; {name} finished, so close it without '
+                  'it.', file=sys.stderr)
+            return 1
+        if not login_dead(transcript_of(target.get('sessionId') or '')):
+            print(f"Not closed: --moved-to is for a session whose login expired, and {name}'s last turn is no "
+                  'expired-login error.', file=sys.stderr)
+            return 1
+        why_not = moved_refusal(moved, name, reg)
+        if why_not:
+            print(why_not, file=sys.stderr)
+            return 1
+        mark = {'dir': 'done', 'movedTo': moved}
     if not mark or mark.get('dir') != 'done':
         state = 'has sent no final debrief' if not mark else (
             'is paused, waiting on ' + (mark.get('what') or 'something') if mark['dir'] == 'paused'
@@ -3344,8 +3373,10 @@ def close_one(a, out):
         return 1
     if handed:
         why += ' (handed off)'
+    if moved:
+        why += f' ({CANT_RUN})'
     append(LOG, {'at': time.time(), 'dir': 'closed', **stamp_of(me, a), 'to': name, 'toId': target.get('sessionId'),
-                 'as': why})
+                 'as': why, **({'movedTo': moved} if moved else {})})
     print(f'Closed {name} ({why}; it was ready to close). Tell the user in one line.')
     return 0
 
@@ -3382,38 +3413,61 @@ def login_dead(path, job=None):
 CANT_RUN = "can't run: login"
 
 
+KEEPS_DIR_CAP = 20000   # folders job_keeps walks before it calls the tmp too large to check (and keeps the job)
+
+
 def job_keeps(st):
     """Why a job's folder must stay, or None: `claude rm` deletes it with its tmp (12-10: a file left in tmp went
-    with it), so a git checkout there with uncommitted changes, or a clone of its own with commits no remote
-    holds, keeps it. A worktree's commits live in its main repository and outlast it."""
+    with it). Every git checkout anywhere in tmp is read: uncommitted changes keep it; a clone of its own keeps it
+    with commits no remote holds (detached HEAD and tags included) or a stash; a worktree keeps it with a detached
+    HEAD no branch or remote holds (its branches and stash live in its main repository and outlast it). A check that
+    can't finish keeps it too."""
     import subprocess
     d = os.path.dirname(st.get('_stateFile') or '')
     tmp = os.path.join(d, 'tmp')
     if not d or not os.path.isdir(tmp):
         return None
+
+    def git(root, *args):
+        p = subprocess.run(['git', '-C', root, *args], capture_output=True, text=True, timeout=20,
+                           stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout.strip()
+
+    seen = 0
     for root, dirs, files in os.walk(tmp):
-        if '.git' in dirs or '.git' in files:
-            try:
-                p = subprocess.run(['git', '-C', root, 'status', '--porcelain'], capture_output=True, text=True,
-                                   timeout=20, stdin=subprocess.DEVNULL)
-                if p.returncode != 0 or p.stdout.strip():
-                    return f"{root.replace(HOME, '~', 1)} has uncommitted changes"
-                if '.git' in dirs:
-                    p = subprocess.run(['git', '-C', root, 'log', '--branches', '--not', '--remotes', '--oneline', '-1'],
-                                       capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
-                    if p.returncode != 0 or p.stdout.strip():
-                        return f"{root.replace(HOME, '~', 1)} has commits no remote holds"
-            except (OSError, subprocess.TimeoutExpired) as e:
-                return f"{root.replace(HOME, '~', 1)} could not be checked ({type(e).__name__})"
-            dirs[:] = []   # a checkout's own files are git's to judge
-        elif root[len(tmp):].count(os.sep) >= 4:
-            dirs[:] = []
+        seen += 1
+        if seen > KEEPS_DIR_CAP:
+            return f"{tmp.replace(HOME, '~', 1)} is too large to check"
+        here = root.replace(HOME, '~', 1)
+        clone, worktree = '.git' in dirs, '.git' in files
+        dirs[:] = [x for x in dirs if x not in ('.git', 'node_modules')]
+        if not (clone or worktree):
+            continue
+        try:
+            code, out = git(root, 'status', '--porcelain')
+            if code != 0 or out:
+                return f'{here} has uncommitted changes'
+            if git(root, 'rev-parse', '--verify', '-q', 'HEAD')[0] != 0:
+                continue   # no commit yet: nothing but its files, which status read
+            if clone:
+                code, out = git(root, 'log', 'HEAD', '--branches', '--tags', '--not', '--remotes', '--oneline', '-1')
+                if code != 0 or out:
+                    return f'{here} has commits no remote holds'
+                code, out = git(root, 'stash', 'list')
+                if code != 0 or out:
+                    return f'{here} has a stash'
+            else:
+                code, out = git(root, 'log', 'HEAD', '--not', '--branches', '--tags', '--remotes', '--oneline', '-1')
+                if code != 0 or out:
+                    return f'{here} has commits on a detached HEAD no branch holds'
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f'{here} could not be checked ({type(e).__name__})'
     return None
 
 
 def remove_job(st):
     """`claude rm` for a retired job, from its own config folder, unless job_keeps says no. None when removed, else why
-    it stays (the close still holds: the hive's closed record keeps it off the asleep list and the panel)."""
+    it stays (the close still holds: the hive's closed record keeps it off the crew's lists and the panel)."""
     import subprocess
     job = os.path.basename(os.path.dirname(st.get('_stateFile') or '')) or str(st.get('sessionId') or '')[:8]
     keep = job_keeps(st)
@@ -3428,12 +3482,25 @@ def remove_job(st):
     return None if p.returncode == 0 else f'claude rm {job} failed: ' + short((p.stdout + p.stderr).strip(), 160)
 
 
+def still_asleep(st):
+    """Whether a job record read earlier still sits retired, unchanged: no live session carries its id and its
+    state.json says the same state at the same time (a reopen or a resume changes one)."""
+    try:
+        with open(st['_stateFile']) as f:
+            now = json.load(f)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return (isinstance(now, dict) and now.get('state') == st.get('state') and now.get('updatedAt') == st.get('updatedAt')
+            and now.get('sessionId') == st.get('sessionId')
+            and not any(r.get('sessionId') == st.get('sessionId') for r in registry().values()))
+
+
 def close_asleep(a, me, reg):
     """`close` of a session Claude Code retired (asleep: no process to stop). Taken when its newest mark is its final
-    debrief or a crew hand-off; one whose last turn is an expired login (D) only with --moved-to, naming the session
-    that holds its work now. Logs `closed` and removes the job from Claude Code's list (`claude rm`, unless its tmp
-    holds work git would lose), so the panel drops it and no message wakes it; with its job kept, the closed record
-    still keeps it off the hand-off's list and the panel."""
+    debrief or a crew hand-off (not a hand-off the user typed to since); one whose last turn is an expired login (D)
+    only with --moved-to, naming the session that holds its work now. Logs `closed`; for a crew session it also
+    removes the job from Claude Code's list (`claude rm`, unless its tmp holds work git would lose), so the panel
+    drops it. Any other session keeps its job, so a message still wakes it (0.27.1); the panel moves it to Removed."""
     jobs = job_files()
     st = retired_named(a.name, reg, jobs)
     if not st and a.name and len(a.name) >= 8:
@@ -3445,8 +3512,7 @@ def close_asleep(a, me, reg):
         return 1
     sid, name = st['sessionId'], st.get('name') or a.name
     if closed_since(sid, when_ts(st.get('updatedAt') or '') - MOVED_ON_S):
-        print(f'Not closed: {name} is asleep and already closed (its job stayed on the list: `log` says why).',
-              file=sys.stderr)
+        print(f'Not closed: {name} is asleep and already closed (`log` says when).', file=sys.stderr)
         return 1
     why = may_close(me, {'sessionId': sid, 'name': name, 'cwd': st.get('cwd')})
     if not why:
@@ -3455,17 +3521,12 @@ def close_asleep(a, me, reg):
         return 1
     mark = mark_of(sid)
     moved = getattr(a, 'moved_to', None)
+    path = transcript_of(sid) or st.get('linkScanPath')
     if not mark or mark.get('dir') != 'done':
-        if login_dead(st.get('linkScanPath'), st):
-            if not moved:
-                print(f"Not closed: {name} is asleep and {CANT_RUN} (its login expired before it finished). Once its "
-                      f"work has a new holder, close it with `close --name {name} --moved-to <that session>`.",
-                      file=sys.stderr)
-                return 1
-            known = {r.get('name') for r in reg.values()} | {k.get('name') for k in children()}
-            if moved not in known or moved == name:
-                print(f'Not closed: --moved-to {moved} names no live session or sub-session the hive knows.',
-                      file=sys.stderr)
+        if login_dead(path, st):
+            why_not = moved_refusal(moved, name, reg)
+            if why_not:
+                print(why_not, file=sys.stderr)
                 return 1
         else:
             state = 'has sent no final debrief' if not mark else (
@@ -3478,46 +3539,97 @@ def close_asleep(a, me, reg):
               f"{'hand-off' if mark.get('handoff') else 'final debrief'} went out), so close it without it.",
               file=sys.stderr)
         return 1
+    elif mark.get('handoff') and typed_since(transcript_rows(path), mark.get('at') or 0):
+        print(f'Not closed: {name} handed off, but the user typed to it since.', file=sys.stderr)
+        return 1
+    if not still_asleep(st):   # the last safe point: nothing reopened or resumed it while it was being checked
+        print(f'Not closed: {name} changed while it was being checked; try again.', file=sys.stderr)
+        return 1
     why += ' (asleep' + (', handed off' if (mark or {}).get('handoff') else '') + (f', {CANT_RUN}' if moved else '') + ')'
     append(LOG, {'at': time.time(), 'dir': 'closed', **stamp_of(me, a), 'to': name, 'toId': sid, 'as': why,
                  'asleep': True, **({'movedTo': moved} if moved else {})})
-    kept = remove_job(st)
+    kept = remove_job(st) if crew_name(name) else None
     if kept:
         append(LOG, {'at': time.time(), 'dir': 'note', **stamp_of(me, a),
                      'text': f'closed {name} while asleep; {kept}'})
     print(f"Closed {name} ({why}; " + (f'its work is with {moved}' if moved else 'it was ready to close') + '). '
-          + (f'Not removed from the job list: {kept}. ' if kept else '') + 'Tell the user in one line.')
+          + (f'Not removed from the job list: {kept}. ' if kept else '')
+          + ('' if crew_name(name) else 'Its job stays on the list, so a message still wakes it. ')
+          + 'Tell the user in one line.')
     return 0
 
 
-def close_asleep_crew(me, spawn=True):
-    """At the end of a lead's turn: starts closing each asleep crew session of its lead role (LEAD_ROLES) whose newest
-    mark is its final debrief or a crew hand-off (e1210-17 C), as a crew successor closes the session it took over
-    from (e1208-24): a detached `close` per session runs the full check. Not again within ten minutes of the last
-    try. Returns the names it started closing."""
-    key = held_key(roles_of(me.get('sessionId')), LEAD_ROLES)
+def moved_refusal(moved, name, reg):
+    """Why --moved-to doesn't close a session whose login expired, or None: it must name the session that holds the
+    work now, live or one the hive started."""
+    if not moved:
+        return (f"Not closed: {name} {CANT_RUN} (its login expired before it finished). Once its work has a new "
+                f"holder, close it with `close --name {name} --moved-to <that session>`.")
+    known = {r.get('name') for r in reg.values()} | {k.get('name') for k in children()}
+    if moved not in known or moved == name:
+        return f'Not closed: --moved-to {moved} names no live session or sub-session the hive knows.'
+    return None
+
+
+SWEEP_SECONDS = 600   # a session's turn ends start the lead's crew sweep at most this often
+
+
+def start_crew_sweep(me):
+    """At a turn's end: starts `crew-sweep` for this session, detached, at most once per SWEEP_SECONDS. Nothing is read
+    here, so the Stop hook never waits on the log or the job files; the sweep finds out whether this session leads a
+    crew."""
+    import subprocess
+    stamp = os.path.join(CLOSING, 'sweep-' + re.sub(r'[^A-Za-z0-9-]', '_', me.get('sessionId') or ''))
+    try:
+        if time.time() - os.path.getmtime(stamp) < SWEEP_SECONDS:
+            return False
+    except OSError:
+        pass
+    os.makedirs(CLOSING, exist_ok=True)
+    with open(stamp, 'w') as f:
+        f.write(str(time.time()))
+    subprocess.Popen([sys.executable, '-I', os.path.abspath(__file__), '--self', me.get('sessionId'), 'crew-sweep'],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, cwd=HOME)
+    return True
+
+
+def cmd_crew_sweep(a):
+    """A lead's finished asleep crew (e1210-17 C): each asleep crew session of its lead role (LEAD_ROLES) whose newest
+    mark is its final debrief or a crew hand-off is closed (close_asleep, with its full check), as a crew successor
+    closes the session it took over from (e1208-24). Not again within ten minutes of the last try, nor ever once a try
+    found the user typed to it. Prints the names it closed."""
+    reg = registry()
+    me = find_self(reg, a.self)
+    key = held_key(roles_of(me.get('sessionId')), LEAD_ROLES) if me else None
     if not key:
-        return []
-    started = []
-    for c in routed_crew(key, handed=True):
+        return 0
+    for c in routed_crew(key, reg=reg, handed=True):
         if c['where'] != 'asleep' or c['mark'] != 'done':
             continue
         stamp = closing_stamp(c['sessionId'])
         try:
             if time.time() - os.path.getmtime(stamp) < CLOSING_RETRY_SECONDS:
                 continue
-        except OSError:
+            with open(stamp) as f:
+                if json.load(f).get('for good'):
+                    continue
+        except (OSError, ValueError, AttributeError):
             pass
-        started.append(c['name'])
-        if spawn:
-            import subprocess
-            os.makedirs(CLOSING, exist_ok=True)
-            with open(stamp, 'w') as f:
-                f.write(json.dumps({'at': time.time(), 'by': me.get('name'), 'asleep': True}))
-            subprocess.Popen([sys.executable, '-I', os.path.abspath(__file__), '--self', me.get('sessionId'), 'close',
-                              '--name', c['sessionId']], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True, cwd=HOME)
-    return started
+        os.makedirs(CLOSING, exist_ok=True)
+        import io, contextlib
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
+            args = argparse.Namespace(name=c['sessionId'], moved_to=None)
+            setattr(args, 'self', a.self)
+            code = close_asleep(args, me, reg)
+        typed = 'the user typed to it' in said.getvalue()
+        with open(stamp, 'w') as f:
+            f.write(json.dumps({'at': time.time(), 'by': me.get('name'), 'asleep': True,
+                                **({'for good': True, 'why': 'the user typed to it'} if typed else {})}))
+        if code == 0:
+            print(c['name'])
+    return 0
 
 
 def login_block(session_id, held, reg=None):
@@ -4469,13 +4581,13 @@ def main():
     for name in ('role', 'who'):
         p = sub.add_parser(name); p.add_argument('--workspace', required=True); p.add_argument('--area', required=True)
         p.add_argument('--role', required=True)
-    sub.add_parser('debrief'); sub.add_parser('crew')
+    sub.add_parser('debrief'); sub.add_parser('crew'); sub.add_parser('crew-sweep', help=argparse.SUPPRESS)
     p = sub.add_parser('turn-end'); p.add_argument('--turn', required=True); p.add_argument('--tokens', type=int)
     p = sub.add_parser('note'); p.add_argument('text', nargs='+')
     p = sub.add_parser('since'); p.add_argument('--cwd'); p.add_argument('--take', action='store_true')
     a = ap.parse_args()
     return {'peers': cmd_peers, 'receive': cmd_receive, 'held': cmd_held, 'sent': cmd_sent, 'claim': cmd_claim,
-            'spawn': cmd_spawn, 'pickup': cmd_pickup, 'resumed': cmd_resumed, 'log': cmd_log, 'decide': cmd_decide, 'role': cmd_role, 'who': cmd_who, 'debrief': cmd_debrief, 'crew': cmd_crew, 'turn-end': cmd_turn_end,
+            'spawn': cmd_spawn, 'pickup': cmd_pickup, 'resumed': cmd_resumed, 'log': cmd_log, 'decide': cmd_decide, 'role': cmd_role, 'who': cmd_who, 'debrief': cmd_debrief, 'crew': cmd_crew, 'crew-sweep': cmd_crew_sweep, 'turn-end': cmd_turn_end,
             'check': cmd_check, 'redirect': cmd_redirect, 'wake': cmd_wake, 'reread': cmd_reread, 'done': cmd_done, 'paused': cmd_paused, 'waiting-on': cmd_waiting_on, 'work': cmd_work, 'close': cmd_close, 'note': cmd_note, 'since': cmd_since}[a.cmd](a)
 
 

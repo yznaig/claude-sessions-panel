@@ -590,7 +590,7 @@ class SessionList {
       entry: this.entryOf(r, now),
       keep: !this.removed.has(r.sessionId) && !((r.status || 'idle') === 'idle' && this.transcripts.readTranscript(r).closed),
     }));
-    const isGhost = (id, e) => (now - (e.since || e.startedAt || 0) > GHOST_MS && !this.transcripts.readTranscript({ sessionId: id, cwd: e.cwd }).file) || this.spent(e);
+    const isGhost = (id, e) => (now - (e.since || e.startedAt || 0) > GHOST_MS && !this.transcripts.readTranscript({ sessionId: id, cwd: e.cwd }).file);
     const gone = this.carryOn(regs, now);
     this.closedToRemoved();
     this.saved.rebuild({ live, liveIds: this.liveIds, isRemoved: id => this.removed.has(id) || gone.has(id), isClosed, isGhost, now });

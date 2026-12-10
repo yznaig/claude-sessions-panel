@@ -205,14 +205,23 @@ function jobIndex() {
   return named;
 }
 
+const notFailed = new Map(); // state.json path -> its mtime when it last read as some other session's or not failed
+
 function failedSpent(sessionId, names = [], closedNameAt = () => 0) {
   if (typeof sessionId !== 'string' || sessionId.length < 8) return false;
   for (const d of configDirs()) {
     const dir = path.join(d, sessionId.slice(0, 8));
+    const file = path.join(dir, 'state.json');
+    let mtime;
+    try { mtime = fs.statSync(file).mtimeMs; } catch { continue; }
+    if (notFailed.get(file) === mtime) continue;
     let s;
-    try { s = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')); } catch { continue; }
-    if (!s || typeof s !== 'object' || s.sessionId !== sessionId) continue;
-    if (s.state !== 'failed') return false;
+    try { s = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+    if (!s || typeof s !== 'object' || s.sessionId !== sessionId || s.state !== 'failed') {
+      notFailed.set(file, mtime);
+      if (s && s.sessionId === sessionId) return false;
+      continue;
+    }
     if (forkedIds().has(sessionId)) return true;
     const created = Date.parse(s.createdAt || '') || 0;
     const own = typeof s.name === 'string' ? s.name : '';
@@ -221,7 +230,11 @@ function failedSpent(sessionId, names = [], closedNameAt = () => 0) {
       if (at && at >= created) return true;
     }
     if (!own) return false;
-    for (const [other, j] of jobIndex()) if (other !== dir && j.name === own && j.created > created) return true;
+    for (const [other, j] of jobIndex()) {
+      if (other === dir || j.name !== own || j.created <= created) continue;
+      if (fs.existsSync(path.join(other, 'state.json'))) return true;
+      named.delete(other); // removed since it was read
+    }
     return false;
   }
   return false;
