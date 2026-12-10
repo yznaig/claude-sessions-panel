@@ -20,6 +20,7 @@
 //   hive.markOf(sessionId) -> { kind: 'done' | 'paused', what, at, handoff? } while one holds, or null; a crew
 //     hand-off's done mark (`handoff`, e1208-24) holds whatever that session writes after it
 //   hive.closedAt(sessionId) -> when (ms) `hive.py close` last closed it, or 0
+//   hive.closedNameAt(name) -> when (ms) `hive.py close` last closed a session by that name, or 0
 //   hive.handedOff(sessionId, names, prefixOf) -> true once it handed its work to a crew successor: its hand-off
 //     mark, or a successor's record (children.json) naming it, by id or one of its names; a record counts when it is
 //     a `--successor` or the child's crew name opens as the session's does (prefixOf(name) -> its crew start or '')
@@ -58,6 +59,7 @@ class HiveLog {
     this.marks = new Map(); // session id -> its latest done, paused or cleared record
     this.handoffs = new Map(); // session id -> its latest crew hand-off mark (sticky, e1208-24)
     this.closed = new Map(); // session id -> when (ms) `hive.py close` last closed it
+    this.closedNames = new Map(); // session name -> when (ms) `hive.py close` last closed a session by that name
     this.leads = new Map(); // areaKey + role -> session id of the newest to take that lead role
   }
 
@@ -118,6 +120,7 @@ class HiveLog {
     } else if (r.dir === 'closed' && r.toId) {
       const at = (r.at || 0) * 1000;
       if (at >= (this.closed.get(r.toId) || 0)) this.closed.set(r.toId, at);
+      if (r.to && at >= (this.closedNames.get(String(r.to)) || 0)) this.closedNames.set(String(r.to), at);
     } else if (r.dir === 'role' && r.from) {
       const ws = String(r.workspace || ''), area = String(r.area || ''), role = String(r.role || '');
       if (r.fromId) this.roles.set(r.fromId, { workspace: ws, area, role });
@@ -159,6 +162,11 @@ class HiveLog {
   closedAt(sessionId) {
     this.refresh();
     return this.closed.get(sessionId) || 0;
+  }
+
+  closedNameAt(name) {
+    this.refresh();
+    return this.closedNames.get(String(name)) || 0;
   }
 
   handedOff(sessionId, names = [], prefixOf = () => '') {

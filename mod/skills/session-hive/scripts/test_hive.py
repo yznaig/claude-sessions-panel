@@ -3759,5 +3759,253 @@ class CrewLogin(unittest.TestCase):
         self.assertEqual(out.strip(), f"work-aa holds the kit-lead role for runner in {os.path.join(self.home, 'hire')}.")
 
 
+
+class CrewPileup(unittest.TestCase):
+    """The crew pile-up release (e1210-16, e1210-17): the kit lead's live crew is capped, its hand-off names every
+    crew session nobody closed (A), a pause names the landing it waits for (B), an asleep finished session closes (C),
+    and one whose login expired says so (D). Borrows Hive's and Asleep's fixtures."""
+    register, transcript, fake_claude, spawns, run_hive, log, add_log, closed = (
+        Hive.register, Hive.transcript, Hive.fake_claude, Hive.spawns, Hive.run_hive, Hive.log, Hive.add_log, Hive.closed)
+    kit_lead_role, state, spawn, kind_flags, default_kind = (
+        Hive.kit_lead_role, Hive.state, Hive.spawn, Hive.kind_flags, Hive.default_kind)
+    job, iso = Asleep.job, Asleep.iso
+
+    def setUp(self):
+        Hive.setUp(self)
+        self.repo = os.path.join(self.home, 'repo')
+        os.makedirs(self.repo)
+        self.route = {'workspace': os.path.join(self.home, 'hire'), 'area': 'runner', 'role': 'kit-lead'}
+        self.kids = []
+        self.run_hive('role', *self.kit_lead_role())   # work-aa (me-0001) leads the kit's crew
+
+    def kid(self, name, **fields):
+        self.kids.append({'name': name, 'parent': 'work-aa', 'parentId': 'me-0001', 'at': time.time() - 5000,
+                          'cwd': '/work/repo', 'route': self.route, 'kind': 'errand', 'successor': False, **fields})
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json'), 'w') as f:
+            json.dump(self.kids, f)
+
+    def mark(self, name, sid, kind, **more):
+        self.add_log({'at': time.time() - 3900, 'dir': kind, 'from': name, 'fromId': sid, **more})
+
+    def live_crew(self, name, mark=None, lines=None):
+        p = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.procs = {**getattr(self, 'procs', {}), name: p}
+        sid = f'{name}-sid'
+        self.register(p.pid, sid, name, '/work/repo')
+        if lines:
+            self.transcript(sid, '/work/repo', lines)
+        self.kid(name, sessionId=sid)
+        if mark:
+            self.mark(name, sid, mark)
+        return sid
+
+    def asleep_crew(self, name, short, mark=None, state='done', lines=None, **more):
+        sid = self.job(name, short, state=state, lines=lines)
+        self.kid(name, bgId=short)
+        if mark:
+            self.mark(name, sid, mark, **more)
+        return sid
+
+    def logged_out(self):
+        return [{'type': 'assistant', 'timestamp': self.iso(time.time() - 4000), 'isApiErrorMessage': True,
+                 'apiErrorStatus': 401, 'error': 'authentication_failed', 'message': {'role': 'assistant', 'content': [
+                     {'type': 'text', 'text': 'Please run /login · API Error: 401 OAuth access token has expired.'}]}}]
+
+    def names(self, *names):
+        return self.state('# State\nWhere things stand: ' + ', '.join(names) + '.\n\n## How we work\n- Plain words.\n\n'
+                          'skills in use: none\n', name=f'state-{len(names)}-{time.time()}.md')
+
+    # --- the cap (e1210-16) ---
+
+    def test_the_kit_leads_seventh_live_crew_start_is_refused_naming_the_six_and_a_close_frees_a_place(self):
+        for i in range(5):
+            self.live_crew(f'runner-builder-c{i}')
+        self.live_crew('runner-triage-t1', mark='done')
+        self.asleep_crew('runner-builder-zz', 'aaaa0001')
+        r = self.spawn('runner-builder-c7')
+        self.assertEqual(r['action'], 'refused')
+        self.assertIn('runs at most 6 live crew sessions at once (e1210-16', r['reason'])
+        self.assertIn('runner-builder-c0, runner-builder-c1, runner-builder-c2, runner-builder-c3, runner-builder-c4, '
+                      'runner-triage-t1 (ready to close)', r['reason'])
+        self.assertNotIn('runner-builder-zz', r['reason'], 'an asleep one holds no place')
+        self.assertEqual(self.spawns(), [], 'nothing launched')
+        self.assertIn('Closed runner-triage-t1', self.run_hive('close', '--name', 'runner-triage-t1'))
+        self.procs['runner-triage-t1'].wait(10)   # reaped: a stopped session leaves the registry
+        self.assertEqual(self.spawn('runner-builder-c7')['action'], 'started', 'the close freed its place')
+
+    def test_the_cap_never_stops_a_successor_the_lead_its_crew_or_another_role(self):
+        for i in range(6):
+            self.live_crew(f'runner-builder-c{i}')
+        r = self.spawn('kit-lead-2', '--successor', '--state', self.names(*[f'runner-builder-c{i}' for i in range(6)]))
+        self.assertEqual(r['action'], 'started', "the lead's own successor")
+        self.run_hive('role', *self.kit_lead_role(), self_id='peer-0002')   # the role moves on: no cap for work-aa now
+        self.assertEqual(self.spawn('runner-builder-c9', who='runner-builder-c0-sid')['action'], 'refused',
+                         'a crew session starts no sub-session of its own, as before')
+        self.assertEqual(self.spawn('runner-builder-c0-2', '--successor', who='runner-builder-c0-sid')['action'],
+                         'started', "a crew session's successor is no new crew session")
+
+    # --- A: the hand-off names every crew session nobody closed (e1210-17, 12mi) ---
+
+    def test_a_kit_lead_state_file_leaving_out_an_unclosed_crew_session_is_refused_and_naming_it_passes(self):
+        self.live_crew('runner-builder-kg')
+        self.asleep_crew('runner-builder-lq', 'aaaa0002', mark='paused', what='the (12hx) landing')
+        self.asleep_crew('runner-builder-r3', 'aaaa0003', mark='done')
+        old = self.asleep_crew('runner-builder-old', 'aaaa0004', mark='done')
+        self.add_log({'at': time.time() - 3800, 'dir': 'closed', 'from': 'work-aa', 'to': 'runner-builder-old', 'toId': old})
+        self.live_crew('runner-builder-h1', mark=None)
+        self.mark('runner-builder-h1', 'runner-builder-h1-sid', 'done', handoff=True, successorName='runner-builder-h2')
+        r = self.spawn('kit-lead-2', '--successor', '--state', self.names('runner-builder-kg'))
+        self.assertEqual(r['action'], 'refused')
+        self.assertIn("the kit-lead role for runner's hand-off check refused it: the state file has no line for 2 crew "
+                      'sessions the role answers for that are not closed: runner-builder-lq (asleep, paused), '
+                      'runner-builder-r3 (asleep, ready to close)', r['reason'])
+        for gone in ('runner-builder-old', 'runner-builder-h1', 'runner-builder-kg'):
+            self.assertNotIn(gone, r['reason'])
+        self.assertNotIn('kit-lead-2', [s['argv'][2] for s in self.spawns() if len(s['argv']) > 2])
+        self.assertEqual(self.spawn('kit-lead-2', '--successor', '--state', self.names(
+            'runner-builder-kg', 'runner-builder-lq', 'RUNNER-BUILDER-R3'))['action'], 'started', 'named, any case')
+
+    def test_closing_a_left_out_crew_session_passes_the_hand_off_and_a_longer_name_is_not_its_name(self):
+        self.asleep_crew('runner-builder-r3', 'aaaa0003', mark='done')
+        r = self.spawn('kit-lead-2', '--successor', '--state', self.names('runner-builder-r3b'))
+        self.assertEqual(r['action'], 'refused', 'runner-builder-r3b does not name runner-builder-r3')
+        self.assertIn('Closed runner-builder-r3', self.run_hive('close', '--name', 'runner-builder-r3'))
+        self.assertEqual(self.spawn('kit-lead-2', '--successor', '--state', self.names('nobody'))['action'], 'started')
+
+    def test_another_roles_successor_is_not_asked_to_name_crew(self):
+        self.asleep_crew('runner-builder-r3', 'aaaa0003', mark='done')
+        self.run_hive('role', *self.kit_lead_role(), self_id='peer-0002')
+        self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.names('nobody'))['action'], 'started')
+
+    # --- B: a pause names the landing it waits for (e1210-17) ---
+
+    def test_paused_until_a_landing_is_listed_by_waiting_on_until_new_work_clears_it(self):
+        out = self.run_hive('paused', '--until', 'd598', '--what', 'the R2 stack landing')
+        self.assertIn('work-aa is marked paused, waiting on the R2 stack landing: `waiting-on D598` lists it', out)
+        (x,) = json.loads(self.run_hive('waiting-on', 'D598', '--json'))
+        self.assertEqual((x['name'], x['sessionId'], x['where'], x['what']), ('work-aa', 'me-0001', 'live',
+                                                                             'the R2 stack landing'))
+        self.assertEqual(json.loads(self.run_hive('waiting-on', 'D599', '--json')), [])
+        self.assertIn('work-aa (live; paused', self.run_hive('waiting-on', 'D598'))
+        self.run_hive('work', '--what', 'Edit x.py')
+        self.assertEqual(json.loads(self.run_hive('waiting-on', 'D598', '--json')), [], 'new work clears the pause')
+        self.assertIn('No session is paused waiting on D598.', self.run_hive('waiting-on', 'D598'))
+
+    def test_a_paused_note_ending_until_a_kit_item_is_read_as_one(self):
+        self.run_hive('sent', '--to', 'kit-lead-89',
+                      stdin='Paused from sub-session work-aa: waiting on the (12hx) landing, then my rebase (until (12hx))')
+        (x,) = json.loads(self.run_hive('waiting-on', '(12HX)', '--json'))
+        self.assertEqual((x['name'], x['to']), ('work-aa', 'kit-lead-89'))
+        self.run_hive('paused', '--until', '12hy')
+        (y,) = json.loads(self.run_hive('waiting-on', '12hy', '--json'))
+        self.assertIn('(12hx) landing', y['what'], "a later --until keeps the note's words")
+        self.assertEqual(json.loads(self.run_hive('waiting-on', '12hx', '--json')), [], 'the newer pause holds')
+
+    def test_replay_lq_paused_on_12hx_is_named_when_12hx_lands(self):
+        """lq (12-10) paused on (12hx), which landed 05:39, and nobody woke it. Paused with --until, the landing's
+        `waiting-on` names it, asleep, for the landing step to wake."""
+        sid = self.asleep_crew('runner-builder-lq', 'e6dd9eb6', mark='paused', until='12hx',
+                               what='(12hx) landing (then my rebase and full run)', to='kit-lead-89')
+        (x,) = json.loads(self.run_hive('waiting-on', '(12hx)', '--json'))
+        self.assertEqual((x['name'], x['sessionId'], x['where']), ('runner-builder-lq', sid, 'asleep'))
+        self.add_log({'at': time.time(), 'dir': 'closed', 'from': 'work-aa', 'to': 'runner-builder-lq', 'toId': sid})
+        self.assertEqual(json.loads(self.run_hive('waiting-on', '12hx', '--json')), [], 'closed: nobody to wake')
+
+    # --- C: an asleep finished session closes and leaves the job list (e1210-17) ---
+
+    def test_close_takes_an_asleep_session_with_its_debrief_or_hand_off_and_refuses_one_without(self):
+        bare = self.asleep_crew('runner-builder-b1', 'aaaa0011')
+        p = self.run_hive('close', '--name', 'runner-builder-b1', ok=False, full=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('runner-builder-b1 is asleep and not ready to close; it has sent no final debrief', p.stderr)
+        done = self.asleep_crew('runner-builder-b2', 'aaaa0012', mark='done')
+        handed = self.asleep_crew('runner-builder-b3', 'aaaa0013', mark='done', handoff=True,
+                                  successorName='runner-builder-b4')
+        self.assertIn('Closed runner-builder-b2 (its parent (asleep); it was ready to close)',
+                      self.run_hive('close', '--name', 'runner-builder-b2'))
+        self.assertIn('(asleep, handed off)', self.run_hive('close', '--name', 'runner-builder-b3'))
+        recs = {c['toId']: c for c in self.closed()}
+        self.assertEqual(set(recs), {done, handed})
+        self.assertTrue(all(c['asleep'] for c in recs.values()))
+        self.assertNotIn(bare, recs)
+        argvs = [s['argv'] for s in self.spawns()]
+        self.assertIn(['rm', 'aaaa0012'], argvs)
+        self.assertIn(['rm', 'aaaa0013'], argvs)
+        p = self.run_hive('close', '--name', 'runner-builder-b2', ok=False, full=True)
+        self.assertEqual(p.returncode, 1, 'closed once')
+
+    def test_an_asleep_close_keeps_a_job_whose_tmp_holds_uncommitted_work(self):
+        self.asleep_crew('runner-builder-b2', 'aaaa0012', mark='done')
+        tmp = os.path.join(self.home, '.claude', 'jobs', 'aaaa0012', 'tmp', 'wt')
+        os.makedirs(tmp)
+        subprocess.run(['git', 'init', '-q', tmp], check=True)
+        with open(os.path.join(tmp, 'notes.md'), 'w') as f:
+            f.write('not committed\n')
+        out = self.run_hive('close', '--name', 'runner-builder-b2')
+        self.assertIn('Not removed from the job list: its job aaaa0012 was kept, since', out)
+        self.assertIn('has uncommitted changes', out)
+        self.assertEqual([s for s in self.spawns() if s['argv'][:1] == ['rm']], [])
+        self.assertEqual(len(self.closed()), 1, 'closed all the same')
+        subprocess.run(['git', '-C', tmp, 'add', '.'], check=True)
+        subprocess.run(['git', '-C', tmp, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x'], check=True)
+        sid = self.asleep_crew('runner-builder-b5', 'aaaa0015', mark='done')
+        clone = os.path.join(self.home, '.claude', 'jobs', 'aaaa0015', 'tmp', 'clone')
+        subprocess.run(['git', 'clone', '-q', tmp, clone], check=True)
+        subprocess.run(['git', '-C', clone, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q',
+                        '--allow-empty', '-m', 'local only'], check=True)
+        out = self.run_hive('close', '--name', 'runner-builder-b5')
+        self.assertIn('has commits no remote holds', out, 'a clone of its own with unpushed commits keeps its job')
+        self.asleep_crew('runner-builder-b8', 'aaaa0018', mark='done')
+        clean = os.path.join(self.home, '.claude', 'jobs', 'aaaa0018', 'tmp', 'clone')
+        subprocess.run(['git', 'clone', '-q', tmp, clean], check=True)
+        self.assertNotIn('Not removed', self.run_hive('close', '--name', 'runner-builder-b8'),
+                         'a clean clone its origin holds goes')
+        self.assertEqual([s['argv'] for s in self.spawns() if s['argv'][:1] == ['rm']], [['rm', 'aaaa0018']])
+        self.assertTrue(sid)
+
+    def test_the_leads_turn_end_closes_its_finished_asleep_crew_and_leaves_the_rest(self):
+        done = self.asleep_crew('runner-builder-b2', 'aaaa0012', mark='done')
+        self.asleep_crew('runner-builder-b6', 'aaaa0016', mark='paused')
+        self.live_crew('runner-builder-b7', mark='done')
+        self.run_hive('turn-end', '--turn', 't1')
+        closed = self.closed(wait=15)
+        self.assertEqual([(c['toId'], c['asleep']) for c in closed], [(done, True)])
+        time.sleep(1)
+        self.assertEqual(len(self.closed()), 1, 'the paused one and the live one stay')
+
+    # --- D: a session whose login expired can't run, and its lead hears of it once (e1210-17) ---
+
+    def test_an_expired_login_shows_as_cant_run_and_the_lead_hears_of_it_once(self):
+        self.asleep_crew('runner-builder-c1-8', 'aaaa0018', state='blocked', lines=self.logged_out())
+        with open(os.path.join(self.home, '.claude', 'jobs', 'aaaa0018', 'state.json')) as f:
+            st = json.load(f)
+        st['needs'] = 'login required — run /login · API Error: 401 OAuth access token has expired.'
+        with open(os.path.join(self.home, '.claude', 'jobs', 'aaaa0018', 'state.json'), 'w') as f:
+            json.dump(st, f)
+        self.live_crew('runner-builder-c1-7', lines=self.logged_out())
+        peers = self.run_hive('peers', self_id='peer-0002')
+        self.assertIn("**runner-builder-c1-8** — errand sub-session of work-aa · can't run: login", peers)
+        self.assertNotIn('asks: "login required', peers)
+        self.assertRegex(peers, r"\*\*runner-builder-c1-7\*\* — .*· can't run: login")
+        first = self.run_hive('crew')
+        self.assertIn("can't run: login: runner-builder-c1-8 (asleep), runner-builder-c1-7.", first)
+        self.assertEqual(self.run_hive('crew'), '', 'said once')
+        self.assertEqual(len([r for r in self.log() if r.get('dir') == 'notice']), 2)
+
+    def test_a_dead_login_closes_only_once_its_work_has_a_named_holder(self):
+        self.asleep_crew('runner-builder-c1-8', 'aaaa0018', state='blocked', lines=self.logged_out())
+        self.live_crew('runner-builder-c1-9')
+        p = self.run_hive('close', '--name', 'runner-builder-c1-8', ok=False, full=True)
+        self.assertIn("is asleep and can't run: login", p.stderr)
+        self.assertIn('--moved-to <that session>', p.stderr)
+        p = self.run_hive('close', '--name', 'runner-builder-c1-8', '--moved-to', 'nobody-1', ok=False, full=True)
+        self.assertIn('names no live session or sub-session', p.stderr)
+        out = self.run_hive('close', '--name', 'runner-builder-c1-8', '--moved-to', 'runner-builder-c1-9')
+        self.assertIn("Closed runner-builder-c1-8 (its parent (asleep, can't run: login); its work is with "
+                      'runner-builder-c1-9)', out)
+        self.assertEqual(self.closed()[0]['movedTo'], 'runner-builder-c1-9')
+
+
 if __name__ == '__main__':
     unittest.main()

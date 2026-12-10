@@ -186,4 +186,45 @@ function waitingOn(sessionId) {
   return null;
 }
 
-module.exports = { parkedJob, waitingOn };
+// ---- crash leftovers (e1210-17 E) ---------------------------------------------------------------
+// A job Claude Code marked `failed` (its process died under it: 12-10 05:24, a crash) leaves a "not running" row.
+// It is a leftover once its session went on or was closed: a newer job carries the same name (a resumed copy,
+// `claude --bg --resume`, which keeps the name and forks a new id), a job's transcript forked it, or the hive
+// logged that name closed after the failed job began. Any other failed job keeps its row: its work may be lost.
+//   failedSpent(sessionId, names, closedNameAt) -> true for such a leftover; closedNameAt(name) -> ms or 0
+const named = new Map(); // job dir -> { name, created }, read once: a job's name and start don't change
+
+function jobIndex() {
+  forkedIds(); // lists every job dir into forks.seen
+  for (const dir of forks.seen.keys()) {
+    if (named.has(dir)) continue;
+    let s = null;
+    try { s = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')); } catch { continue; }
+    if (s && typeof s === 'object') named.set(dir, { name: typeof s.name === 'string' ? s.name : '', created: Date.parse(s.createdAt || '') || 0 });
+  }
+  return named;
+}
+
+function failedSpent(sessionId, names = [], closedNameAt = () => 0) {
+  if (typeof sessionId !== 'string' || sessionId.length < 8) return false;
+  for (const d of configDirs()) {
+    const dir = path.join(d, sessionId.slice(0, 8));
+    let s;
+    try { s = JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')); } catch { continue; }
+    if (!s || typeof s !== 'object' || s.sessionId !== sessionId) continue;
+    if (s.state !== 'failed') return false;
+    if (forkedIds().has(sessionId)) return true;
+    const created = Date.parse(s.createdAt || '') || 0;
+    const own = typeof s.name === 'string' ? s.name : '';
+    for (const n of new Set([own, ...names].filter(x => typeof x === 'string' && x))) {
+      const at = closedNameAt(n);
+      if (at && at >= created) return true;
+    }
+    if (!own) return false;
+    for (const [other, j] of jobIndex()) if (other !== dir && j.name === own && j.created > created) return true;
+    return false;
+  }
+  return false;
+}
+
+module.exports = { parkedJob, waitingOn, failedSpent };

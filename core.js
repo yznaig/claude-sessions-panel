@@ -906,7 +906,7 @@ function start(host) {
     noRemovedList: () => cfg().get('noRemovedList'),
     removedClearMs: () => (cfg().get('removedClearHours') || 12) * 3600e3,
     autoCloseMs: () => { const h = cfg().get('autoCloseHours'); return (typeof h === 'number' && h >= 0 ? h : 4) * 3600e3; },
-    live: readRegistry(), ended: () => readRegistry(true), parkedJob: jobs.parkedJob,
+    live: readRegistry(), ended: () => readRegistry(true), parkedJob: jobs.parkedJob, failedSpent: jobs.failedSpent,
     lineage: makeLineage(transcripts.transcriptFor),
   }, host.carried);
   // A look at the registry and the trail; plays the sounds the changes call for.

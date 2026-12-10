@@ -408,8 +408,10 @@ class CarriedOn {
 // ---- the list ---------------------------------------------------------------------------------
 
 class SessionList {
-  constructor({ store, transcripts, procs, hive, autoColors, noRemovedList, scope, now, removedClearMs, autoCloseMs, live, ended, parkedJob, lineage }, carried) {
+  constructor({ store, transcripts, procs, hive, autoColors, noRemovedList, scope, now, removedClearMs, autoCloseMs, live, ended, parkedJob, failedSpent, lineage }, carried) {
     this.hive = hive || null;
+    // A crash leftover (jobs.js, e1210-17 E): a failed job whose session went on as a newer job or was closed.
+    this.failedSpent = failedSpent || (() => false);
     // Which live session carries on which stopped one (lineage.js); none: no rows are merged.
     this.lineage = lineage || null;
     // A background session Claude Code retired after an hour at its prompt (jobs.js): kept, as asleep.
@@ -588,7 +590,7 @@ class SessionList {
       entry: this.entryOf(r, now),
       keep: !this.removed.has(r.sessionId) && !((r.status || 'idle') === 'idle' && this.transcripts.readTranscript(r).closed),
     }));
-    const isGhost = (id, e) => now - (e.since || e.startedAt || 0) > GHOST_MS && !this.transcripts.readTranscript({ sessionId: id, cwd: e.cwd }).file;
+    const isGhost = (id, e) => (now - (e.since || e.startedAt || 0) > GHOST_MS && !this.transcripts.readTranscript({ sessionId: id, cwd: e.cwd }).file) || this.spent(e);
     const gone = this.carryOn(regs, now);
     this.closedToRemoved();
     this.saved.rebuild({ live, liveIds: this.liveIds, isRemoved: id => this.removed.has(id) || gone.has(id), isClosed, isGhost, now });
@@ -606,6 +608,12 @@ class SessionList {
   closedOff(id, cwd) {
     const at = this.hive && this.hive.closedAt ? this.hive.closedAt(id) : 0;
     return !!at && this.transcripts.lastWrite({ sessionId: id, cwd }) <= at + CLOSED_MOVED_ON_MS;
+  }
+  // A crash leftover leaves the panel, not into Removed (e1210-17 E): Claude Code marked its job failed, and its
+  // session went on as a newer job by the same name or the hive closed that name since.
+  spent(e) {
+    const closedNameAt = n => (this.hive && this.hive.closedNameAt ? this.hive.closedNameAt(n) : 0);
+    return !!e && this.failedSpent(e.id, [e.handle], closedNameAt);
   }
   // A stopped crew session that is finished leaves the panel, not into Removed: the hive closed it, or it handed
   // its work to a successor (its hand-off mark, or a successor's record naming it). One that died with nobody
@@ -982,7 +990,7 @@ class SessionList {
       if (!dismissed && !this.saved.listed.has(e.id)) continue;
       if (dismissed && this.removed.expired(e.id, now, clearMs)) continue;
       if (!shown(e.cwd)) continue;
-      if (this.crewFinished(e)) continue;
+      if (this.crewFinished(e) || this.spent(e)) continue;
       rows.push(this.offlineRow(e, dismissed, marks));
     }
     // Running sessions.
@@ -1025,7 +1033,7 @@ class SessionList {
     const listed = new Set(rows.map(x => x.id));
     for (const [id, f] of this.folders.filed) {
       if (listed.has(id) || this.liveIds.has(id) || this.removed.has(id) || gone.has(id)) continue;
-      if (!shown(f.entry.cwd) || this.crewFinished(f.entry)) continue;
+      if (!shown(f.entry.cwd) || this.crewFinished(f.entry) || this.spent(f.entry)) continue;
       rows.push(this.offlineRow(f.entry, false, marks));
     }
     // Sessions started many times a day (a kit's builders, triage, kit leads: the crew) leave no row in

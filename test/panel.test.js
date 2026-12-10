@@ -2453,6 +2453,56 @@ withHarness('auto-close: a lead resumed under a new id keeps its role\'s protect
   assert.ok(b.alive(), 'the resumed desk is not stopped'); eq(h.row('other').status, 'asleep');
 });
 
+// ---- crash leftovers leave (e1210-17 E) ------------------------------------------------------------
+
+// The daemon's record for a job whose process died under it (12-10 05:24): `failed`.
+function failedJob(h, name, regName, created) {
+  const id = h.id(name);
+  const dir = path.join(h.home, '.claude/jobs', id.slice(0, 8));
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ state: 'failed', sessionId: id, name: regName,
+    createdAt: new Date(created).toISOString(), updatedAt: new Date(h.now).toISOString() }));
+}
+// A later job by the same name: `claude --bg --resume` carried the session on under a new id.
+function laterJob(h, name, regName, created, state = 'stopped') {
+  const id = h.id(name);
+  const dir = path.join(h.home, '.claude/jobs', id.slice(0, 8));
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ state, sessionId: id, name: regName,
+    createdAt: new Date(created).toISOString(), updatedAt: new Date(h.now).toISOString() }));
+}
+
+withHarness('a failed job whose session went on as a newer job, or that the hive closed by name, leaves; another stays', async h => {
+  const sessions = [['dsk', 'desk-96'], ['ops', 'aws-move-op13'], ['stg', 'staging-move-now'], ['crw', 'runner-builder-mc']]
+    .map(([n, reg]) => [n, reg, h.session(n, { bg: true, regName: reg, transcript: [L.stamped('Working.', h.now)] })]);
+  h.start(); h.step();
+  h.stop();   // the crash: VS Code and every session go down together
+  for (const [n, reg, s] of sessions) { await s.end(); failedJob(h, n, reg, h.now - 2 * H); }
+  h.advance(60e3); h.start(); h.step();
+  for (const [n] of sessions) eq(h.row(n).status, 'offline', `${n}: not running, before anything carries it on`);
+  laterJob(h, 'cpd', 'desk-96', h.now);                 // resumed under a new id, then stopped
+  laterJob(h, 'cpc', 'runner-builder-mc', h.now);       // a crew copy, which the hive then closed
+  h.hive({ dir: 'closed', from: 'kit-lead-90', fromId: h.id('kit-lead-90'), workspace: h.proj, to: 'aws-move-op13', toId: h.id('cpo'), as: 'its parent' });
+  h.step();
+  eq(h.row('dsk'), undefined, 'a newer job carries the same session');
+  eq(h.row('ops'), undefined, 'the hive closed that name since the job began');
+  eq(h.row('crw'), undefined);
+  eq(h.row('stg').status, 'offline', 'nothing carried it on: its work may be lost, so it stays');
+  eq(h.rows.filter(r => r.dismissed).length, 0, 'gone, not into Removed');
+  h.restart();
+  eq(h.row('dsk'), undefined); eq(h.row('ops'), undefined); eq(h.row('stg').status, 'offline');
+});
+
+withHarness('a closed name from before the failed job began does not hide it', async h => {
+  const s = h.session('old', { bg: true, regName: 'desk-95', transcript: [L.stamped('Working.', h.now)] });
+  h.hive({ dir: 'closed', from: 'desk-94', fromId: h.id('desk-94'), workspace: h.proj, to: 'desk-95', toId: h.id('od95'), as: 'its parent' });
+  h.advance(H);
+  h.start(); h.step(); h.stop();
+  await s.end(); failedJob(h, 'old', 'desk-95', h.now - 30 * 60e3);
+  h.advance(60e3); h.start(); h.step();
+  eq(h.row('old').status, 'offline');
+});
+
 // ---- finished crew sessions leave; closed sessions are not read as asleep (e1208-24) ----------
 
 // `hive.py close` as it logs it: `by` closed `name`.
