@@ -1408,14 +1408,14 @@ def cmd_turn_end(a):
 TRAIL = os.path.join(HOME, '.claude', 'session-trail')   # <session id>.json: the session-trail mod's shown/hidden
 
 
-HIVE_PROMPT = re.compile(r'\s*(?:\[session hive\b|\[keep going\]|\[new job\]|\[Subagent hand-back\]'
+HIVE_PROMPT = re.compile(r'\s*(?:\[session hive\b|\[keep going\]|\[new job\]|\[Subagent hand-back\]|\[auto-resume\]'
                          r'|<cross-session-message\b|<agent-message\b|<task-notification>)')
 
 
 def hive_prompt(text):
     """Whether a user turn's words are a prompt the hive or Claude Code wrote, not the user's typing: a wake's prompt,
     a spawn's brief, a `[keep going]` or `[new job]` note, another session's or a subagent's message, a task
-    notification. Claude Code stamps the prompt a session is resumed with `human`, like a typed one (12-08: the
+    notification, command-hq's auto-resume restart (12-10: it kept runner-builder-a267d from closing). Claude Code stamps the prompt a session is resumed with `human`, like a typed one (12-08: the
     wake of a closed runner-builder-a267i read as the user typing to it, and kept it from closing for good)."""
     return bool(text) and bool(HIVE_PROMPT.match(text) or BRIEF_OPENING.match(text))
 
@@ -1541,7 +1541,8 @@ def write_unmarked(mark, name, sid, cwd, me):
 
 CLOSING = os.path.join(HIVE, 'closing')   # <session id>: when a successor last started closing it (once-guard)
 CLOSING_RETRY_SECONDS = 600
-TYPED_CHECK = 2   # the typed_since a "for good" stamp was written by: 2 leaves out the hive's own prompts (0.27.1)
+TYPED_CHECK = 3   # the typed_since a "for good" stamp was written by: 2 leaves out the hive's own prompts (0.27.1),
+# 3 auto-resume's restart prompt (0.32.1)
 
 
 def closing_stamp(session_id):
@@ -3728,9 +3729,10 @@ def cmd_crew_sweep(a):
             if time.time() - os.path.getmtime(stamp) < CLOSING_RETRY_SECONDS:
                 continue
             with open(stamp) as f:
-                if json.load(f).get('for good'):
+                kept = json.load(f)
+                if kept.get('for good') and kept.get('check', 0) >= TYPED_CHECK:
                     continue
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError, TypeError):
             pass
         os.makedirs(CLOSING, exist_ok=True)
         import io, contextlib
@@ -3746,7 +3748,8 @@ def cmd_crew_sweep(a):
         typed = 'but the user typed to it since.' in said.getvalue()
         with open(stamp, 'w') as f:
             f.write(json.dumps({'at': time.time(), 'by': me.get('name'), 'asleep': True,
-                                **({'for good': True, 'why': 'the user typed to it'} if typed else {})}))
+                                **({'for good': True, 'why': 'the user typed to it', 'check': TYPED_CHECK}
+                                   if typed else {})}))
         if code == 0:
             print(c['name'])
     return 0

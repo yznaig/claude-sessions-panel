@@ -4166,6 +4166,22 @@ class CrewPileup(unittest.TestCase):
         self.assertEqual([m['successorName'] for m in self.log() if m.get('dir') == 'done' and m.get('fromId') == sid],
                          ['runner-builder-l2'])
 
+    def test_an_auto_resume_restart_is_no_turn_the_user_typed_and_an_older_sweep_stamp_is_tried_again(self):
+        """runner-builder-a267d (12-10): command-hq's auto-resume restarted it a day after its hand-off; it answered
+        "Nothing is left for this session", and the restart prompt read as the user typing, so it never closed."""
+        resumed = [{'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': self.iso(time.time() - 4000),
+                    'message': {'content': '[auto-resume] Your last turn was cut off (killed mid-work, 12-07 20:36). '
+                                           'Continue from where you stopped.'}}]
+        sid = self.asleep_crew('runner-builder-ar', 'aaaa0039', lines=resumed)
+        self.handed_to('runner-builder-ar', sid, 'runner-builder-ar2')
+        stamps = os.path.join(self.home, '.claude', 'session-hive', 'closing')
+        os.makedirs(stamps, exist_ok=True)
+        with open(os.path.join(stamps, sid), 'w') as f:   # the sweep's stamp from before 0.32.1: kept for good
+            json.dump({'at': time.time() - 4000, 'for good': True, 'why': 'the user typed to it'}, f)
+        os.utime(os.path.join(stamps, sid), (time.time() - 4000,) * 2)
+        self.run_hive('turn-end', '--turn', 't1')
+        self.assertEqual([c['toId'] for c in self.closed(wait=15)], [sid])
+
     def test_the_leads_turn_end_closes_an_asleep_unmarked_hand_off_and_its_hand_off_check_skips_it(self):
         sid = self.asleep_crew('runner-builder-s1', 'aaaa0036')
         self.handed_to('runner-builder-s1', sid, 'runner-builder-s2')
