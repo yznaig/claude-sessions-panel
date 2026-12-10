@@ -57,7 +57,9 @@ function discover(home = os.homedir()) {
 // Two folders signed in to the same Claude account (a runner lane beside the everyday login, say)
 // read the same usage, so they make one card named after both ("default + personal"). Grouped by
 // the profile's accountUuid; a login with no profile stays a card of its own. The card keeps the
-// first folder's id and dir, so its cached reading and Wake carry over.
+// first folder's id and dir, so Wake carries over; its last reading is kept by account (cacheKey),
+// so a folder that leaves the group (the everyday login switched to another account) keeps the
+// account's last reading and reset times instead of falling back to its own old one.
 function mergeSameAccount(accounts, uuidOf) {
   const out = [];
   const byUuid = new Map();
@@ -69,11 +71,23 @@ function mergeSameAccount(accounts, uuidOf) {
       card.label = card.members.map(m => m.label).join(' + ');
       continue;
     }
-    const fresh = { ...a, members: [a] };
+    const fresh = { ...a, uuid: uuid || null, members: [a] };
     if (uuid) byUuid.set(uuid, fresh);
     out.push(fresh);
   }
   return out;
+}
+
+// Where a card's last reading is kept: by account when the profile names one, else by folder.
+function cacheKey(acct) { return acct.uuid ? `claude:${acct.uuid}` : acct.id; }
+
+// The last reading for a card: its account's, else (a cache from before 0.45.0, kept by folder)
+// the folder's, unless that one is marked as another account's.
+function lastReading(last, acct) {
+  const own = last[cacheKey(acct)];
+  if (own) return own;
+  const legacy = last[acct.id];
+  return legacy && (!legacy.uuid || legacy.uuid === acct.uuid) ? legacy : null;
 }
 
 function accounts(home = os.homedir()) {
@@ -165,13 +179,15 @@ function claudeProfile(acct, home = os.homedir()) {
 
 // Of a card's folders, the first whose token hasn't expired; else the first. Any one reads the
 // account's usage, so a merged card is asleep only when every folder's token is.
+function tokenLive(dir, now = Date.now()) {
+  const c = readJson(path.join(dir, '.credentials.json'));
+  const o = c && c.claudeAiOauth;
+  return !!(o && o.accessToken && !(o.expiresAt && o.expiresAt < now));
+}
+
 function liveLogin(acct, now = Date.now()) {
   const members = acct.members || [acct];
-  return members.find(m => {
-    const c = readJson(path.join(m.dir, '.credentials.json'));
-    const o = c && c.claudeAiOauth;
-    return o && o.accessToken && !(o.expiresAt && o.expiresAt < now);
-  }) || members[0];
+  return members.find(m => tokenLive(m.dir, now)) || members[0];
 }
 
 async function readClaude(acct) {
@@ -213,6 +229,9 @@ async function readOne(acct) {
 
 // Wake: one print-mode prompt on that login, so Claude Code renews its token. No tools, no MCP,
 // no saved session; run from the temp folder so no project's settings or hooks load.
+// Claude Code renews the token before it sends the prompt, so a login that is out of usage
+// renews and then exits with "You've hit your weekly limit": a renewed token is a wake, whatever
+// the exit code; only a token still expired afterwards is reported as a failure.
 function wakeClaude(acct) {
   const env = { ...process.env };
   if (acct.isDefault) delete env.CLAUDE_CONFIG_DIR; else env.CLAUDE_CONFIG_DIR = acct.dir;
@@ -220,7 +239,8 @@ function wakeClaude(acct) {
   const args = ['-p', 'Reply with the single word: ok', '--model', 'haiku', '--no-session-persistence', '--strict-mcp-config', '--tools', ''];
   return new Promise(resolve => {
     execFile('claude', args, { env, cwd: os.tmpdir(), timeout: 90000 }, (err, stdout, stderr) => {
-      resolve(err ? (String(stderr || '').trim().split('\n').pop() || err.message) : null);
+      if (!err || tokenLive(acct.dir)) resolve(null);
+      else resolve(String(stderr || '').trim().split('\n').pop() || err.message);
     });
   });
 }
@@ -257,8 +277,8 @@ function start(host) {
 
   function cardFor(acct, reading) {
     const now = Date.now();
-    const prev = last[acct.id];
-    if (reading.state === 'ok') last[acct.id] = { windows: reading.windows, readAt: now };
+    const prev = lastReading(last, acct);
+    if (reading.state === 'ok') last[cacheKey(acct)] = { windows: reading.windows, readAt: now, uuid: acct.uuid || undefined, plan: prev && prev.plan };
     const shown = reading.state === 'ok' ? reading : { ...reading, windows: prev ? prev.windows : [], stale: !!prev, readAt: prev ? prev.readAt : null };
     const folders = (acct.members || [acct]).map(m => `~/${m.id}`);
     return { id: acct.id, kind: acct.kind, label: acct.label, folders, plan: reading.plan || (prev && prev.plan) || '', email: reading.email || '', ...shown, readAt: reading.state === 'ok' ? now : shown.readAt };
@@ -271,9 +291,9 @@ function start(host) {
     const targets = onlyId ? found.filter(a => a.id === onlyId) : found;
     const readings = await Promise.all(targets.map(readOne));
     const fresh = targets.map((a, i) => cardFor(a, readings[i]));
+    targets.forEach((a, i) => { const k = cacheKey(a); if (last[k] && fresh[i].plan) last[k].plan = fresh[i].plan; });
     if (onlyId) cards = cards.map(c => fresh.find(f => f.id === c.id) || c);
     else { cards = fresh; refreshedAt = Date.now(); refreshing = false; }
-    for (const c of fresh) if (last[c.id] && c.plan) last[c.id].plan = c.plan;
     void context.globalState.update(CACHE_KEY, last);
     push();
   }
@@ -314,4 +334,4 @@ function start(host) {
   };
 }
 
-module.exports = { start, discover, accounts, mergeSameAccount, readOne, wakeClaude, claudeWindows, codexWindows, claudePlan, windowName };
+module.exports = { start, discover, accounts, mergeSameAccount, cacheKey, lastReading, tokenLive, readOne, wakeClaude, claudeWindows, codexWindows, claudePlan, windowName };

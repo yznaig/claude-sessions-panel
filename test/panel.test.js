@@ -1789,6 +1789,41 @@ test('usage: two folders on one Claude account make one card, read through the f
   } finally { https.get = get; fs.rmSync(home, { recursive: true, force: true }); }
 });
 
+test('usage: a last reading follows the account, so a folder that leaves a merged card keeps it', () => {
+  const usage = require('../usage');
+  // Before: ~/.claude and ~/.claude-personal were both on acct-p, one card read through ~/.claude.
+  const merged = usage.mergeSameAccount([
+    { id: '.claude', kind: 'claude', label: 'default' },
+    { id: '.claude-personal', kind: 'claude', label: 'personal' },
+  ], () => 'acct-p')[0];
+  eq(merged.uuid, 'acct-p');
+  const last = { [usage.cacheKey(merged)]: { windows: [{ label: 'Weekly', percent: 100 }], readAt: 5, uuid: 'acct-p' } };
+  // After ~/.claude switches account, ~/.claude-personal is a card of its own and still finds it.
+  const [mine, personal] = usage.mergeSameAccount([
+    { id: '.claude', kind: 'claude', label: 'default' },
+    { id: '.claude-personal', kind: 'claude', label: 'personal' },
+  ], a => (a.id === '.claude' ? 'acct-w' : 'acct-p'));
+  eq(usage.lastReading(last, personal).windows[0].percent, 100);
+  eq(usage.lastReading(last, mine), null);
+  // A cache kept by folder (before 0.45.0) still serves, unless it is marked as another account's.
+  eq(usage.lastReading({ '.claude-personal': { readAt: 1 } }, personal).readAt, 1);
+  eq(usage.lastReading({ '.claude': { readAt: 1, uuid: 'acct-p' } }, mine), null);
+  // Codex and profile-less logins stay kept by folder.
+  eq(usage.cacheKey({ id: '.codex', kind: 'codex' }), '.codex');
+});
+
+test('usage: Wake counts a renewed token as woken, even when the prompt is refused for usage', () => {
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const usage = require('../usage');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-wake-'));
+  try {
+    fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 't', expiresAt: Date.now() - H } }));
+    eq(usage.tokenLive(dir), false);
+    fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 't', expiresAt: Date.now() + H } }));
+    eq(usage.tokenLive(dir), true);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('usage: the plan tier follows the profile in .claude.json, not the stale sign-in copy', () => {
   const usage = require('../usage');
   const creds = { claudeAiOauth: { subscriptionType: 'max', rateLimitTier: 'default_claude_max_5x' } };
