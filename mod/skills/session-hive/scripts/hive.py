@@ -1504,6 +1504,41 @@ def closable_handed_off(pred, since, rows=None):
     return None
 
 
+def unmarked_handoff(sid, name, kids=None):
+    """The crew hand-off a session made that no mark records, as the mark it would have written, or None. spawn marks
+    a crew hand-off only with nothing but watches open, and later only its successor's close worker writes the mark,
+    while both are live (e1208-24); one that fell asleep first, or whose successor moved on, stayed unmarked, so
+    nobody could close it (12-10: eight of the kit's crew). Its hand-off record (children.json) names it by id, or by
+    name for a copy a wake resumed. A mark it wrote at or after the hand-off (a debrief, a pause, new work) is its
+    newer word, and that holds instead."""
+    kid = handoff_of(sid, name, kids)
+    if not kid:
+        return None
+    at, ids = kid.get('at') or 0, {sid, kid.get('successorOfId')}
+    # Any copy's word counts (a wake resumes it under a new id); a hand-off mark is the same hand-off, not a newer word.
+    if any(m.get('at', 0) >= at and not m.get('handoff') and (m.get('fromId') in ids or m.get('from') == name)
+           for m in log_index()['marks'].values()):
+        return None
+    return {'dir': 'done', 'at': at, 'handoff': True, 'successorName': kid.get('name'), 'unmarked': True}
+
+
+def handoff_of(sid, name, kids=None):
+    """The newest crew hand-off record (children.json) naming this session as the one it took over from, by id, or by
+    name for a copy a wake resumed, or None."""
+    if not sid or not crew_name(name):
+        return None
+    found = [k for k in (children() if kids is None else kids) if handoff_record(k)
+             and (k.get('successorOfId') == sid or k.get('successorOf') == name)]
+    return max(found, key=lambda k: k.get('at') or 0) if found else None
+
+
+def write_unmarked(mark, name, sid, cwd, me):
+    """Logs the hand-off mark an unmarked hand-off (unmarked_handoff) would have had, as the close worker does."""
+    append(LOG, {'at': time.time(), 'dir': 'done', 'from': name, 'fromId': sid,
+                 'workspace': os.path.abspath(cwd or os.getcwd()), 'how': f"handed off to {mark['successorName']}",
+                 'handoff': True, 'successorName': mark['successorName'], 'by': me.get('name')})
+
+
 CLOSING = os.path.join(HIVE, 'closing')   # <session id>: when a successor last started closing it (once-guard)
 CLOSING_RETRY_SECONDS = 600
 TYPED_CHECK = 2   # the typed_since a "for good" stamp was written by: 2 leaves out the hive's own prompts (0.27.1)
@@ -2388,7 +2423,8 @@ def routed_crew(key, reg=None, jobs=None, now=None, handed=False):
     reg = registry() if reg is None else reg
     now = now or time.time()
     marks = log_index()['marks']
-    kids = [k for k in children() if k.get('name') and not k.get('successor') and on_route(k.get('route'), key)]
+    all_kids = children()
+    kids = [k for k in all_kids if k.get('name') and not k.get('successor') and on_route(k.get('route'), key)]
     live = {r.get('sessionId') for r in reg.values()}
     newest, carried = None, None
     out, seen = [], set()
@@ -2422,6 +2458,8 @@ def routed_crew(key, reg=None, jobs=None, now=None, handed=False):
                 continue   # closed asleep, or closed live with the daemon's record saying done after
             sid, where = job.get('sessionId'), 'asleep'
         mark = marks.get(sid) or {}
+        if where == 'asleep' and not mark.get('handoff'):   # asleep, so nothing of its own is open (e1210-17 C)
+            mark = unmarked_handoff(sid, name, kids=all_kids) or mark
         if mark.get('handoff') and not handed:
             continue
         out.append({'name': name, 'where': where, 'sessionId': sid, 'mark': mark.get('dir'),
@@ -3118,12 +3156,19 @@ def clear_mark(me, a, by):
     if not m:
         was = inherited_pause(me)
         if not was:
-            return False
+            kid = handoff_of(me.get('sessionId'), me.get('name'))
+            if not kid or kid.get('successorOfId') == me.get('sessionId'):
+                return False   # the session that handed off: an edit after it is no new work (e1208-24)
+            set_mark(me, a, 'cleared', by=short(by, 80), was='handed off')   # a woken copy's new work (e1210-17 C)
+            return True
         append(LOG, {'at': time.time(), 'dir': 'cleared', 'from': me.get('name'), 'fromId': was['fromId'],
                      'by': short(by, 80), 'was': 'paused', 'clearedBy': me.get('sessionId')})
         return True
     if m.get('dir') == 'cleared' or m.get('handoff'):   # a crew hand-off's mark holds
         return False
+    kid = handoff_of(me.get('sessionId'), me.get('name'))
+    if kid and kid.get('successorOfId') == me.get('sessionId') and (kid.get('at') or 0) > m.get('at', 0):
+        return False   # its own unmarked hand-off came after this mark: an edit since is no new work (e1208-24)
     set_mark(me, a, 'cleared', by=short(by, 80), was=m['dir'])
     return True
 
@@ -3367,6 +3412,13 @@ def close_one(a, out):
                          'how': f"handed off to {me.get('name')}", 'handoff': True,
                          'successorName': me.get('name'), 'by': me.get('name')})
     mark = mark_of(target.get('sessionId'))
+    unmarked = None if moved or (mark and mark.get('handoff')) else unmarked_handoff(target.get('sessionId'), name)
+    if unmarked:   # a crew hand-off no mark records: closed as one, by its successor or the role (e1210-17 C)
+        held = leads_still(target.get('sessionId'))
+        if held:
+            print(f'Not closed: {name} handed off, but it still holds {held}.', file=sys.stderr)
+            return 1
+        mark = unmarked
     if moved:   # an expired login (e1210-17 D): closed once its work has a new holder, with no debrief of its own
         if mark and mark.get('dir') == 'done':
             print(f'Not closed: --moved-to is for a session whose login expired; {name} finished, so close it without '
@@ -3393,6 +3445,10 @@ def close_one(a, out):
     if (target.get('status') or 'idle') not in (('idle', 'watching', 'shell') if handed else ('idle',)):
         print(f"Not closed: {name} is {target.get('status')}, not idle.", file=sys.stderr)
         return 1
+    path = transcript_of(target.get('sessionId') or '')
+    if handed and rows is None and (not path or not os.access(path, os.R_OK)):   # its tasks and typed turns are there
+        print(f"Not closed: {name} handed off, but its transcript can't be read.", file=sys.stderr)
+        return 1
     rows = transcript_rows(transcript_of(target.get('sessionId') or '')) if rows is None else rows
     if handed and typed_since(rows, mark.get('at') or 0):
         out['typed'] = True
@@ -3415,6 +3471,8 @@ def close_one(a, out):
     if failed:
         print(f'Not closed: {failed}.', file=sys.stderr)
         return 1
+    if unmarked:
+        write_unmarked(unmarked, name, target.get('sessionId'), target.get('cwd'), me)
     if handed:
         why += ' (handed off)'
     if moved:
@@ -3568,6 +3626,8 @@ def close_asleep(a, me, reg):
         return 1
     mark = mark_of(sid)
     moved = getattr(a, 'moved_to', None)
+    unmarked = None if moved or (mark and mark.get('handoff')) else unmarked_handoff(sid, name)
+    mark = unmarked or mark   # a crew hand-off no mark records closes as one (e1210-17 C)
     path = transcript_of(sid) or st.get('linkScanPath')
     if not mark or mark.get('dir') != 'done':
         if login_dead(path, st):
@@ -3586,16 +3646,21 @@ def close_asleep(a, me, reg):
               f"{'hand-off' if mark.get('handoff') else 'final debrief'} went out), so close it without it.",
               file=sys.stderr)
         return 1
-    elif mark.get('handoff') and (not path or not os.path.isfile(path)):
+    elif mark.get('handoff') and (not path or not os.path.isfile(path) or not os.access(path, os.R_OK)):
         print(f"Not closed: {name} handed off, but its transcript can't be read to see whether the user typed to it "
               'since; try again later.', file=sys.stderr)
         return 1
     elif mark.get('handoff') and typed_since(transcript_rows(path), mark.get('at') or 0):
         print(f'Not closed: {name} handed off, but the user typed to it since.', file=sys.stderr)
         return 1
+    elif mark.get('handoff') and leads_still(sid):
+        print(f'Not closed: {name} handed off, but it still holds {leads_still(sid)}.', file=sys.stderr)
+        return 1
     if not still_asleep(st):   # the last safe point: nothing reopened or resumed it while it was being checked
         print(f'Not closed: {name} changed while it was being checked; try again.', file=sys.stderr)
         return 1
+    if unmarked:
+        write_unmarked(unmarked, name, sid, st.get('cwd'), me)
     why += ' (asleep' + (', handed off' if (mark or {}).get('handoff') else '') + (f', {CANT_RUN}' if moved else '') + ')'
     append(LOG, {'at': time.time(), 'dir': 'closed', **stamp_of(me, a), 'to': name, 'toId': sid, 'as': why,
                  'asleep': True, **({'movedTo': moved} if moved else {})})

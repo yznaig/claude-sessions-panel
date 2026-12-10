@@ -4062,6 +4062,118 @@ class CrewPileup(unittest.TestCase):
         time.sleep(1)
         self.assertEqual(len(self.closed()), 1, 'the paused one, the live one and the hand-off typed to since stay')
 
+    # --- C: a crew hand-off no mark records (spawn found a task open) still closes as one (e1210-17) ---
+
+    def handed_to(self, name, sid, successor, at=None):
+        """The children.json record of `name`'s `spawn --successor` (a crew hand-off), with no hand-off mark."""
+        self.kid(successor, successorOf=name, successorOfId=sid, state=f'/tmp/state-{name}.md',
+                 at=at or time.time() - 4100)
+
+    def test_the_role_closes_an_asleep_crew_hand_off_that_no_mark_records(self):
+        """12-10: kit-lead-93's close refused runner-builder-b214f and 7 more, each handed off with a task still open,
+        so no mark was written, and only a live successor's close worker writes it later."""
+        sid = self.job('runner-builder-b1', 'aaaa0031')
+        self.kid('runner-builder-b1', bgId='aaaa0031', parentId='gone-0009')
+        self.add_log({'at': time.time() - 4200, 'dir': 'paused', 'from': 'runner-builder-b1', 'fromId': sid,
+                      'what': 'a lock'})
+        self.handed_to('runner-builder-b1', sid, 'runner-builder-b1b')
+        out = self.run_hive('close', '--name', 'runner-builder-b1')
+        self.assertIn('Closed runner-builder-b1 (the kit-lead for runner (asleep, handed off); it was ready to close)', out)
+        mark = [x for x in self.log() if x.get('dir') == 'done' and x.get('fromId') == sid]
+        self.assertEqual([(m['handoff'], m['successorName'], m['by'], m['how']) for m in mark],
+                         [(True, 'runner-builder-b1b', 'work-aa', 'handed off to runner-builder-b1b')])
+        self.assertEqual([c['toId'] for c in self.closed()], [sid])
+        self.assertIn(['rm', 'aaaa0031'], [s['argv'] for s in self.spawns()])
+
+    def test_a_crew_hand_off_with_no_mark_is_refused_after_a_newer_word_of_its_own_or_the_users(self):
+        for short, (kind, said) in zip(('aaaa0032', 'aaaa0033'), (('paused', 'is paused, waiting on a lock'),
+                                                                   ('cleared', 'started new work after its debrief'))):
+            name = f'runner-builder-{kind}'
+            sid = self.asleep_crew(name, short)
+            self.handed_to(name, sid, name + '2')
+            self.add_log({'at': time.time() - 4050, 'dir': kind, 'from': name, 'fromId': sid, 'what': 'a lock'})
+            p = self.run_hive('close', '--name', name, ok=False, full=True)
+            self.assertEqual(p.returncode, 1, kind)
+            self.assertIn(f'{name} is asleep and not ready to close; it {said}', p.stderr)
+        typed = [{'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': self.iso(time.time() - 4000),
+                  'message': {'content': 'keep this one going please'}}]
+        sid = self.asleep_crew('runner-builder-t1', 'aaaa0034', lines=typed)
+        self.handed_to('runner-builder-t1', sid, 'runner-builder-t2')
+        p = self.run_hive('close', '--name', 'runner-builder-t1', ok=False, full=True)
+        self.assertIn('runner-builder-t1 handed off, but the user typed to it since', p.stderr)
+        sid = self.asleep_crew('runner-builder-d1', 'aaaa0037', lines=typed)
+        self.add_log({'at': time.time() - 4200, 'dir': 'done', 'from': 'runner-builder-d1', 'fromId': sid})
+        self.handed_to('runner-builder-d1', sid, 'runner-builder-d2')
+        p = self.run_hive('close', '--name', 'runner-builder-d1', ok=False, full=True)
+        self.assertIn('runner-builder-d1 handed off, but the user typed to it since', p.stderr,
+                      'a debrief from before the hand-off does not skip its typing check')
+        # Woken twice: the copy between paused after the hand-off; the newest copy wrote nothing.
+        sid = self.asleep_crew('runner-builder-p1', 'aaaa0038')
+        self.handed_to('runner-builder-p1', 'aaaa8888-first-copy', 'runner-builder-p2')
+        self.add_log({'at': time.time() - 4050, 'dir': 'paused', 'from': 'runner-builder-p1',
+                      'fromId': 'aaaa7777-middle-copy', 'what': 'the (12hx) landing'})
+        p = self.run_hive('close', '--name', 'runner-builder-p1', ok=False, full=True)
+        self.assertIn('runner-builder-p1 is asleep and not ready to close', p.stderr)
+        self.assertEqual(self.closed(), [])
+        self.assertFalse([x for x in self.log() if x.get('dir') == 'done' and x.get('handoff')],
+                         'no mark written for a refused close')
+
+    def test_a_woken_copys_new_work_after_an_unmarked_hand_off_holds_it_open_and_the_originals_does_not(self):
+        copy = self.live_crew('runner-builder-n1', lines=[{'type': 'assistant', 'message': {'content': []}}])
+        self.handed_to('runner-builder-n1', 'aaaa6666-first-copy', 'runner-builder-n2')
+        self.run_hive('work', '--what', 'Edit x.py', self_id=copy)
+        p = self.run_hive('close', '--name', 'runner-builder-n1', ok=False, full=True)
+        self.assertIn('runner-builder-n1 is not ready to close; it started new work after its debrief', p.stderr)
+        same = self.live_crew('runner-builder-o1', lines=[{'type': 'assistant', 'message': {'content': []}}])
+        self.handed_to('runner-builder-o1', same, 'runner-builder-o2')
+        self.run_hive('work', '--what', 'Edit its own state file', self_id=same)
+        self.assertIn('Closed runner-builder-o1', self.run_hive('close', '--name', 'runner-builder-o1'),
+                      'an edit after its own hand-off is no new work (e1208-24)')
+        older = self.live_crew('runner-builder-q1', lines=[{'type': 'assistant', 'message': {'content': []}}])
+        self.add_log({'at': time.time() - 4200, 'dir': 'paused', 'from': 'runner-builder-q1', 'fromId': older,
+                      'what': 'a lock'})
+        self.handed_to('runner-builder-q1', older, 'runner-builder-q2')
+        self.run_hive('work', '--what', 'git commit', self_id=older)
+        self.assertIn('Closed runner-builder-q1', self.run_hive('close', '--name', 'runner-builder-q1'),
+                      'nor with a pause from before the hand-off')
+
+    def test_a_woken_copy_of_an_unmarked_crew_hand_off_closes_by_its_name(self):
+        """runner-builder-a267d: handed off as c1246a67, woken later as 78af6215 by a message, then asleep again."""
+        sid = self.asleep_crew('runner-builder-w1', 'aaaa0035')
+        self.handed_to('runner-builder-w1', 'aaaa9999-old-copy', 'runner-builder-w2')
+        self.assertIn('(asleep, handed off)', self.run_hive('close', '--name', 'runner-builder-w1'))
+        self.assertEqual([c['toId'] for c in self.closed()], [sid])
+
+    def test_a_live_unmarked_crew_hand_off_closes_once_its_own_work_is_done(self):
+        sid = self.live_crew('runner-builder-l1', lines=[
+            {'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {
+                    'command': 'npm test', 'run_in_background': True, 'description': 'Run the suite'}}]}},
+            {'type': 'user', 'message': {'content': [
+                {'type': 'tool_result', 'tool_use_id': 't1', 'content': 'Command running in background with ID: b1'}]}}])
+        self.handed_to('runner-builder-l1', sid, 'runner-builder-l2')
+        p = self.run_hive('close', '--name', 'runner-builder-l1', ok=False, full=True)
+        self.assertIn('runner-builder-l1 still has', p.stderr)
+        self.assertIn('Run the suite', p.stderr)
+        self.transcript(sid, '/work/repo', [{'type': 'assistant', 'timestamp': self.iso(time.time() - 4300),
+                                             'message': {'content': [{'type': 'text', 'text': 'Handed off.'}]}}])
+        self.assertIn('Closed runner-builder-l1 (its parent (handed off)', self.run_hive('close', '--name', 'runner-builder-l1'))
+        self.procs['runner-builder-l1'].wait(timeout=5)
+        unread = self.live_crew('runner-builder-l3')
+        self.handed_to('runner-builder-l3', unread, 'runner-builder-l4')
+        p = self.run_hive('close', '--name', 'runner-builder-l3', ok=False, full=True)
+        self.assertIn("runner-builder-l3 handed off, but its transcript can't be read", p.stderr)
+        self.assertEqual([m['successorName'] for m in self.log() if m.get('dir') == 'done' and m.get('fromId') == sid],
+                         ['runner-builder-l2'])
+
+    def test_the_leads_turn_end_closes_an_asleep_unmarked_hand_off_and_its_hand_off_check_skips_it(self):
+        sid = self.asleep_crew('runner-builder-s1', 'aaaa0036')
+        self.handed_to('runner-builder-s1', sid, 'runner-builder-s2')
+        self.assertEqual(self.spawn('kit-lead-2', '--successor', '--state', self.names('runner-builder-s2'))['action'],
+                         'started', 'its successor carries the work, so the lead need not name it')
+        self.run_hive('turn-end', '--turn', 't1')
+        self.assertEqual([(c['toId'], c['asleep']) for c in self.closed(wait=15)], [(sid, True)])
+
     # --- D: a session whose login expired can't run, and its lead hears of it once (e1210-17) ---
 
     def test_an_expired_login_shows_as_cant_run_and_the_lead_hears_of_it_once(self):

@@ -1,5 +1,21 @@
 # Changelog
 
+## session-trail 0.32.0 (companion mod) — 2026-12-10
+**`close` takes a crew hand-off that no mark records** (decision e1210-17 C). `spawn --successor` marks a crew hand-off only when nothing but watches is open. Otherwise only the direct successor's close worker writes the mark later, and only while both sessions are live (e1208-24). So a crew session that handed off with a test run still going, then fell asleep (or whose successor moved on), could never be closed. On 12-10, kit-lead-93's `close` refused 8 of them (runner-builder-b214f, b214h, b214i, b214j, b214l, a267d, a267e, hv1207) with "has sent no final debrief", "is paused" or "started new work after its debrief", though each had run `spawn --successor`.
+- **Now:** `close` (live or asleep), called by the session's successor or the holder of the role it was routed under, reads the session's newest hand-off record in `children.json`. It matches by id, or by name for a copy a wake resumed. When no mark is newer than that record, `close` treats the session as handed off: the same checks as a marked hand-off (idle or only watching, no background work of its own but a Monitor, off screen, no lead role still held, no turn the user typed since), and it writes the hand-off mark as it closes the session. The lead's turn-end sweep closes such asleep sessions too, and the lead's state-file check (A) no longer demands their names.
+- **What still holds instead:** a debrief, pause or new work at or after the hand-off, from any copy of the session (a hand-off mark is the same hand-off, not newer word). A woken copy's first new work after an unmarked hand-off writes a `cleared` mark. The session that handed off writes none: its own edits after the hand-off are no new work (e1208-24), even with a pause from before the hand-off. A plain debrief from before the hand-off no longer skips the hand-off's check for a turn the user typed. A hand-off whose transcript can't be read is refused, since its open tasks and the user's turns are read there. That check now covers every live hand-off close, marked ones included. An asleep hand-off that still holds a lead role is refused, as the live one already was.
+- **Replayed on 12-10's hive (read-only):** all 8 read as handed off. runner-builder-r2c and runner-builder-b214z did not: neither has a hand-off record (r2d was started by kit-lead-90; b214z handed its work to b214z2 by message, not by `spawn --successor`).
+
+Blind review (a Claude reader and Codex, two rounds, staging `C:\HQ\review\20261210-handoff-close` and `-r2`). Fixed: a copy woken more than once; a woken copy's new work going unseen; a debrief from before the hand-off skipping the typing check; a woken copy of a marked hand-off never closing; an unreadable transcript; the original session's own edit after its hand-off counting as new work when an older pause existed; an asleep hand-off that still leads. Left as found:
+- the direct successor's `close --handed-off` worker still writes its mark before it stops the session and doesn't weigh a pause written after the hand-off (as before 0.32.0);
+- a transcript that vanishes between the access check and the read is read as empty;
+- an earlier hand-off's mark keeps the successor it names when the session later hands off again unmarked;
+- a session with its own debrief from before the hand-off, whose other copy paused after it, closes as a debrief;
+- an asleep unmarked hand-off whose login expired gets no login notice, like a marked one;
+- a hand-off's close accepts the registry's `shell` status, as the successor's worker already did.
+
+Round 2's revert of the 0.31.1 Monitor fix came from an old base and went away with the rebase. 322 hive tests (+6).
+
 ## session-trail 0.31.1 (companion mod) — 2026-12-10
 **A stopped or expired Monitor no longer holds up the final debrief.** Claude Code words a Monitor's result as "Monitor started (task <id>, expires in 30m ...)". Its expiry notice and a TaskStop name only that task id, and the open-task check read ids written only as `ID: ` or `agentId: `, so such a Monitor never counted as ended. panel-move-direct's debrief was refused for a watch it had stopped with TaskStop. The check now reads the `(task <id>` form too. Hive tests: 316 (+1).
 
