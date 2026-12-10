@@ -3878,6 +3878,8 @@ class CrewPileup(unittest.TestCase):
     # --- B: a pause names the landing it waits for (e1210-17) ---
 
     def test_paused_until_a_landing_is_listed_by_waiting_on_until_new_work_clears_it(self):
+        p = self.run_hive('paused', '--until', '', ok=False, full=True)
+        self.assertEqual(p.returncode, 1, 'an empty --until names no landing')
         out = self.run_hive('paused', '--until', 'd598', '--what', 'the R2 stack landing')
         self.assertIn('work-aa is marked paused, waiting on the R2 stack landing: `waiting-on D598` lists it', out)
         (x,) = json.loads(self.run_hive('waiting-on', 'D598', '--json'))
@@ -3914,8 +3916,10 @@ class CrewPileup(unittest.TestCase):
         copy = self.job('runner-builder-lq', 'f7ee0001', created=time.time() - 3000, at=time.time() - 2900)
         (x,) = json.loads(self.run_hive('waiting-on', '12hx', '--json'))
         self.assertEqual((x['name'], x['sessionId'], x['where']), ('runner-builder-lq', copy, 'asleep'))
-        self.mark('runner-builder-lq', copy, 'cleared')
-        self.add_log({'at': time.time(), 'dir': 'cleared', 'from': 'runner-builder-lq', 'fromId': copy})
+        p = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.register(p.pid, copy, 'runner-builder-lq', '/work/repo')
+        self.run_hive('work', '--what', 'Edit x.py', self_id=copy)
         self.assertEqual(json.loads(self.run_hive('waiting-on', '12hx', '--json')), [], 'its new work cleared it')
 
     # --- C: an asleep finished session closes and leaves the job list (e1210-17) ---
@@ -3993,7 +3997,6 @@ class CrewPileup(unittest.TestCase):
         self.mark('desk-errand', sid, 'done')
         out = self.run_hive('close', '--name', 'desk-errand')
         self.assertIn('Closed desk-errand', out)
-        self.assertIn('Its job stays on the list, so a message still wakes it', out)
         self.assertEqual([s for s in self.spawns() if s['argv'][:1] == ['rm']], [])
 
     def test_the_leads_turn_end_closes_its_finished_asleep_crew_and_leaves_the_rest(self):

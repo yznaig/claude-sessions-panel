@@ -3075,10 +3075,44 @@ def set_mark(me, a, kind, **fields):
     append(LOG, {'at': time.time(), 'dir': kind, **stamp_of(me, a), **fields})
 
 
+def inherited_pause(me):
+    """A pause on a landing (`until`) that an earlier copy of this session wrote and that still holds, or None: a
+    wake resumes a session under a new id with the same name, and `waiting-on` follows the pause to the copy."""
+    name, sid = me.get('name'), me.get('sessionId')
+    if not name or not crew_name(name):
+        return None
+    newest = {}
+    key = f'"from": {json.dumps(name)}'
+    try:
+        with open(LOG, errors='replace') as f:
+            for l in f:
+                if key not in l or not any(f'"dir": "{k}"' in l for k in MARKS):
+                    continue
+                try:
+                    r = json.loads(l)
+                except ValueError:
+                    continue
+                if (isinstance(r, dict) and r.get('dir') in MARKS and r.get('from') == name and r.get('fromId')
+                        and r.get('fromId') != sid and r.get('at', 0) >= newest.get(r['fromId'], {}).get('at', 0)):
+                    newest[r['fromId']] = r
+    except OSError:
+        return None
+    held = [r for r in newest.values() if r.get('dir') == 'paused' and r.get('until')]
+    return max(held, key=lambda r: r.get('at', 0)) if held else None
+
+
 def clear_mark(me, a, by):
-    """New work: a done or paused mark no longer holds. Returns whether one was cleared."""
+    """New work: a done or paused mark no longer holds, nor a pause on a landing an earlier copy of this session
+    left (it woke as this one). Returns whether one was cleared."""
     m = me.get('sessionId') and mark_of(me['sessionId'])
-    if not m or m.get('dir') == 'cleared' or m.get('handoff'):   # a crew hand-off's mark holds
+    if not m:
+        was = inherited_pause(me)
+        if not was:
+            return False
+        append(LOG, {'at': time.time(), 'dir': 'cleared', 'from': me.get('name'), 'fromId': was['fromId'],
+                     'by': short(by, 80), 'was': 'paused', 'clearedBy': me.get('sessionId')})
+        return True
+    if m.get('dir') == 'cleared' or m.get('handoff'):   # a crew hand-off's mark holds
         return False
     set_mark(me, a, 'cleared', by=short(by, 80), was=m['dir'])
     return True
@@ -3144,8 +3178,8 @@ def cmd_paused(a):
     me = writer(a)
     was = mark_of(me.get('sessionId')) or {}
     was = was if was.get('dir') == 'paused' else {}
-    until = until_id(a.until) if a.until else was.get('until')
-    if a.until and not re.fullmatch(r'[A-Za-z]?\d+[A-Za-z0-9.-]*', until or ''):
+    until = until_id(a.until) if a.until is not None else was.get('until')
+    if a.until is not None and not re.fullmatch(r'[A-Za-z]?\d+[A-Za-z0-9.-]*', until or ''):
         print('hive.py: --until needs a D-number (D598) or a kit item id (12hx).', file=sys.stderr)
         return 1
     what = a.what or was.get('what') or (f'the landing of {until}' if until else 'something')
@@ -3433,35 +3467,36 @@ def job_keeps(st):
                            stdin=subprocess.DEVNULL)
         return p.returncode, p.stdout.strip()
 
-    seen = 0
-    for root, dirs, files in os.walk(tmp):
+    seen, unread = 0, []
+    for root, dirs, files in os.walk(tmp, onerror=unread.append):
         seen += 1
         if seen > KEEPS_DIR_CAP:
             return f"{tmp.replace(HOME, '~', 1)} is too large to check"
         here = root.replace(HOME, '~', 1)
         clone, worktree = '.git' in dirs, '.git' in files
-        dirs[:] = [x for x in dirs if x not in ('.git', 'node_modules')]
+        dirs[:] = [x for x in dirs if x != '.git']
         if not (clone or worktree):
             continue
         try:
             code, out = git(root, 'status', '--porcelain')
             if code != 0 or out:
                 return f'{here} has uncommitted changes'
-            if git(root, 'rev-parse', '--verify', '-q', 'HEAD')[0] != 0:
-                continue   # no commit yet: nothing but its files, which status read
+            head = ['HEAD'] if git(root, 'rev-parse', '--verify', '-q', 'HEAD')[0] == 0 else []
             if clone:
-                code, out = git(root, 'log', 'HEAD', '--branches', '--tags', '--not', '--remotes', '--oneline', '-1')
+                code, out = git(root, 'log', *head, '--branches', '--tags', '--not', '--remotes', '--oneline', '-1')
                 if code != 0 or out:
                     return f'{here} has commits no remote holds'
                 code, out = git(root, 'stash', 'list')
                 if code != 0 or out:
                     return f'{here} has a stash'
-            else:
+            elif head:
                 code, out = git(root, 'log', 'HEAD', '--not', '--branches', '--tags', '--remotes', '--oneline', '-1')
                 if code != 0 or out:
                     return f'{here} has commits on a detached HEAD no branch holds'
-        except (OSError, subprocess.TimeoutExpired) as e:
+        except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as e:
             return f'{here} could not be checked ({type(e).__name__})'
+    if unread:
+        return f"{str(getattr(unread[0], 'filename', tmp)).replace(HOME, '~', 1)} could not be read"
     return None
 
 
@@ -3473,6 +3508,8 @@ def remove_job(st):
     keep = job_keeps(st)
     if keep:
         return f'its job {job} was kept, since {keep}'
+    if not still_asleep(st):   # reopened or resumed during the scan: its folder is in use again
+        return f'its job {job} was kept, since it woke while its tmp was being checked'
     try:
         p = subprocess.run([CLAUDE, 'rm', job], cwd=st.get('cwd') if os.path.isdir(st.get('cwd') or '') else HOME,
                            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
@@ -3538,6 +3575,10 @@ def close_asleep(a, me, reg):
         print(f'Not closed: --moved-to is for a session whose login expired; {name} finished (its '
               f"{'hand-off' if mark.get('handoff') else 'final debrief'} went out), so close it without it.",
               file=sys.stderr)
+        return 1
+    elif mark.get('handoff') and (not path or not os.path.isfile(path)):
+        print(f"Not closed: {name} handed off, but its transcript can't be read to see whether the user typed to it "
+              'since; try again later.', file=sys.stderr)
         return 1
     elif mark.get('handoff') and typed_since(transcript_rows(path), mark.get('at') or 0):
         print(f'Not closed: {name} handed off, but the user typed to it since.', file=sys.stderr)
@@ -3619,11 +3660,15 @@ def cmd_crew_sweep(a):
         os.makedirs(CLOSING, exist_ok=True)
         import io, contextlib
         said = io.StringIO()
-        with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
-            args = argparse.Namespace(name=c['sessionId'], moved_to=None)
-            setattr(args, 'self', a.self)
-            code = close_asleep(args, me, reg)
-        typed = 'the user typed to it' in said.getvalue()
+        args = argparse.Namespace(name=c['sessionId'], moved_to=None)
+        setattr(args, 'self', a.self)
+        try:
+            with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
+                code = close_asleep(args, me, reg)
+        except Exception as e:   # one session's trouble skips only that one
+            code = 1
+            said.write(f'{type(e).__name__}: {e}')
+        typed = 'but the user typed to it since.' in said.getvalue()
         with open(stamp, 'w') as f:
             f.write(json.dumps({'at': time.time(), 'by': me.get('name'), 'asleep': True,
                                 **({'for good': True, 'why': 'the user typed to it'} if typed else {})}))
