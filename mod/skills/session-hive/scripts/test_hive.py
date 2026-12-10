@@ -1941,6 +1941,19 @@ class Hive(unittest.TestCase):
                   self.result('a1', 'Async agent launched successfully. agentId: ag1'), self.notified('ag1'))
         self.assertEqual(self.check()['action'], 'allow')
 
+    def test_a_monitor_named_by_its_task_id_ends_with_a_stop_or_a_notice_that_gives_only_that_id(self):
+        # Claude Code words a Monitor's result "Monitor started (task <id>, expires in 30m ...)"; its expiry
+        # notice and a TaskStop name only that id (12-10: panel-move-direct's debrief refused for a stopped watch).
+        started = 'Monitor started (task bkmz8, expires in 30m unless the source ends first)'
+        self.mine(self.call('m1', 'Monitor', command='./watch.sh', description='Watch the clicks'), self.result('m1', started))
+        self.assertIn('Monitor: Watch the clicks (task bkmz8)', self.check()['message'])
+        self.mine(self.call('m1', 'Monitor', command='./watch.sh', description='Watch the clicks'), self.result('m1', started),
+                  self.call('s1', 'TaskStop', task_id='bkmz8'))
+        self.assertEqual(self.check()['action'], 'allow')
+        self.mine(self.call('m1', 'Monitor', command='./watch.sh', description='Watch the clicks'), self.result('m1', started),
+                  self.notified('bkmz8'))
+        self.assertEqual(self.check()['action'], 'allow')
+
     def test_only_a_final_debrief_is_checked(self):
         self.mine(*self.BG_BASH())
         for text in ('Question: merge 712 first?', '[keep going] Debrief from sub-session work-aa: 712 merged',

@@ -2997,7 +2997,7 @@ def open_tasks(rows):
                     txt = json.dumps(b.get('content'))[:400]
                     if 'running in background' in txt or 'Async agent launched' in txt or starts[u]['tool'] == 'Monitor':
                         bg.add(u)
-                        for m in re.finditer(r'(?:ID: |agentId: )([A-Za-z0-9]+)', txt):
+                        for m in re.finditer(r'(?:ID: |agentId: |Monitor started \(task )([A-Za-z0-9]+)', txt):
                             alias[m.group(1)] = u
                             starts[u]['id'] = m.group(1)
                 continue
