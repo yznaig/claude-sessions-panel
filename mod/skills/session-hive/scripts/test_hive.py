@@ -702,6 +702,39 @@ class Hive(unittest.TestCase):
         self.assertNotIn('background command', said)
         self.assertEqual(self.run_hive('resumed'), '', 'once')
 
+    def note_fields(self, sid, **fields):
+        d = os.path.join(self.home, '.claude', 'session-hive', 'resume', sid + '.json')
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        with open(d, 'w') as f:
+            json.dump({'at': time.time(), **fields}, f)
+
+    def test_a_session_opened_in_its_repos_window_from_a_worktree_gets_one_note_naming_its_folder(self):
+        # e1210-30: the panel opens it directly; one note carries both the move and the cut-off watch.
+        self.note_fields('me-0001', watching='Poll deploy', movedFrom='/repo/.claude/worktrees/wt')
+        said = self.run_hive('resumed')
+        self.assertIn('Poll deploy', said)
+        self.assertIn('your files are still in /repo/.claude/worktrees/wt', said)
+        self.assertEqual(said.count('[session hive]'), 1)
+        self.assertEqual(self.run_hive('resumed'), '', 'once')
+
+    def test_moved_while_waiting_names_its_folder_and_asks_again(self):
+        self.note_fields('me-0001', waiting='ship today?', movedFrom='/repo/wt')
+        said = self.run_hive('resumed')
+        self.assertIn('ship today?', said)
+        self.assertIn('cd into it', said)
+        self.assertNotIn('background command', said)
+
+    def test_moved_only_says_where_its_files_are_and_nothing_about_a_watch(self):
+        self.note_fields('me-0001', movedFrom='/repo/wt')
+        said = self.run_hive('resumed')
+        self.assertIn('/repo/wt', said)
+        self.assertNotIn('background command', said)
+        self.assertNotIn('Ask again', said)
+
+    def test_a_note_with_no_watch_and_no_move_says_nothing(self):
+        self.note_fields('me-0001')
+        self.assertEqual(self.run_hive('resumed'), '')
+
     def test_no_note_and_a_stale_note_say_nothing(self):
         self.assertEqual(self.run_hive('resumed'), '')
         self.resume_note('me-0001', age=7200)

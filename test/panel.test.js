@@ -1155,6 +1155,17 @@ function past(h, name, { title = name, you = [], claude = [], files = [], cwd, a
   h.transcript(name, ls, cwd);
 }
 
+withHarness('search: a worktree session linked into the window\'s folder (e1210-30) is found once, at its real file', async h => {
+  const wt = path.join(h.home, 'wt-linked');
+  past(h, 'lnk', { title: 'Linked one', you: ['the walrus plan'], cwd: wt });
+  const real = path.join(h.home, '.claude/projects', wt.replace(/[^a-zA-Z0-9]/g, '-'), h.id('lnk') + '.jsonl');
+  fs.mkdirSync(projDir(h), { recursive: true });
+  fs.symlinkSync(real, path.join(projDir(h), h.id('lnk') + '.jsonl'));
+  h.start();
+  same(await h.search('walrus'), ['Linked one']);
+  eq(h.results.results.length, 1); eq(h.results.results[0].file, real);
+});
+
 withHarness('search: finds a session by its title, your words, Claude\'s reply, or a file it touched', async h => {
   past(h, 'a', { title: 'Moon placement', you: ['hello'] });
   past(h, 'b', { title: 'B', you: ['where should the ladder go'] });
@@ -1467,10 +1478,73 @@ function worktreeSession(h, name, opts = {}) {
   return { s, wt };
 }
 const J = o => JSON.stringify(o);
+// The window folder's project folder, where the direct open links a worktree session's conversation.
+const projDir = h => path.join(h.home, '.claude/projects', h.proj.replace(/[^a-zA-Z0-9]/g, '-'));
+// A link the filesystem refuses (in this test's home only): the copy (moveIn) is the fallback.
+const blocked = new Set();
+const realSymlink = fs.symlinkSync;
+fs.symlinkSync = (target, link, ...rest) => {
+  if ([...blocked].some(home => String(link).startsWith(home + path.sep))) { const e = new Error('EPERM: operation not permitted, symlink'); e.code = 'EPERM'; throw e; }
+  return realSymlink(target, link, ...rest);
+};
+function blockLink(h) { blocked.add(h.home); }
+const resumeNote = (h, id) => { try { return JSON.parse(fs.readFileSync(path.join(h.home, '.claude', 'session-hive', 'resume', id + '.json'), 'utf8')); } catch { return null; } };
+const entered = wt => J({ type: 'worktree-state', worktreeSession: { originalCwd: '/x', worktreePath: wt, worktreeName: 'w' }, sessionId: 'x' });
 
-withHarness('a background session in a git worktree: a click moves it into the window\'s folder, then opens its copy', async h => {
+// ---- the direct open (decision e1210-30): its conversation linked into the window's folder, opened under the same id ----
+
+withHarness('a background session in a git worktree: a click links its conversation into the window\'s folder and opens it under the same id, with no copy and no wait', async h => {
+  const { s: a, wt } = worktreeSession(h, 'wtdirect');
+  h.transcript('wtdirect', [entered(wt)], wt);
+  h.start();
+  await h.send({ type: 'focus', id: a.id });
+  same(h.bgCalls(), [], 'no copy started'); same(h.stopCalls(), ['job-wtdirect']); assert.ok(!a.alive());
+  eq(h.executed.at(-1)[0], 'claude-vscode.editor.open'); eq(h.executed.at(-1)[1], a.id, 'the same id');
+  const link = path.join(projDir(h), a.id + '.jsonl');
+  assert.ok(fs.lstatSync(link).isSymbolicLink(), 'a link, not a copy');
+  eq(fs.readlinkSync(link), path.join(h.home, '.claude/projects', wt.replace(/[^a-zA-Z0-9]/g, '-'), a.id + '.jsonl'));
+  eq(resumeNote(h, a.id), null, 'idle and it re-enters its worktree on resume: no message at all');
+  eq(h.told.length, 0);
+});
+
+withHarness('direct open: a session that was watching a command gets one note, which also says where its files are when it won\'t re-enter its worktree', async h => {
+  const { s: a, wt } = worktreeSession(h, 'wtwatch', { status: 'shell' });
+  h.start();
+  await h.send({ type: 'focus', id: a.id });
+  same(h.bgCalls(), []); eq(h.executed.at(-1)[1], a.id);
+  const note = resumeNote(h, a.id);
+  eq(note.watching, '', 'watching (the hive says "a background command")'); eq(note.movedFrom, wt, 'no worktree-state record: told where its files are');
+});
+
+withHarness('direct open: a watching session that re-enters its worktree gets only the watch note', async h => {
+  const { s: a, wt } = worktreeSession(h, 'wtwatch2', { status: 'shell' });
+  h.transcript('wtwatch2', [entered(wt)], wt);
+  h.start();
+  await h.send({ type: 'focus', id: a.id });
+  const note = resumeNote(h, a.id);
+  eq(note.watching, ''); eq(note.movedFrom, undefined);
+});
+
+withHarness('direct open: an asleep worktree session waiting on you opens under the same id with nothing to stop, and is told to ask again', async h => {
+  const { s: a, wt } = worktreeSession(h, 'wtnap');
+  h.transcript('wtnap', [entered(wt), L.call('ask5', 'AskUserQuestion', { questions: [] })], wt);
+  h.start();
+  fs.writeFileSync(path.join(h.home, '.claude/jobs', a.id.slice(0, 8), 'state.json'), J({ state: 'blocked', needs: 'ship today?', sessionId: a.id, name: 'wtnap',
+    updatedAt: new Date(h.now).toISOString(), linkScanPath: path.join(h.home, '.claude/projects', wt.replace(/[^a-zA-Z0-9]/g, '-'), a.id + '.jsonl') }));
+  await a.end(); h.step(); h.step(31e3);
+  eq(h.row('wtnap').status, 'asleep');
+  await h.send({ type: 'focus', id: a.id });
+  same(h.bgCalls(), []); same(h.stopCalls(), []); eq(h.executed.at(-1)[1], a.id);
+  const note = resumeNote(h, a.id);
+  eq(note.waiting, 'ship today?'); eq(note.movedFrom, undefined); eq(note.watching, undefined);
+});
+
+// ---- the fallback: the link can't be made, so it is moved in as a copy (e1123-25) ----
+
+withHarness('fallback: a worktree session whose conversation can\'t be linked is moved into the window\'s folder, then its copy opens', async h => {
   const { s: a, wt } = worktreeSession(h, 'wtmove');
   h.bgReplies([{ out: 'backgrounded · job-wtcopy\n', exit: 0 }]);
+  blockLink(h);
   h.start();
   assert.ok(h.row('wtmove'), 'listed in its repo\'s window');
   const clicked = h.send({ type: 'focus', id: a.id });
@@ -1508,6 +1582,7 @@ withHarness('a moved session that was watching a command or waiting on you: its 
   fs.writeFileSync(path.join(h.home, '.claude/jobs', a.id.slice(0, 8), 'state.json'),
     J({ state: 'working', sessionId: a.id, needs: 'answer: ship today?', inFlight: { tasks: 0, queued: 0 }, respawnFlags: ['-n', 'wtwait'] }));
   h.bgReplies([{ out: 'backgrounded · job-wtcopy2', exit: 0 }]);
+  blockLink(h);
   h.start();
   const clicked = h.send({ type: 'focus', id: a.id });
   await h.until(() => h.bgCalls().length === 1, 'the resume');
@@ -1522,6 +1597,7 @@ withHarness('a moved session that was watching a command or waiting on you: its 
 withHarness('a failed move leaves the session running where it was, and says so', async h => {
   const { s: a, wt } = worktreeSession(h, 'wtfail');
   h.bgReplies([{ out: 'Error: resume failed', exit: 1 }, { out: 'backgrounded · job-wtback', exit: 0 }]);
+  blockLink(h);
   h.start();
   const before = h.executed.length;
   await h.send({ type: 'focus', id: a.id });
@@ -1535,6 +1611,7 @@ withHarness('a failed move leaves the session running where it was, and says so'
 withHarness('a worktree session that will not stop is left running and not moved', async h => {
   h.bgStopWorks = false;
   const { s: a } = worktreeSession(h, 'wtstuck');
+  blockLink(h);
   h.start();
   const before = h.executed.length;
   await h.send({ type: 'focus', id: a.id });
@@ -1546,6 +1623,7 @@ withHarness('a moved copy that does not reply in time is left running, and you a
   h.config.moveWaitSeconds = 1;
   const { s: a } = worktreeSession(h, 'wtslow');
   h.bgReplies([{ out: 'backgrounded · job-wtslow2', exit: 0 }]);
+  blockLink(h);
   h.start();
   const before = h.executed.length;
   const clicked = h.send({ type: 'focus', id: a.id });
@@ -1559,6 +1637,7 @@ withHarness('a moved copy that does not reply in time is left running, and you a
 withHarness('an asleep background session in a git worktree (retired by Claude Code) is moved in with nothing to stop, then opened', async h => {
   const { s: a, wt } = worktreeSession(h, 'wtsleep');
   h.transcript('wtsleep', [L.call('ask4', 'AskUserQuestion', { questions: [] })], wt);
+  blockLink(h);
   h.start();
   fs.writeFileSync(path.join(h.home, '.claude/jobs', a.id.slice(0, 8), 'state.json'), J({ state: 'blocked', needs: 'ship today?', sessionId: a.id, name: 'wtsleep',
     updatedAt: new Date(h.now).toISOString(), linkScanPath: path.join(h.home, '.claude/projects', wt.replace(/[^a-zA-Z0-9]/g, '-'), a.id + '.jsonl') }));
@@ -2152,7 +2231,7 @@ withHarness('a background session waiting on a permission prompt: a click stops 
   assert.ok(!a.alive(), 'stopped in the background');
   eq(h.executed.at(-1)[0], 'claude-vscode.editor.open'); eq(h.executed.at(-1)[1], a.id);
   const note = JSON.parse(fs.readFileSync(path.join(h.home, '.claude', 'session-hive', 'resume', a.id + '.json'), 'utf8'));
-  eq(note.waiting, 'approve Bash: curl -sI https://example.org'); eq(note.watching, '');
+  eq(note.waiting, 'approve Bash: curl -sI https://example.org'); eq(note.watching, undefined, 'not watching anything');
   eq(h.terminals.length, 0);
 });
 

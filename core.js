@@ -461,20 +461,26 @@ class Provider {
     const what = moved ? moved.what : watching ? transcripts.watchingFor(reg) : '';
     const needs = moved ? moved.needs : askAgain ? (waiting.needs || reg.waitingFor || 'your answer') : '';
     const folders = windowFolders();
+    let placed = null; // { link, movedFrom }: its transcript linked into this window's folder (e1210-30)
     if (folders.length && !move.openFrom(folders, reg.sessionId)) {
-      if (!moved && transcripts.transcriptFor(reg)) return this.moveIn(reg, folders, { name, what: what || (watching ? 'a background command' : ''), needs });
-      vscode.window.showInformationMessage(`Claude Sessions: "${name}" can't be opened in this window: its conversation isn't saved under this window's folder (${folders.join(', ')}), so it was left running in the background. Watch it with "claude attach ${job}" in a terminal.`);
-      return null;
+      const transcript = !moved && transcripts.transcriptFor(reg);
+      placed = transcript && this.placeIn(reg, folders, transcript);
+      if (!placed) {
+        if (transcript) return this.moveIn(reg, folders, { name, what: what || (watching ? 'a background command' : ''), needs });
+        vscode.window.showInformationMessage(`Claude Sessions: "${name}" can't be opened in this window: its conversation isn't saved under this window's folder (${folders.join(', ')}), so it was left running in the background. Watch it with "claude attach ${job}" in a terminal.`);
+        return null;
+      }
     }
+    const movedFrom = placed ? placed.movedFrom : '';
     let dropNote = () => {};
+    if (what || needs || watching || movedFrom) {
+      dropNote = spawns.leaveResumeNote(os.homedir(), reg.sessionId, what || (watching ? '' : null), needs, movedFrom);
+    }
     if (what) {
-      dropNote = spawns.leaveResumeNote(os.homedir(), reg.sessionId, what);
       vscode.window.setStatusBarMessage(`Claude Sessions: bringing "${name}" in; its watch (${what}) stops, and it will be told so it can start it again…`, 6000);
     } else if (needs) {
-      dropNote = spawns.leaveResumeNote(os.homedir(), reg.sessionId, '', needs);
       vscode.window.setStatusBarMessage(`Claude Sessions: bringing "${name}" in; it will ask again here (${needs})…`, 6000);
     } else if (watching) {
-      dropNote = spawns.leaveResumeNote(os.homedir(), reg.sessionId, '');
       vscode.window.setStatusBarMessage(`Claude Sessions: bringing "${name}" in; its watch stops, and it will be told so it can start it again…`, 6000);
     } else {
       vscode.window.setStatusBarMessage(`Claude Sessions: bringing "${name}" in from the background…`, 4000);
@@ -486,6 +492,17 @@ class Provider {
     }
     this.look();
     return id;
+  }
+
+  // A session working in a git worktree opens directly (e1210-30): its transcript is linked into this
+  // window folder's project folder, where Claude Code's VS Code panel looks, and it opens under the same
+  // id, with no copy to start and no reply to wait for. `movedFrom` is its folder when resuming won't
+  // bring it back there (no worktree-state record), so the note tells it where its files are.
+  // { link, movedFrom }, or null when the link can't be made (moveIn, the copy, is the fallback).
+  placeIn(reg, folders, transcript) {
+    const link = move.place(folders, reg.cwd, reg.sessionId, transcript);
+    if (!link) return null;
+    return { link, movedFrom: reg.cwd && !move.restoresCwd(transcript, reg.cwd) ? reg.cwd : '' };
   }
 
   // A background session Claude Code retired (asleep, no process) whose conversation this window can't
@@ -500,8 +517,15 @@ class Provider {
     const folders = windowFolders();
     if (!row || !row.retired || !folders.length || move.openFrom(folders, id)) return id;
     const rec = { sessionId: id, cwd: row.cwd, name: row.name };
-    if (!transcripts.transcriptFor(rec)) return id;
-    return this.moveIn(rec, folders, { name: row.name, what: '', needs: row.retired === 'waiting' ? row.waitingFor : '', asleep: true });
+    const transcript = transcripts.transcriptFor(rec);
+    if (!transcript) return id;
+    const needs = row.retired === 'waiting' ? row.waitingFor : '';
+    const placed = this.placeIn(rec, folders, transcript);
+    if (placed) {
+      if (needs || placed.movedFrom) spawns.leaveResumeNote(os.homedir(), id, null, needs, placed.movedFrom);
+      return id;
+    }
+    return this.moveIn(rec, folders, { name: row.name, what: '', needs, asleep: true });
   }
 
   // A background session on another Claude login (a crew session started with CLAUDE_CONFIG_DIR, e1205-42):

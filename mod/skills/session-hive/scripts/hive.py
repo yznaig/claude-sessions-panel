@@ -2791,19 +2791,29 @@ def cmd_resumed(a):
         return 0
     if time.time() - (note.get('at') or 0) > RESUME_FRESH_SECONDS:
         return 0
+    moved = note.get('movedFrom')
+    moved = moved.strip()[:500] if isinstance(moved, str) and moved.strip() else ''
+    where = (f"It worked in {moved}, and Claude Code's VS Code panel resumed it from the window's folder "
+             f"instead, under the same session id: your files are still in {moved}, so cd into it for every "
+             "command. ") if moved else ''
+    tail = "This note is from the Claude Sessions panel, not the user."
     waiting = note.get('waiting')
     if isinstance(waiting, str) and waiting.strip():
         print(f"[session hive] The user opened this session in VS Code while it was waiting on them "
-              f"({waiting.strip()[:300]}). Bringing it in from the background stopped it before that was "
+              f"({waiting.strip()[:300]}). {where}Bringing it in from the background stopped it before that was "
               "answered: nothing you asked permission for ran, and no answer came. Ask again now, the same "
               "way: repeat the same tool call so its permission prompt shows here, or ask the same question "
-              "again. This note is from the Claude Sessions panel, not the user.")
+              f"again. {tail}")
+        return 0
+    if 'watching' not in note:
+        if where:
+            print(f"[session hive] The user opened this session in VS Code. {where}Carry on with what you were "
+                  f"doing. {tail}")
         return 0
     what = note.get('watching') or 'a background command'
     print(f"[session hive] The user opened this session in VS Code while it was watching a background command "
-          f"({what}). Bringing it in from the background stopped that command, so its result will not arrive. "
-          "If you still need it, start it again now; otherwise carry on. This note is from the Claude Sessions "
-          "panel, not the user.")
+          f"({what}). {where}Bringing it in from the background stopped that command, so its result will not arrive. "
+          f"If you still need it, start it again now; otherwise carry on. {tail}")
     return 0
 
 

@@ -5,9 +5,17 @@
 // (focus-next-1123 and runner-glossary-1123, 11-23). Such a session is moved in first: stopped,
 // resumed in the background from the window's folder (`claude --bg --resume` forks it under a new id
 // whose transcript sits in that folder's project folder), and opened once that copy has replied
-// (decision e1123-25). The pieces core.js's handOver puts together:
+// (decision e1123-25). That is the fallback now: first its transcript is linked into the window
+// folder's project folder and it opens directly, under the same id (decision e1210-30). Claude Code
+// finds the conversation through the link; a transcript that records entering the worktree (a
+// `worktree-state` record, 99 of 107 on 12-10) brings the session back into it, writing through to the
+// one real file; one that doesn't resumes in the window's folder, and the note tells it where its files
+// are. Checked by hand 12-10 on throwaway sessions (copy and link; the link keeps one file).
+// The pieces core.js's handOver puts together:
 //
 //   openFrom(folders, sessionId)  -> the window folder whose project folder holds its transcript, or null
+//   place(folders, cwd, sessionId, transcript) -> links the transcript into the home folder's project folder; the link, or null
+//   restoresCwd(transcript, cwd)  -> whether resuming it brings the session back into `cwd` (its last worktree-state record)
 //   homeFolder(folders, cwd)      -> the window folder to move a session working in `cwd` into
 //   resumeArgs(sessionId, job, transcript, prompt) -> `claude` arguments that resume it as it was started
 //   resumeEnv(job)                -> the environment for that call
@@ -44,6 +52,40 @@ function homeFolder(folders, cwd) {
   const fs_ = folders.map(f => f.replace(/\/$/, ''));
   const under = p => fs_.find(f => p === f || p.startsWith(f + '/'));
   return (cwd && (under(cwd) || (worktreeRepo(cwd) && under(worktreeRepo(cwd))))) || fs_[0];
+}
+
+// Link the transcript into the project folder of the window folder the session belongs to, so Claude
+// Code's VS Code panel finds it there. A link, not a copy: the resumed session writes through it to the
+// one real file, so nothing reads a stale twin. The link, or null when it can't be made (that folder
+// already holds a file of that name, or the filesystem refuses).
+function place(folders, cwd, sessionId, transcript) {
+  if (!transcript || !/^[0-9A-Za-z-]{1,64}$/.test(String(sessionId))) return null;
+  const to = homeFolder(folders, cwd);
+  if (!to) return null;
+  const dir = projectDirs(to)[0] || path.join(projects(), folderName(to));
+  const link = path.join(dir, sessionId + '.jsonl');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(link)) return null;
+    try { fs.unlinkSync(link); } catch { /* no dangling link there */ }
+    fs.symlinkSync(transcript, link);
+    return fs.existsSync(link) ? link : null;
+  } catch { return null; }
+}
+
+// Whether resuming this transcript puts the session back in `cwd`: its last worktree-state record names
+// `cwd` as the worktree it is in (Claude Code re-enters it on resume; ExitWorktree writes one naming none).
+function restoresCwd(transcript, cwd) {
+  if (!transcript || !cwd) return false;
+  let text;
+  try { text = fs.readFileSync(transcript, 'utf8'); } catch { return false; }
+  let last = null;
+  for (const m of text.matchAll(/^.*"type":\s*"worktree-state".*$/gm)) last = m[0];
+  if (!last) return false;
+  try {
+    const w = JSON.parse(last).worktreeSession;
+    return !!(w && w.worktreePath && w.worktreePath.replace(/\/$/, '') === String(cwd).replace(/\/$/, ''));
+  } catch { return false; }
 }
 
 // The daemon's record of a job: `respawnFlags` (its name, model), `providerEnv`.
@@ -134,4 +176,4 @@ function settled(rec, transcript) {
   return rec.status === 'waiting' || /"type":\s*"assistant"/.test(text.slice(text.indexOf('\n', at)));
 }
 
-module.exports = { MARK, openFrom, transcriptIn, homeFolder, jobState, configOf, resumeArgs, resumeEnv, movedNote, backNote, backgrounded, settled };
+module.exports = { MARK, openFrom, transcriptIn, homeFolder, place, restoresCwd, jobState, configOf, resumeArgs, resumeEnv, movedNote, backNote, backgrounded, settled };

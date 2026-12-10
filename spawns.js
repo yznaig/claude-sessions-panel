@@ -57,13 +57,15 @@ function tagText(req) { return `Starting sub-session ${req.name}… [hive:${req.
 // waits in ~/.claude/session-hive/resume/<session id>.json until the session starts here, when the
 // companion mod hands it to the session (`hive.py resumed`). Opened while waiting on you instead,
 // `waiting` names what it asked (a permission prompt or a question), and the note tells it to ask again.
-// Returns a function that takes it back.
-function leaveResumeNote(home, sessionId, watching, waiting) {
+// `movedFrom` is the folder (a git worktree) it worked in, when it opens here in the window's folder
+// instead: the same note tells it to keep working there (e1210-30), so it gets one message, not two.
+// `watching` null: it wasn't watching anything. Returns a function that takes it back.
+function leaveResumeNote(home, sessionId, watching, waiting, movedFrom) {
   const dir = path.join(hiveDir(home), 'resume');
   const file = path.join(dir, `${sessionId}.json`);
   try {
     fs.mkdirSync(dir, { recursive: true });
-    const note = { at: Date.now() / 1000, watching: watching || '', ...(waiting ? { waiting } : {}) };
+    const note = { at: Date.now() / 1000, ...(watching !== null ? { watching: watching || '' } : {}), ...(waiting ? { waiting } : {}), ...(movedFrom ? { movedFrom } : {}) };
     fs.writeFileSync(file + '.tmp', JSON.stringify(note) + '\n');
     fs.renameSync(file + '.tmp', file);
   } catch { /* no note: the session still opens */ }

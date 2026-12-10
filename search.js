@@ -187,9 +187,10 @@ class SearchIndex {
       try { dirs = (await fsp.readdir(root, { withFileTypes: true })).filter(d => d.isDirectory()); } catch { continue; }
       for (const d of dirs) {
         let names = [];
-        try { names = await fsp.readdir(path.join(root, d.name)); } catch { continue; }
-        // Only <project>/<id>.jsonl: subagents live a level down, in <id>/subagents/.
-        const jsonl = names.filter(n => n.endsWith('.jsonl')).map(n => path.join(root, d.name, n));
+        try { names = await fsp.readdir(path.join(root, d.name), { withFileTypes: true }); } catch { continue; }
+        // Only <project>/<id>.jsonl: subagents live a level down, in <id>/subagents/. A link is the panel's
+        // (a worktree session opened in its repo's window, e1210-30): its file is indexed where it really is.
+        const jsonl = names.filter(n => n.isFile() && n.name.endsWith('.jsonl')).map(n => path.join(root, d.name, n.name));
         const stats = await Promise.all(jsonl.map(f => fsp.stat(f).then(st => ({ file: f, size: st.size, mtime: st.mtimeMs }), () => null)));
         found.push(...stats.filter(Boolean));
       }
