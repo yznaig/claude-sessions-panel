@@ -583,8 +583,9 @@ def cmd_peers(a):
         out.append('\n' + title)
         for name, what, st in group[:ASLEEP_CAP]:
             if login_dead(transcript_of(st.get('sessionId') or '') or st.get('linkScanPath'), st):   # not a question: it can't run (e1210-17 D)
-                out.append(f"- **{name}** — {what} · {CANT_RUN} (its login expired; a message won't run it. Its lead "
-                           f"closes it once its work has a new holder: `close --name {name} --moved-to <holder>`)")
+                out.append(f"- **{name}** — {what} · {CANT_RUN} (its login expired and has not been refreshed since; a "
+                           f"message won't run it until it is. Its lead closes it once its work has a new holder: "
+                           f"`close --name {name} --moved-to <holder>`)")
                 continue
             needs = st.get('needs') if state == 'blocked' and isinstance(st.get('needs'), str) else ''
             out.append(f"- **{name}** — {what}" + (f' · asks: "{short(needs, 140)}"' if needs else ''))
@@ -3489,10 +3490,24 @@ def close_one(a, out):
 
 # ---------- closing an asleep session (e1210-17 C) and a dead login (D) ----------
 
+def login_refreshed(config_dir, since):
+    """Whether a config dir's login was written after `since` (seconds) and holds an access token that has not
+    expired: someone refreshed it (login-keepalive, the claude daemon, any session), so a session stopped on it can
+    run again, and auto-resume wakes it (e1211-11). Only the expiry is read; the token never leaves the file."""
+    path = os.path.join(config_dir or DEFAULT_CONFIG, '.credentials.json')
+    try:
+        with open(path) as f:
+            o = (json.load(f) or {}).get('claudeAiOauth') or {}
+        return os.path.getmtime(path) > since and float(o.get('expiresAt') or 0) / 1000 > time.time()
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def login_dead(path, job=None):
     """Whether a session can't run until someone signs in again (e1210-17 D): its transcript's last turn is an
     expired-login error (an API error with status 401: "Please run /login · API Error: 401 OAuth access token has
-    expired"), or, with no transcript to read, its job record says a login is required."""
+    expired"), or, with no transcript to read, its job record says a login is required; and its login has not been
+    refreshed since (e1211-11: once it is, a message runs it again and auto-resume wakes it)."""
     try:
         with open(path, 'rb') as f:
             f.seek(max(0, os.path.getsize(path) - 65536))
@@ -3501,7 +3516,8 @@ def login_dead(path, job=None):
         lines = None
     if lines is None:
         needs = (job or {}).get('needs')
-        return isinstance(needs, str) and needs.lower().startswith('login required')
+        return (isinstance(needs, str) and needs.lower().startswith('login required')
+                and not login_refreshed(None, when_ts((job or {}).get('updatedAt') or '') or 0))
     for line in reversed(lines):
         if not re.search(r'"type":\s*"(user|assistant)"', line):
             continue
@@ -3511,8 +3527,11 @@ def login_dead(path, job=None):
             continue
         if not isinstance(r, dict) or r.get('type') not in ('user', 'assistant') or r.get('isSidechain') or r.get('isMeta'):
             continue
-        return r.get('type') == 'assistant' and bool(r.get('isApiErrorMessage')) and (
-            r.get('apiErrorStatus') == 401 or r.get('error') == 'authentication_failed')
+        if not (r.get('type') == 'assistant' and bool(r.get('isApiErrorMessage')) and (
+                r.get('apiErrorStatus') == 401 or r.get('error') == 'authentication_failed')):
+            return False
+        config = path.split('/projects/')[0] if '/projects/' in path else None
+        return not login_refreshed(config, when_ts(r.get('timestamp') or '') or os.path.getmtime(path))
     return False
 
 
@@ -3778,8 +3797,10 @@ def login_block(session_id, held, reg=None):
         append(LOG, {'at': time.time(), 'dir': 'notice', 'kind': 'login', 'about': c['sessionId'], 'name': c['name'],
                      'toId': session_id})
     names = ', '.join(c['name'] + (' (asleep)' if c['where'] == 'asleep' else '') for c in dead)
-    return (f"[session hive] {CANT_RUN}: {names}. Its login expired before it finished, so a message won't run it. "
-            "Give its work a new holder, then close it: `close --name <name> --moved-to <the new holder>`. Said once.")
+    return (f"[session hive] {CANT_RUN}: {names}. Its login expired before it finished and has not been refreshed "
+            "since, so a message won't run it yet. It is yours now: auto-resume leaves a session whose lead heard this. "
+            "Give its work a new holder, then close it: `close --name <name> --moved-to <the new holder>`; or, once the "
+            "login is refreshed (login-keepalive retries every minute), send it a `[keep going]` note. Said once.")
 
 
 # ---------- events: decided, role, note, and the fold ----------

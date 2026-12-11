@@ -4211,6 +4211,31 @@ class CrewPileup(unittest.TestCase):
         self.assertEqual(self.run_hive('crew'), '', 'said once')
         self.assertEqual(len([r for r in self.log() if r.get('dir') == 'notice']), 2)
 
+    def credentials(self, written, expires):
+        path = os.path.join(self.home, '.claude', '.credentials.json')
+        with open(path, 'w') as f:
+            json.dump({'claudeAiOauth': {'accessToken': 'x', 'expiresAt': int(expires * 1000)}}, f)
+        os.utime(path, (written, written))
+
+    def test_a_login_refreshed_after_the_401_runs_again(self):
+        # e1211-11: once the login is refreshed, a message runs the session and auto-resume wakes it.
+        self.live_crew('runner-builder-c1-7', lines=self.logged_out())
+        self.credentials(time.time() - 5000, time.time() + 3600)   # written before its 401 (4000 s ago)
+        self.assertRegex(self.run_hive('peers', self_id='peer-0002'), r"runner-builder-c1-7\*\* — .*· can't run: login")
+        self.credentials(time.time() - 60, time.time() - 1)          # rewritten since, but that token expired too
+        self.assertIn("can't run: login", self.run_hive('peers', self_id='peer-0002'))
+        self.credentials(time.time() - 60, time.time() + 8 * 3600)   # refreshed since its 401
+        peers = self.run_hive('peers', self_id='peer-0002')
+        self.assertIn('**runner-builder-c1-7**', peers)
+        self.assertNotIn("can't run: login", peers)
+        self.assertEqual(self.run_hive('crew'), '', 'its lead hears nothing')
+
+    def test_the_lead_hears_the_session_is_its_now(self):
+        self.live_crew('runner-builder-c1-7', lines=self.logged_out())
+        said = self.run_hive('crew')
+        self.assertIn('It is yours now: auto-resume leaves a session whose lead heard this', said)
+        self.assertIn('send it a `[keep going]` note', said)
+
     def test_a_dead_login_closes_only_once_its_work_has_a_named_holder(self):
         self.asleep_crew('runner-builder-c1-8', 'aaaa0018', state='blocked', lines=self.logged_out())
         self.live_crew('runner-builder-c1-9')
