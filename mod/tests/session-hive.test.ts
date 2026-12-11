@@ -349,6 +349,17 @@ test('a message to a session that handed its role on goes to the holder, and is 
   expect(w.calls[1]!.stdin).toBe('[session hive: redirected]\n\nQuestion: merge 712?')
 })
 
+test('a redirected send names who it was addressed to, and a refused one is logged undelivered (12-11)', async ($, on) => {
+  const w = world(on, argv => ({ stdout: sub(argv) === 'redirect' ? JSON.stringify({ action: 'redirect', to: 'kit-lead-99', was: 'kit-lead-98', text: '[session hive: this was sent to kit-lead-98, ...]\n\n(12nt) design' }) : '' }))
+  await $.session.send({ to: 'kit-lead-98', text: '(12nt) design', origin: { kind: 'model' } })
+  const sent = w.calls[1]!.argv
+  expect(sent.slice(sent.indexOf('sent'))).toEqual(['sent', '--to', 'kit-lead-99', '--was', 'kit-lead-98'])
+  w.undelivered = 'auto mode returned no verdict'
+  await $.session.send({ to: 'kit-lead-98', text: '(12nt) design', origin: { kind: 'model' } })
+  const refused = w.calls[3]!.argv
+  expect(refused.slice(refused.indexOf('sent'))).toEqual(['sent', '--to', 'kit-lead-99', '--undelivered', '--was', 'kit-lead-98'])
+})
+
 test('a failed redirect lookup sends the message as addressed', async ($, on) => {
   const w = world(on, argv => (sub(argv) === 'redirect' ? { exitCode: 1 } : { stdout: '' }))
   await $.session.send({ to: 'desk-30', text: 'Question: merge 712?', origin: { kind: 'model' } })

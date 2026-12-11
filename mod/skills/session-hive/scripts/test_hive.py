@@ -2661,7 +2661,20 @@ class Hive(unittest.TestCase):
         self.assertEqual(v['to'], f'uds:/run/user/x/{pid}.sock')
         self.assertIn('sent to work-aa, who handed its desk role for hire to desk-next', v['text'])
         self.assertTrue(v['text'].endswith('Question: merge 712 first?'))
-        self.assertEqual(self.log()[-1]['dir'], 'redirected')
+        self.assertEqual(v['was'], 'work-aa')
+        self.assertNotIn('redirected', [r['dir'] for r in self.log()], 'nothing is logged at decision time')
+        # Refused on the way (12-11: runner-builder-nt's SendMessage, "auto mode returned no verdict"): an undelivered
+        # out record, and no redirected one.
+        self.run_hive('sent', '--to', v['to'], '--undelivered', '--was', 'work-aa', stdin=v['text'], self_id='peer-0002')
+        last = self.log()[-1]
+        self.assertEqual((last['dir'], last.get('undelivered'), last.get('was')), ('out', True, 'work-aa'))
+        self.assertNotIn('redirected', [r['dir'] for r in self.log()])
+        self.assertIn('NOT delivered', self.run_hive('log', '--hours', '1'))
+        # Delivered: the receiving session logs it, and only that writes the redirected record.
+        self.run_hive('receive', '--from', 'peer-x', stdin=v['text'], self_id='next-0006')
+        [red] = [r for r in self.log() if r['dir'] == 'redirected']
+        self.assertEqual((red['was'], red['to'], red['first']), ('work-aa', 'desk-next', 'Question: merge 712 first?'))
+        self.assertIn('redirected (addressed to work-aa)', self.run_hive('log', '--hours', '1'))
         by_name = json.loads(self.run_hive('redirect', '--to', 'work-aa', stdin='hello', self_id='peer-0002'))
         self.assertEqual((by_name['action'], by_name['to']), ('redirect', 'desk-next'))
         self.run_hive('role', *self.DESK_ROLE, self_id='next-0006')

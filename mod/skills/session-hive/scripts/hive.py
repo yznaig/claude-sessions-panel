@@ -1108,6 +1108,12 @@ def cmd_receive(a):
     if flagged:
         rec['unrecorded'] = True
     append(LOG, rec)
+    m = REDIRECTED_FROM.match(text)
+    if m:   # proof that a redirect arrived: the only place a `redirected` record is written
+        own = text.split('\n\n', 1)[1] if '\n\n' in text else text
+        append(LOG, {'at': now, 'dir': 'redirected', 'from': sender, 'to': my_name, 'toId': my_id, 'was': m.group(1),
+                     'action': action, 'first': first_line(own)[:120],
+                     **({'workspace': os.path.abspath(me['cwd'])} if me.get('cwd') else {})})
     if action == 'hold':
         append(os.path.join(HELD, my_id + '.ndjson'), {'at': now, 'from': sender, 'reason': reason, 'text': text,
                                                        **({'unrecorded': True} if flagged else {})})
@@ -1165,14 +1171,22 @@ def name_of_socket(to, reg):
     return (r.get('name') or (r.get('sessionId') or '')[:8] or None) if r else None
 
 
+REDIRECT_NOTE = '[session hive: this was sent to '
+REDIRECTED_FROM = re.compile(re.escape(REDIRECT_NOTE) + r'(\S+?),')
+
+
 def cmd_sent(a):
+    """Logs a send the hook made: an `out` record, marked `undelivered` when the send failed, and carrying `was` (who
+    it was addressed to) for a redirected one. The `redirected` record is the receiver's (cmd_receive): only a
+    message that arrived writes one."""
     text = sys.stdin.read()
     reg = registry()
     me = find_self(reg, a.self) or {}
     now, whole = time.time(), first_line(text, None)
     named = name_of_socket(a.to, reg)
     append(LOG, {'at': now, 'dir': 'out', **stamp_of(me, a), 'to': named or a.to, 'first': short(whole, 160),
-                 **({'toSocket': a.to} if named else {})})
+                 **({'toSocket': a.to} if named else {}), **({'undelivered': True} if a.undelivered else {}),
+                 **({'was': a.was} if getattr(a, 'was', None) else {})})
     m = re.match(r'(.*)(?:→|->)\s*(\S.*)$', whole[len(MOVED):]) if whole.startswith(MOVED) else None
     if m:   # the holder is a session name, after the last arrow
         thread, holder = m.groups()
@@ -2949,7 +2963,10 @@ def cmd_log(a):
         elif r.get('dir') == 'claim':
             print(f"{stamp}  {r.get('from')} was refused once editing {r.get('first')} (held by {r.get('to')})")
         elif r.get('dir') == 'out':
-            print(f"{stamp}  {r.get('from')} → {r.get('to')}  sent: {r.get('first')}")
+            print(f"{stamp}  {r.get('from')} → {r.get('to')}  {'NOT delivered' if r.get('undelivered') else 'sent'}: "
+                  f"{r.get('first')}")
+        elif r.get('dir') == 'redirected':
+            print(f"{stamp}  {r.get('from')} → {r.get('to')}  redirected (addressed to {r.get('was')}): {r.get('first')}")
         elif r.get('dir') == 'done':
             print(f"{stamp}  {r.get('from')} is ready to close ({r.get('how')})")
         elif r.get('dir') == 'paused':
@@ -4141,7 +4158,10 @@ def session_id_of(name, reg):
 def cmd_redirect(a):
     """Prints one JSON line for a message about to be sent (text on stdin): {"action": "keep"} or
     {"action": "redirect", "to", "text", "name"} when `--to` is a session that handed its role on and the role's
-    live holder should get it. A handoff note (`Thread moved:`) is never redirected."""
+    live holder should get it. A handoff note (`Thread moved:`) is never redirected. Nothing is logged here: the
+    `redirected` record is written by the receiving session when the message arrives (cmd_receive), so it records
+    only real deliveries (12-11: two redirects logged at decision time as reaching kit-lead-99 never did; one
+    SendMessage had been refused). The send hook passes `was` on to `sent` for the sender's `out` record."""
     text = sys.stdin.read()
     keep = {'action': 'keep'}
     reg = registry()
@@ -4157,9 +4177,7 @@ def cmd_redirect(a):
             new_name = now.get('name') or now['sessionId'][:8]
             note = (f"[session hive: this was sent to {named}, which handed its work to {chain[0]} and was closed; it "
                     f"reached {new_name}, who carries that work now.]\n\n")
-            append(LOG, {'at': time.time(), 'dir': 'redirected', **stamp_of(me, a), 'to': new_name, 'was': named,
-                         'first': first_line(text)[:120]})
-            print(json.dumps({'action': 'redirect', 'to': new_name, 'name': new_name, 'text': note + text}))
+            print(json.dumps({'action': 'redirect', 'to': new_name, 'name': new_name, 'text': note + text, 'was': named}))
             return 0
         # No one down the chain is live: the send hook asks `wake`, which holds it for the newest; never woken.
         # (Its own successor writing to it: sent as addressed, so nothing wakes it.)
@@ -4177,9 +4195,7 @@ def cmd_redirect(a):
     to = re.sub(r'[^/]*\.sock$', f"{now['pid']}.sock", a.to) if a.to.startswith('uds:') else new_name
     note = (f"[session hive: this was sent to {named}, who handed its {role.get('role')} role for {role.get('area')} "
             f"to {new_name}; it reached {new_name}, who holds that role now.]\n\n")
-    append(LOG, {'at': time.time(), 'dir': 'redirected', **stamp_of(me, a), 'to': new_name, 'was': named,
-                 'first': first_line(text)[:120]})
-    print(json.dumps({'action': 'redirect', 'to': to, 'name': new_name, 'text': note + text}))
+    print(json.dumps({'action': 'redirect', 'to': to, 'name': new_name, 'text': note + text, 'was': named}))
     return 0
 
 
@@ -4375,7 +4391,7 @@ def fold_line(r):
     elif k == 'note':
         what = f"note {f('text', 140)}{said} ({who})"   # a repeated word noted with `decide --restates`
     elif k == 'out' and not (r.get('first') or '').startswith(MOVED):   # a handoff shows as its `moved` record
-        what = f"message {who} → {to}: {f('first', 110)}"
+        what = f"message {who} → {to}{' (NOT delivered)' if r.get('undelivered') else ''}: {f('first', 110)}"
     elif k == 'claim':
         what = f"edit {who} is about to edit {f('first', 100)} (held by {to})"
     elif k == 'spawn':
@@ -4690,6 +4706,7 @@ def main():
     p = sub.add_parser('held'); p.add_argument('--take', action='store_true')
     p = sub.add_parser('sent'); p.add_argument('--to', required=True)
     p.add_argument('--undelivered', action='store_true', help='the send failed: log it, mark nothing')
+    p.add_argument('--was', help='a redirected send: the session it was addressed to (logged only when delivered)')
     p = sub.add_parser('check'); p.add_argument('--to')
     p = sub.add_parser('redirect'); p.add_argument('--to', required=True)
     p = sub.add_parser('wake'); p.add_argument('--to', required=True)
