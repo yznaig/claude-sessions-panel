@@ -2653,49 +2653,157 @@ class Hive(unittest.TestCase):
         self.spawn('desk-next', '--successor')
         self.assertEqual(self.run_hive('who', *self.DESK_ROLE).strip(), 'work-aa (live)')
 
-    def test_a_message_to_a_replaced_desk_is_redirected_to_its_successor(self):
-        pid = self.desk_handoff()
-        sock = f'uds:/run/user/x/{os.getpid()}.sock'   # work-aa, the old Desk
-        v = json.loads(self.run_hive('redirect', '--to', sock, stdin='Question: merge 712 first?', self_id='peer-0002'))
-        self.assertEqual((v['action'], v['name']), ('redirect', 'desk-next'))
-        self.assertEqual(v['to'], f'uds:/run/user/x/{pid}.sock')
-        self.assertIn('sent to work-aa, who handed its desk role for hire to desk-next', v['text'])
-        self.assertTrue(v['text'].endswith('Question: merge 712 first?'))
-        self.assertEqual(v['was'], 'work-aa')
-        self.assertNotIn('redirected', [r['dir'] for r in self.log()], 'nothing is logged at decision time')
-        # Refused on the way (12-11: runner-builder-nt's SendMessage, "auto mode returned no verdict"): an undelivered
-        # out record, and no redirected one.
-        self.run_hive('sent', '--to', v['to'], '--undelivered', '--was', 'work-aa', stdin=v['text'], self_id='peer-0002')
-        last = self.log()[-1]
-        self.assertEqual((last['dir'], last.get('undelivered'), last.get('was')), ('out', True, 'work-aa'))
-        self.assertNotIn('redirected', [r['dir'] for r in self.log()])
-        self.assertIn('NOT delivered', self.run_hive('log', '--hours', '1'))
-        # Delivered: the receiving session logs it, and only that writes the redirected record.
-        self.run_hive('receive', '--from', 'peer-x', stdin=v['text'], self_id='next-0006')
-        [red] = [r for r in self.log() if r['dir'] == 'redirected']
-        self.assertEqual((red['was'], red['to'], red['first']), ('work-aa', 'desk-next', 'Question: merge 712 first?'))
-        self.assertIn('redirected (addressed to work-aa)', self.run_hive('log', '--hours', '1'))
-        by_name = json.loads(self.run_hive('redirect', '--to', 'work-aa', stdin='hello', self_id='peer-0002'))
-        self.assertEqual((by_name['action'], by_name['to']), ('redirect', 'desk-next'))
-        self.run_hive('role', *self.DESK_ROLE, self_id='next-0006')
-        again = json.loads(self.run_hive('redirect', '--to', sock, stdin='after the claim', self_id='peer-0002'))
-        self.assertEqual(again['action'], 'redirect', 'still redirected once the successor has run `role`')
+    def addressed(self, to, text='Question: merge 712 first?', self_id='peer-0002'):
+        return json.loads(self.run_hive('addressed', '--to', to, stdin=text, self_id=self_id))
 
-    def test_a_handoff_note_a_session_holding_the_role_or_its_own_message_is_not_redirected(self):
+    def test_a_message_to_a_replaced_desk_is_refused_naming_its_successor_and_nothing_says_it_reached(self):
+        # Until 0.34.0 the hook sent it on with a note ("it reached desk-next"), written before the send; auto mode
+        # never sent a message a hook had changed, so the log said "reached" for mail nobody got (12-11 15:23).
+        self.desk_handoff()
+        sock = f'uds:/run/user/x/{os.getpid()}.sock'   # work-aa, the old Desk
+        v = self.addressed(sock, 'Question: merge 712 first?\nSecond line.')
+        self.assertEqual((v['action'], v['holder']), ('refuse', 'desk-next'))
+        self.assertIn('Not sent: work-aa handed its desk role for hire to desk-next, who holds that role now', v['message'])
+        self.assertIn('Nothing reached work-aa or desk-next. Send this same message to desk-next.', v['message'])
+        self.assertEqual(sorted(v), ['action', 'holder', 'message'], 'nothing for the hook to send in its place')
+        last = self.log()[-1]
+        self.assertEqual((last['dir'], last['from'], last['to'], last.get('undelivered'), last.get('holder'), last['first']),
+                         ('out', 'work-bb', 'work-aa', True, 'desk-next', 'Question: merge 712 first?'))
+        printed = self.run_hive('log', '--hours', '1')
+        self.assertIn('work-bb → work-aa  NOT sent (work-aa handed off; work-bb was told to send it to desk-next): '
+                      'Question: merge 712 first?', printed)
+        self.assertNotIn('reached', printed)
+        self.assertNotIn('redirected', [r['dir'] for r in self.log()])
+        self.assertIn('message work-bb → work-aa (NOT sent: work-aa handed off; work-bb was told to send it to desk-next): '
+                      'Question: merge 712 first?', self.since(who='next-0006'), 'the holder sees it with its next prompt')
+        self.assertEqual(self.addressed('work-aa', 'hello')['holder'], 'desk-next', 'by name as by address')
+        self.run_hive('role', *self.DESK_ROLE, self_id='next-0006')
+        self.assertEqual(self.addressed(sock, 'after the claim')['action'], 'refuse',
+                         'still refused once the successor has run `role`')
+        # The sender writes to the holder itself: sent as addressed, and logged with its own first line.
+        self.assertEqual(self.addressed('desk-next'), {'action': 'keep'})
+
+    def test_a_send_that_never_happens_writes_no_reached_line(self):
+        # 12-11 15:23: desk-104's send was refused by auto mode ("gave no verdict"); the log read
+        # "NOT delivered: [… it reached kit-lead-101, who holds that role now.]".
+        self.run_hive('sent', '--to', 'desk-next', '--undelivered', stdin='[new job] e1211-36: close the 23\nmore',
+                      self_id='peer-0002')
+        last = self.log()[-1]
+        self.assertEqual((last['dir'], last.get('undelivered'), last['first']), ('out', True, '[new job] e1211-36: close the 23'))
+        self.assertNotIn('was', last)
+        printed = self.run_hive('log', '--hours', '1')
+        self.assertIn('work-bb → desk-next  NOT delivered: [new job] e1211-36: close the 23', printed)
+        self.assertNotIn('reached', printed)
+        self.assertNotIn('redirected', [r['dir'] for r in self.log()])
+
+    def test_the_old_redirect_records_print_as_what_they_were(self):
+        note = ('[session hive: this was sent to kit-lead-100, who handed its kit-lead role for runner to kit-lead-101; '
+                'it reached kit-lead-101, who holds that role now.]')
+        now = time.time()
+        self.add_log({'at': now - 30, 'dir': 'out', 'from': 'desk-104', 'fromId': 'd', 'to': 'kit-lead-101', 'first': note,
+                      'undelivered': True, 'was': 'kit-lead-100'})                       # 0.33.0, the 15:23 record
+        self.add_log({'at': now - 20, 'dir': 'out', 'from': 'builder-nt', 'fromId': 'n', 'to': 'kit-lead-99',
+                      'first': note.replace('100', '98').replace('101', '99')})          # before 0.33.0
+        self.add_log({'at': now - 20, 'dir': 'redirected', 'from': 'builder-nt', 'fromId': 'n', 'to': 'kit-lead-99',
+                      'was': 'kit-lead-98', 'first': '(12nt) design'})                   # logged when decided
+        self.add_log({'at': now - 10, 'dir': 'redirected', 'from': 'builder-x', 'to': 'kit-lead-99', 'toId': 'k99',
+                      'was': 'kit-lead-98', 'first': 'arrived'})                         # 0.33.0, logged on arrival
+        printed = self.run_hive('log', '--hours', '1')
+        self.assertIn("desk-104 → kit-lead-101  NOT delivered (addressed to kit-lead-100; a redirect to kit-lead-101): "
+                      "(the message's own first line was not kept)", printed)
+        self.assertIn('builder-nt → kit-lead-99  redirect tried, arrival not recorded (addressed to kit-lead-98; a '
+                      'redirect to kit-lead-99)', printed)
+        self.assertIn('builder-nt → kit-lead-99  redirect tried, arrival not recorded (addressed to kit-lead-98): (12nt) design', printed)
+        self.assertIn('builder-x → kit-lead-99  redirected (addressed to kit-lead-98): arrived', printed)
+        self.assertNotIn('it reached', printed)
+
+    def test_a_handoff_note_a_session_holding_the_role_or_its_own_message_goes_as_addressed(self):
         self.desk_handoff()
         sock = f'uds:/run/user/x/{os.getpid()}.sock'
-        moved = json.loads(self.run_hive('redirect', '--to', sock, stdin='Thread moved: the merge → desk-next', self_id='peer-0002'))
-        self.assertEqual(moved['action'], 'keep')
-        successor_asks_old = json.loads(self.run_hive('redirect', '--to', sock, stdin='what was open?', self_id='next-0006'))
-        self.assertEqual(successor_asks_old['action'], 'keep', 'the successor can still ask the old Desk a question')
-        holder = json.loads(self.run_hive('redirect', '--to', f'uds:/x/{os.getppid()}.sock', stdin='hi', self_id='me-0001'))
-        self.assertEqual(holder['action'], 'keep', 'a session that never held a role is not redirected')
+        before = len(self.log())
+        self.assertEqual(self.addressed(sock, 'Thread moved: the merge → desk-next')['action'], 'keep')
+        self.assertEqual(self.addressed(sock, 'what was open?', self_id='next-0006')['action'], 'keep',
+                         'the successor can still ask the old Desk a question')
+        holder = self.addressed(f'uds:/x/{os.getppid()}.sock', 'hi', self_id='me-0001')
+        self.assertEqual(holder['action'], 'keep', 'a session that never handed off gets its mail')
+        self.assertEqual(len(self.log()), before, 'a message that goes as addressed logs nothing here')
 
-    def test_a_session_still_holding_another_role_is_not_redirected(self):
+    def test_a_session_still_holding_another_role_gets_its_mail(self):
         self.desk_handoff()
         self.run_hive('role', '--workspace', '/work/repo', '--area', 'runner', '--role', 'builder')
         sock = f'uds:/run/user/x/{os.getpid()}.sock'
-        self.assertEqual(json.loads(self.run_hive('redirect', '--to', sock, stdin='x', self_id='peer-0002'))['action'], 'keep')
+        self.assertEqual(self.addressed(sock, 'x')['action'], 'keep')
+
+    # --- a hand-off with no role in it: mail after the successor started goes to the successor ((12nx)(b)) ---
+
+    def plain_handoff(self, name='work-next', sid='next-0006'):
+        """work-aa, which holds no role, starts a successor that is live."""
+        self.assertEqual(self.spawn(name, '--successor')['action'], 'started')
+        p = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.register(p.pid, sid, name, '/work/repo')
+
+    def test_a_message_to_a_session_whose_successor_started_is_refused_naming_the_successor(self):
+        self.plain_handoff()
+        kid = self.children_file()[0]
+        self.assertEqual((kid['successorOf'], kid['successorOfId'], kid.get('handoff')), ('work-aa', 'me-0001', True))
+        v = self.addressed('work-aa', '(12nt) design for your word')
+        self.assertEqual((v['action'], v['holder']), ('refuse', 'work-next'))
+        self.assertIn('Not sent: work-aa handed its work to work-next, who carries it now. Nothing reached work-aa or '
+                      'work-next. Send this same message to work-next.', v['message'])
+        last = self.log()[-1]
+        self.assertEqual((last['dir'], last['to'], last.get('undelivered'), last.get('holder'), last['first']),
+                         ('out', 'work-aa', True, 'work-next', '(12nt) design for your word'))
+        self.assertEqual(self.addressed('work-aa', 'what was open?', self_id='next-0006'), {'action': 'keep'},
+                         'its successor can still ask it')
+        self.assertEqual(self.addressed('work-aa', 'Thread moved: the merge → work-next'), {'action': 'keep'})
+        self.assertEqual(self.addressed('work-next'), {'action': 'keep'}, 'the successor gets its own mail')
+
+    def test_debrief_names_the_successor_of_a_parent_that_handed_its_work_on(self):
+        self.spawn('notice drafts')
+        p = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.register(p.pid, 'kid-0004', 'notice-drafts', '/work/repo')
+        self.assertTrue(self.run_hive('debrief', self_id='kid-0004').startswith('work-aa  (your parent)'))
+        self.plain_handoff()
+        self.assertEqual(self.run_hive('debrief', self_id='kid-0004').strip(),
+                         'work-next  (your parent work-aa handed its work to it)')
+
+    def test_a_session_holding_a_role_its_plain_successor_has_not_yet_taken_is_refused_all_the_same(self):
+        # A successor that is no Desk's or lead's is told to take every role its predecessor holds.
+        self.run_hive('role', '--workspace', '/work/repo', '--area', 'runner', '--role', 'builder')
+        self.plain_handoff()
+        self.assertEqual(self.children_file()[0].get('route'), None)
+        self.assertEqual(self.addressed('work-aa')['holder'], 'work-next')
+
+    def test_a_session_the_user_went_on_typing_to_after_its_hand_off_gets_its_mail(self):
+        self.plain_handoff()
+        self.assertEqual(self.addressed('work-aa')['action'], 'refuse')
+        iso = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(time.time() + 60))
+        self.write_transcript('me-0001', [{'type': 'user', 'timestamp': iso, 'origin': {'kind': 'human'},
+                                           'message': {'role': 'user', 'content': 'one more thing here'}}])
+        self.assertEqual(self.addressed('work-aa'), {'action': 'keep'})
+
+    def test_a_new_session_under_the_name_of_one_that_handed_off_gets_its_mail(self):
+        self.plain_handoff()
+        self.register(os.getpid(), 'new-0009', 'work-aa', '/work/repo')   # the hand-off names me-0001
+        self.assertEqual(self.addressed('work-aa'), {'action': 'keep'})
+
+    def test_a_successor_that_is_gone_or_an_errand_started_with_a_state_file_changes_nothing(self):
+        self.assertEqual(self.spawn('work-next', '--successor')['action'], 'started')   # never came up
+        kids = self.children_file()
+        kids[0]['at'] = time.time() - 3600
+        kids.append({'name': 'side-errand', 'parent': 'work-aa', 'parentId': 'me-0001', 'at': time.time(), 'successor': False,
+                     'kind': 'errand', 'state': '/x/state.md', 'successorOf': 'work-aa', 'successorOfId': 'me-0001'})
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json'), 'w') as f:
+            json.dump(kids, f)
+        self.assertEqual(self.addressed('work-aa'), {'action': 'keep'})
+
+    def test_a_successor_still_starting_is_named_and_the_sender_told_to_try_again(self):
+        self.assertEqual(self.spawn('work-next', '--successor')['action'], 'started')   # not up yet
+        v = self.addressed('work-aa')
+        self.assertEqual((v['action'], v['holder']), ('refuse', 'work-next'))
+        self.assertIn('still starting: if it is not reachable yet, send again in a minute', v['message'])
 
     def held_for(self, sid, text='Question: merge 712?'):
         d = os.path.join(self.home, '.claude', 'session-hive', 'held')
@@ -2832,6 +2940,8 @@ class Hive(unittest.TestCase):
                        'undelivered': True, 'first': '(12nr) final head 72e345c54'},
                       {'at': now - 50, 'dir': 'redirected', 'from': 'builder-ns', 'to': 'kit-lead-x', 'was': 'work-aa',
                        'first': 'Debrief from sub-session builder-ns: landed'},
+                      {'at': now - 45, 'dir': 'out', 'from': 'builder-nq', 'fromId': 'q', 'to': 'work-aa',
+                       'undelivered': True, 'holder': 'desk-other', 'first': '(12nq) is ready'},
                       {'at': now - 40, 'dir': 'note', 'from': 'work-aa', 'fromId': 'me-0001', 'text': 'work-aa: own'}):
                 f.write(json.dumps(r) + '\n')
         state = self.state()
@@ -2848,6 +2958,8 @@ class Hive(unittest.TestCase):
         self.assertNotIn('work-aaa is not me', brief)
         self.assertIn('NOT delivered', brief)
         self.assertIn('delivered to kit-lead-x', brief)
+        self.assertIn('message from builder-nq, not sent: it was told to send it to desk-other (only its first line '
+                      'was kept)\n(12nq) is ready', brief)
         self.assertNotIn('work-aa: own', brief, 'its own notes are not news to it')
         self.assertLess(brief.index('builder-nt'), brief.index('builder-nz'), 'oldest first')
 
@@ -3449,11 +3561,11 @@ class Asleep(unittest.TestCase):
             self.assertEqual(self.wake(to)['action'], 'none', to)
         self.assertEqual(self.spawns(), [])
 
-    def test_redirect_flags_a_retired_recipient_for_the_send_hook(self):
+    def test_addressed_flags_a_retired_recipient_for_the_send_hook(self):
         self.job('desk-34', 'd8dd355a')
-        self.assertEqual(json.loads(self.run_hive('redirect', '--to', 'desk-34', stdin='Question: x?')),
+        self.assertEqual(json.loads(self.run_hive('addressed', '--to', 'desk-34', stdin='Question: x?')),
                          {'action': 'keep', 'asleep': True})
-        self.assertEqual(json.loads(self.run_hive('redirect', '--to', 'work-bb', stdin='Question: x?')), {'action': 'keep'})
+        self.assertEqual(json.loads(self.run_hive('addressed', '--to', 'work-bb', stdin='Question: x?')), {'action': 'keep'})
 
     # --- a crew session the hive closed after its hand-off: its mail goes to its successor (0.27.1) ---
 
@@ -3473,23 +3585,55 @@ class Asleep(unittest.TestCase):
         self.register(p.pid, sid, name, self.repo)
 
     def redirect(self, to, text='kit-lead-78: lane A gains (12il)', self_id='me-0001'):
-        return json.loads(self.run_hive('redirect', '--to', to, stdin=text, self_id=self_id))
+        return json.loads(self.run_hive('addressed', '--to', to, stdin=text, self_id=self_id))
 
-    def test_a_message_to_a_crew_session_closed_after_its_hand_off_reaches_its_live_successor_and_wakes_nothing(self):
+    def test_a_message_to_a_crew_session_closed_after_its_hand_off_names_its_live_successor_and_wakes_nothing(self):
         self.closed_crew()
         self.live('succ-0002', 'runner-builder-a2')
         v = self.redirect('runner-builder-a1')
-        self.assertEqual((v['action'], v['to']), ('redirect', 'runner-builder-a2'))
-        self.assertIn('sent to runner-builder-a1, which handed its work to runner-builder-a2 and was closed', v['text'])
-        self.assertTrue(v['text'].endswith('kit-lead-78: lane A gains (12il)'))
+        self.assertEqual((v['action'], v['holder']), ('refuse', 'runner-builder-a2'))
+        self.assertIn('Not sent: runner-builder-a1 handed its work to runner-builder-a2 and was closed; runner-builder-a2 '
+                      'carries that work now', v['message'])
+        self.assertIn('Send this same message to runner-builder-a2.', v['message'])
+        last = self.log()[-1]
+        self.assertEqual((last['dir'], last['to'], last.get('undelivered'), last.get('holder'), last['first']),
+                         ('out', 'runner-builder-a1', True, 'runner-builder-a2', 'kit-lead-78: lane A gains (12il)'))
         self.assertEqual(self.spawns(), [])
         self.assertNotIn('woke', [r.get('dir') for r in self.log()])
 
-    def test_the_message_follows_the_hand_offs_to_the_newest_live_session(self):
+    def test_the_refusal_follows_the_hand_offs_to_the_newest_live_session(self):
         self.closed_crew()
         self.closed_crew('runner-builder-a2', 'bbbb2222', to='runner-builder-a3')
         self.live('succ-0003', 'runner-builder-a3')
-        self.assertEqual(self.redirect('runner-builder-a1')['to'], 'runner-builder-a3')
+        self.assertEqual(self.redirect('runner-builder-a1')['holder'], 'runner-builder-a3')
+
+    def handed(self, name, of, of_id, at=None, **more):
+        return {'name': name, 'parent': of, 'parentId': of_id, 'at': at or time.time() - 900, 'successor': True,
+                'state': '/x/state.md', 'successorOf': of, 'successorOfId': of_id, **more}
+
+    def test_a_live_session_whose_successor_is_asleep_has_its_mail_sent_to_the_successor_which_it_wakes(self):
+        self.live('op-0001', 'ops-1')
+        self.job('ops-2', 'bbbb2222')
+        with open(self._mk_children(), 'w') as f:
+            json.dump([self.handed('ops-2', 'ops-1', 'op-0001', bgId='bbbb2222')], f)
+        v = self.redirect('ops-1')
+        self.assertEqual((v['action'], v['holder']), ('refuse', 'ops-2'))
+        self.assertIn('Send this same message to ops-2 (it is asleep: your message wakes it, or waits for it).', v['message'])
+        self.assertEqual(self.redirect('ops-2'), {'action': 'keep', 'asleep': True}, 'sent to it, the hook asks `wake`')
+
+    def test_mail_to_a_session_that_handed_off_twice_over_names_the_newest_live_one_down_the_chain(self):
+        # ops-1 is asleep itself; ops-2 took over and handed on to ops-3, which is live.
+        one = self.job('ops-1', 'aaaa1111')
+        two = self.job('ops-2', 'bbbb2222')
+        self.live('op-0003', 'ops-3')
+        with open(self._mk_children(), 'w') as f:
+            json.dump([self.handed('ops-2', 'ops-1', one, bgId='bbbb2222'), self.handed('ops-3', 'ops-2', two)], f)
+        v = self.redirect('ops-1')
+        self.assertEqual((v['action'], v['holder']), ('refuse', 'ops-3'))
+        self.assertEqual(self.spawns(), [], 'the session that handed off is not woken')
+        self.assertEqual(self.redirect('ops-2')['holder'], 'ops-3')
+        self.assertEqual(self.redirect('ops-1', self_id='op-0003'), {'action': 'keep', 'asleep': True},
+                         'one of its successors may still wake it with a question')
 
     def test_with_no_live_successor_the_message_waits_for_the_newest_and_wakes_nothing(self):
         self.closed_crew()

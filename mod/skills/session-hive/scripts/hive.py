@@ -51,8 +51,9 @@
   turn-end --turn ID [--tokens N] for the Stop hook, at each turn's end: what sends the holder of HIRE's desk role
                                   (TURN_END_HANDOFF) back to hand off when the turn ends past 250k with no successor
                                   started, naming the rule's exception; nothing otherwise, and once per turn
-  redirect --to NAME|ADDR        for a message about to be sent (text on stdin): when NAME handed a role to a live
-                                  session, prints {"action": "redirect", "to", "text"} so it reaches the holder; else keep
+  addressed --to NAME|ADDR       for a message about to be sent (text on stdin): when NAME handed its role or its
+                                  work to another session, prints {"action": "refuse", "holder", "message"} and logs
+                                  the send as not delivered, so the sender writes to the holder itself; else keep
   reread [--transcript FILE]      the user's typed turns and each subagent report's side findings from a session's
                                   transcript (a successor's spawn record names its predecessor's): its first step
   wake   --to NAME [--usage N]    for a message about to go to a session that is not live (text on stdin): when
@@ -1109,7 +1110,7 @@ def cmd_receive(a):
         rec['unrecorded'] = True
     append(LOG, rec)
     m = REDIRECTED_FROM.match(text)
-    if m:   # proof that a redirect arrived: the only place a `redirected` record is written
+    if m:   # a redirect from a session still on a copy before 0.34.0 that did arrive: the only `redirected` record
         own = text.split('\n\n', 1)[1] if '\n\n' in text else text
         append(LOG, {'at': now, 'dir': 'redirected', 'from': sender, 'to': my_name, 'toId': my_id, 'was': m.group(1),
                      'action': action, 'first': first_line(own)[:120],
@@ -1171,22 +1172,42 @@ def name_of_socket(to, reg):
     return (r.get('name') or (r.get('sessionId') or '')[:8] or None) if r else None
 
 
+# Until 0.34.0 the send hook rewrote a message to a handed-off session: it changed the recipient and put this note
+# on top. Claude Code's auto mode judges a SendMessage as the model wrote it, so the rewritten send had no verdict
+# and was never sent (12-05 to 12-11: 41 of the 42 "no verdict" refusals of a SendMessage were such sends, and no
+# transcript holds a message carrying the note). Nothing writes the note now (`addressed` refuses instead); these
+# read what a session still running an older copy sends, and the old records in the log.
 REDIRECT_NOTE = '[session hive: this was sent to '
 REDIRECTED_FROM = re.compile(re.escape(REDIRECT_NOTE) + r'(\S+?),')
 
 
+def out_said(r):
+    """(the label, the text) `log` prints for an `out` record. One the hive refused because its addressee had handed
+    off names the session the sender was told to write to. An old record whose first line is the redirect note (which
+    said "it reached", written before the send) shows as what it was: a redirect tried, the message's own first line
+    not kept."""
+    first = r.get('first') or ''
+    if r.get('holder'):
+        return (f"NOT sent ({r.get('to')} handed off; {r.get('from')} was told to send it to {r['holder']})", first)
+    label = 'NOT delivered' if r.get('undelivered') else 'sent'
+    m = REDIRECTED_FROM.match(first)
+    if m:
+        return (('NOT delivered' if r.get('undelivered') else 'redirect tried, arrival not recorded')
+                + f" (addressed to {r.get('was') or m.group(1)}; a redirect to {r.get('to')})",
+                "(the message's own first line was not kept)")
+    return label, first
+
+
 def cmd_sent(a):
-    """Logs a send the hook made: an `out` record, marked `undelivered` when the send failed, and carrying `was` (who
-    it was addressed to) for a redirected one. The `redirected` record is the receiver's (cmd_receive): only a
-    message that arrived writes one."""
+    """Logs a send the hook made: an `out` record, marked `undelivered` when the send failed. The message goes as
+    the session wrote it (the hook changes neither its recipient nor its text), so `first` is its own first line."""
     text = sys.stdin.read()
     reg = registry()
     me = find_self(reg, a.self) or {}
     now, whole = time.time(), first_line(text, None)
     named = name_of_socket(a.to, reg)
     append(LOG, {'at': now, 'dir': 'out', **stamp_of(me, a), 'to': named or a.to, 'first': short(whole, 160),
-                 **({'toSocket': a.to} if named else {}), **({'undelivered': True} if a.undelivered else {}),
-                 **({'was': a.was} if getattr(a, 'was', None) else {})})
+                 **({'toSocket': a.to} if named else {}), **({'undelivered': True} if a.undelivered else {})})
     m = re.match(r'(.*)(?:→|->)\s*(\S.*)$', whole[len(MOVED):]) if whole.startswith(MOVED) else None
     if m:   # the holder is a session name, after the last arrow
         thread, holder = m.groups()
@@ -2052,8 +2073,8 @@ def mailbox(name, session_id, transcript, since):
     write) on, as a section for its successor's brief, or '' when there is none (kit item (12nx)(b)). The state file
     was written before these arrived, so it can't carry them; `reread` gives the user's turns the same way. From its
     transcript, each message delivered to it, whole; from its held file, each one still waiting; from the hive log, a
-    send to it that was not delivered, one addressed to it that reached another holder (`redirected`), and a note
-    that names it."""
+    send to it that was not delivered or that the hive refused, one addressed to it that reached another holder (a
+    `redirected` record, from a sender on an older copy), and a note that names it."""
     items = []
     for r in transcript_rows(transcript) if transcript else []:
         if r.get('type') != 'user' or r.get('isSidechain'):
@@ -2074,7 +2095,8 @@ def mailbox(name, session_id, transcript, since):
             continue
         k = r.get('dir')
         if k == 'out' and r.get('to') == name and r.get('undelivered'):
-            items.append((at, f"message from {r.get('from')}, NOT delivered (only its first line was kept)", r.get('first') or ''))
+            how = (f"not sent: it was told to send it to {r['holder']}" if r.get('holder') else 'NOT delivered')
+            items.append((at, f"message from {r.get('from')}, {how} (only its first line was kept)", out_said(r)[1]))
         elif k == 'redirected' and r.get('was') == name:
             items.append((at, f"message from {r.get('from')} addressed to it, delivered to {r.get('to')} (first line)",
                           r.get('first') or ''))
@@ -2337,6 +2359,7 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                **({'lean': lean} if lean else {})}
         if state:
             kid.update(state=state, successorOf=my_name, successorOfId=me.get('sessionId'),
+                       **({'handoff': True} if asked_successor else {}),   # a stand-in's record says `successor` false
                        **({'transcript': before} if before else {}),
                        **({'stateFrom': written} if written != state else {}))
         # Only a sit-down asks for a tab: an errand in a tab is noise and memory, and while the user is away
@@ -3029,10 +3052,12 @@ def cmd_log(a):
         elif r.get('dir') == 'claim':
             print(f"{stamp}  {r.get('from')} was refused once editing {r.get('first')} (held by {r.get('to')})")
         elif r.get('dir') == 'out':
-            print(f"{stamp}  {r.get('from')} → {r.get('to')}  {'NOT delivered' if r.get('undelivered') else 'sent'}: "
-                  f"{r.get('first')}")
+            label, first = out_said(r)
+            print(f"{stamp}  {r.get('from')} → {r.get('to')}  {label}: {first}")
         elif r.get('dir') == 'redirected':
-            print(f"{stamp}  {r.get('from')} → {r.get('to')}  redirected (addressed to {r.get('was')}): {r.get('first')}")
+            # Written on arrival (it names `toId`) only by 0.33.0; before that when the redirect was decided.
+            how = 'redirected' if r.get('toId') else 'redirect tried, arrival not recorded'
+            print(f"{stamp}  {r.get('from')} → {r.get('to')}  {how} (addressed to {r.get('was')}): {r.get('first')}")
         elif r.get('dir') == 'done':
             print(f"{stamp}  {r.get('from')} is ready to close ({r.get('how')})")
         elif r.get('dir') == 'paused':
@@ -4221,13 +4246,82 @@ def session_id_of(name, reg):
     return max(ids, key=lambda r: r.get('at', 0))['fromId'] if ids else None
 
 
-def cmd_redirect(a):
-    """Prints one JSON line for a message about to be sent (text on stdin): {"action": "keep"} or
-    {"action": "redirect", "to", "text", "name"} when `--to` is a session that handed its role on and the role's
-    live holder should get it. A handoff note (`Thread moved:`) is never redirected. Nothing is logged here: the
-    `redirected` record is written by the receiving session when the message arrives (cmd_receive), so it records
-    only real deliveries (12-11: two redirects logged at decision time as reaching kit-lead-99 never did; one
-    SendMessage had been refused). The send hook passes `was` on to `sent` for the sender's `out` record."""
+STARTING_SECONDS = 300   # how long a successor not yet up still counts as the one to write to (my default)
+
+
+def carried_by(named, reg, kids=None):
+    """For a session that handed its work on by state file (`spawn --successor`, or a crew hand-off): (the name of the
+    session to write to now; how it stands: 'live', 'asleep' or 'starting'; the names down its chain of successors,
+    oldest first), else None. The newest live session down the chain, else the newest asleep one (a message wakes
+    it or waits for it) or one still starting. None when it handed nothing on, when no one down the chain can take
+    a message, when it still answers for a role it has not handed on, or when the user typed to it after the
+    hand-off (it is in use again: the user goes on talking to about one non-crew hand-off in six). A hand-off names
+    its session by id; by name only for one not live now (a copy a wake resumed carries a new id), so a new session
+    under an old name is never taken for the one that handed off."""
+    kids = children() if kids is None else kids
+    jobs, now = None, time.time()
+    name, seen, first, best = named, [named], None, None
+    while True:
+        lives = [r for r in reg.values() if r.get('name') == name and r.get('sessionId')]
+        ids = {r['sessionId'] for r in lives}
+        nxt = [k for k in kids if k.get('name') and k['name'] not in seen and k.get('state')
+               and (k.get('successor') or k.get('handoff') or handoff_record(k))
+               and (k.get('successorOfId') in ids if lives and k.get('successorOfId') else k.get('successorOf') == name)]
+        if not nxt:
+            break
+        k = max(nxt, key=lambda k: k.get('at') or 0)
+        first = first or k
+        name = k['name']
+        seen.append(name)
+        if kid_session(k):
+            best = (name, 'live')
+            continue
+        if best and best[1] == 'live':
+            continue
+        jobs = job_files() if jobs is None else jobs
+        if retired_named(name, reg, jobs):
+            best = (name, 'asleep')
+        elif now - (k.get('at') or 0) < STARTING_SECONDS:
+            best = (name, 'starting')
+    if not best:
+        return None
+    for pred in [r for r in reg.values() if r.get('name') == named and r.get('sessionId')]:
+        # A Desk's or lead's successor is started for that one role (its route); any other successor is told to
+        # take every role its predecessor holds (no route).
+        handed = lambda role: any(
+            k.get('successor') and k.get('successorOfId') == pred['sessionId'] and (not k.get('route') or (
+                k['route'].get('workspace') == role.get('workspace')
+                and (k['route'].get('area') or '').lower() == (role.get('area') or '').lower()
+                and (k['route'].get('role') or '').lower() == (role.get('role') or '').lower())) for k in kids)
+        if any(not handed(role) for role in roles_of(pred['sessionId'])):
+            return None
+        if typed_since(transcript_rows(transcript_of(pred['sessionId'])), first.get('at') or 0):
+            return None
+    return (*best, seen[1:])
+
+
+def not_sent(me, a, named, holder, text, why, tail=''):
+    """Refuses a send to a session that handed off: logs it as an `out` record that was not delivered, naming the
+    session the sender is told to write to, and prints the refusal the send hook hands back."""
+    append(LOG, {'at': time.time(), 'dir': 'out', **stamp_of(me, a), 'to': named, 'undelivered': True, 'holder': holder,
+                 'first': short(first_line(text, None), 160)})
+    print(json.dumps({'action': 'refuse', 'holder': holder, 'message':
+                      f"[session hive] Not sent: {why}. Nothing reached {named} or {holder}. Send this same message "
+                      f"to {holder}{tail}."}))
+    return 0
+
+
+def cmd_addressed(a):
+    """Prints one JSON line for a message about to be sent (text on stdin): {"action": "keep"} (send it as
+    addressed; with `asleep` true the hook asks `wake` first) or {"action": "refuse", "holder", "message"} when
+    `--to` is a session that handed off and another session answers for its work: the role's live holder, or the
+    session down its chain of successors. The refusal names that session and is logged as an `out` record that was
+    not delivered. A handoff note (`Thread moved:`) and its own successor's message go as addressed.
+
+    The message is never sent on for the sender. Until 0.34.0 the hook changed the recipient and put a note on the
+    text ("it reached <holder>"), written before the send. Claude Code's auto mode judges a SendMessage as the model
+    wrote it, so the changed one had no verdict and was refused: such a redirect did not arrive once between 12-05
+    and 12-11, and on 12-11 15:23 the log read "NOT delivered: … it reached kit-lead-101" for a message nobody got."""
     text = sys.stdin.read()
     keep = {'action': 'keep'}
     reg = registry()
@@ -4241,27 +4335,32 @@ def cmd_redirect(a):
         now, chain = crew
         if now and now.get('sessionId') != me.get('sessionId'):
             new_name = now.get('name') or now['sessionId'][:8]
-            note = (f"[session hive: this was sent to {named}, which handed its work to {chain[0]} and was closed; it "
-                    f"reached {new_name}, who carries that work now.]\n\n")
-            print(json.dumps({'action': 'redirect', 'to': new_name, 'name': new_name, 'text': note + text, 'was': named}))
-            return 0
+            return not_sent(me, a, named, new_name, text,
+                            f"{named} handed its work to {chain[0]} and was closed; {new_name} carries that work now")
         # No one down the chain is live: the send hook asks `wake`, which holds it for the newest; never woken.
         # (Its own successor writing to it: sent as addressed, so nothing wakes it.)
         print(json.dumps({'action': 'keep', **({} if now else {'asleep': True})}))
         return 0
     hit = replaced_by(named)
-    if not hit or hit[1].get('sessionId') == me.get('sessionId'):
+    if hit and hit[1].get('sessionId') != me.get('sessionId'):
+        role, now = hit
+        new_name = now.get('name') or now['sessionId'][:8]
+        return not_sent(me, a, named, new_name, text,
+                        f"{named} handed its {role.get('role')} role for {role.get('area')} to {new_name}, who holds "
+                        "that role now")
+    if not hit:
+        # A hand-off with no role in it, or one whose role holder is not live: the session down its chain.
+        took = carried_by(named, reg)
+        if took and me.get('name') not in took[2]:   # one of its successors may still ask it a question
+            new_name, how, _ = took
+            tail = {'live': '', 'asleep': ' (it is asleep: your message wakes it, or waits for it)',
+                    'starting': ' (it is still starting: if it is not reachable yet, send again in a minute)'}[how]
+            return not_sent(me, a, named, new_name, text,
+                            f"{named} handed its work to {new_name}, who carries it now", tail)
         # Not live but retired by Claude Code: the send hook asks `wake` once the message has passed its checks.
-        if not hit and not any(r.get('name') == named for r in reg.values()) and retired_named(named, reg):
+        if not any(r.get('name') == named for r in reg.values()) and retired_named(named, reg):
             keep['asleep'] = True
-        print(json.dumps(keep))
-        return 0
-    role, now = hit
-    new_name = now.get('name') or now['sessionId'][:8]
-    to = re.sub(r'[^/]*\.sock$', f"{now['pid']}.sock", a.to) if a.to.startswith('uds:') else new_name
-    note = (f"[session hive: this was sent to {named}, who handed its {role.get('role')} role for {role.get('area')} "
-            f"to {new_name}; it reached {new_name}, who holds that role now.]\n\n")
-    print(json.dumps({'action': 'redirect', 'to': to, 'name': new_name, 'text': note + text, 'was': named}))
+    print(json.dumps(keep))
     return 0
 
 
@@ -4313,6 +4412,10 @@ def cmd_debrief(a):
             tried.append(f"{held.get('from')}, the last {route['role']} for {route['area']}, is gone")
     now = live_name(kid.get('parentId'))
     if now:
+        took = carried_by(now, registry())   # a parent that handed its work on: a message to it would be refused
+        if took and took[0] != me.get('name'):
+            print(f"{took[0]}  ({'; '.join([f'your parent {now} handed its work to it'] + tried)})")
+            return 0
         print(f"{now}  ({'; '.join(['your parent'] + tried)})")
         return 0
     asleep = ([(held.get('from'), f"the last {route['role']} for {route['area']}")] if route and held else []) \
@@ -4457,7 +4560,9 @@ def fold_line(r):
     elif k == 'note':
         what = f"note {f('text', 140)}{said} ({who})"   # a repeated word noted with `decide --restates`
     elif k == 'out' and not (r.get('first') or '').startswith(MOVED):   # a handoff shows as its `moved` record
-        what = f"message {who} → {to}{' (NOT delivered)' if r.get('undelivered') else ''}: {f('first', 110)}"
+        how = (f" (NOT sent: {to} handed off; {who} was told to send it to {f('holder')})" if r.get('holder') else
+               ' (NOT delivered)' if r.get('undelivered') else '')
+        what = f"message {who} → {to}{how}: {f('first', 110)}"
     elif k == 'claim':
         what = f"edit {who} is about to edit {f('first', 100)} (held by {to})"
     elif k == 'spawn':
@@ -4772,9 +4877,8 @@ def main():
     p = sub.add_parser('held'); p.add_argument('--take', action='store_true')
     p = sub.add_parser('sent'); p.add_argument('--to', required=True)
     p.add_argument('--undelivered', action='store_true', help='the send failed: log it, mark nothing')
-    p.add_argument('--was', help='a redirected send: the session it was addressed to (logged only when delivered)')
     p = sub.add_parser('check'); p.add_argument('--to')
-    p = sub.add_parser('redirect'); p.add_argument('--to', required=True)
+    p = sub.add_parser('addressed'); p.add_argument('--to', required=True)
     p = sub.add_parser('wake'); p.add_argument('--to', required=True)
     p.add_argument('--usage', type=float, help='the five-hour usage window, percent')
     p = sub.add_parser('reread'); p.add_argument('--transcript', help="a session's transcript (default: the one "
@@ -4818,7 +4922,7 @@ def main():
     a = ap.parse_args()
     return {'peers': cmd_peers, 'receive': cmd_receive, 'held': cmd_held, 'sent': cmd_sent, 'claim': cmd_claim,
             'spawn': cmd_spawn, 'pickup': cmd_pickup, 'resumed': cmd_resumed, 'log': cmd_log, 'decide': cmd_decide, 'role': cmd_role, 'who': cmd_who, 'debrief': cmd_debrief, 'crew': cmd_crew, 'crew-sweep': cmd_crew_sweep, 'turn-end': cmd_turn_end,
-            'check': cmd_check, 'redirect': cmd_redirect, 'wake': cmd_wake, 'reread': cmd_reread, 'done': cmd_done, 'paused': cmd_paused, 'waiting-on': cmd_waiting_on, 'work': cmd_work, 'close': cmd_close, 'note': cmd_note, 'since': cmd_since}[a.cmd](a)
+            'check': cmd_check, 'addressed': cmd_addressed, 'wake': cmd_wake, 'reread': cmd_reread, 'done': cmd_done, 'paused': cmd_paused, 'waiting-on': cmd_waiting_on, 'work': cmd_work, 'close': cmd_close, 'note': cmd_note, 'since': cmd_since}[a.cmd](a)
 
 
 if __name__ == '__main__':

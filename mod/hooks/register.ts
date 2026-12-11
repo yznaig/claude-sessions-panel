@@ -269,19 +269,18 @@ export const register: Register = on => {
 
   on('session.send', async ($, e, next) => {
     if (e.agentId || headless) return next(e)
-    // A message to a session that handed its role on (a replaced Desk) goes to the role's live holder instead.
-    // A failed lookup sends it as addressed.
+    // A message to a session that handed its role or its work on (a replaced Desk, a builder with a successor) is
+    // refused, naming the session that answers for it now, and the sender writes to that one itself. The send is
+    // never changed here: auto mode judges a SendMessage as the model wrote it, so one whose recipient or text a
+    // hook changed has no verdict and is not sent (every redirect 12-05 to 12-11). A failed lookup sends it as
+    // addressed.
     let asleep = false
-    let was: string[] = []   // a redirect is logged by `sent`, and only once it was delivered
     try {
-      const v = JSON.parse(await hive($, ['redirect', '--to', e.to], e.text)) as { action: string; to?: string; text?: string; asleep?: boolean; was?: string }
-      if (v.action === 'redirect' && v.to && v.text) {
-        e = { ...e, to: v.to, text: v.text }
-        if (v.was) was = ['--was', v.was]
-      }
+      const v = JSON.parse(await hive($, ['addressed', '--to', e.to], e.text)) as { action: string; message?: string; asleep?: boolean }
+      if (v.action === 'refuse' && v.message) return { isDelivered: false, reason: v.message }
       asleep = v.action === 'keep' && v.asleep === true
     } catch (err) {
-      $.ui.log(`session hive: redirect not checked (${err})`, { to: 'debug' })
+      $.ui.log(`session hive: addressee not checked (${err})`, { to: 'debug' })
     }
     if (DEBRIEF.test(e.text)) {
       try {
@@ -301,7 +300,7 @@ export const register: Register = on => {
         // Kept for it, the message is queued as a held one is on the receiving side: the sender sees it delivered.
         if (w.action === 'woke' || w.action === 'hold') {
           if (w.action === 'hold') $.ui.log(`session hive: ${w.reason ?? 'asleep: the message waits for it'}`, { to: 'debug' })
-          await hive($, ['sent', '--to', e.to, ...was], e.text).catch(() => {})
+          await hive($, ['sent', '--to', e.to], e.text).catch(() => {})
           return { isDelivered: true }
         }
       } catch (err) {
@@ -309,7 +308,7 @@ export const register: Register = on => {
       }
     }
     const r = await next(e)
-    await hive($, ['sent', '--to', e.to, ...(r.isDelivered ? [] : ['--undelivered']), ...was], e.text).catch(() => {})
+    await hive($, ['sent', '--to', e.to, ...(r.isDelivered ? [] : ['--undelivered'])], e.text).catch(() => {})
     return r
   }).catch(($, e, next) => next(e))
 

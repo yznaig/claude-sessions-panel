@@ -6,7 +6,7 @@ import { expect, mock, test } from 'claude-code/testing'
 type Call = { argv: readonly string[]; stdin: string }
 
 function world(on: any, answer: (argv: readonly string[]) => { exitCode?: number; stdout?: string }) {
-  const w = { calls: [] as Call[], received: [] as string[], submitted: [] as { text: string; context?: readonly string[] }[], failSubmit: false, tokens: 50000, usage: 20, edits: [] as string[], stamps: [] as any[], stampsAtSubmit: [] as number[], sends: 0, undelivered: '' }
+  const w = { calls: [] as Call[], received: [] as string[], submitted: [] as { text: string; context?: readonly string[] }[], failSubmit: false, tokens: 50000, usage: 20, edits: [] as string[], stamps: [] as any[], stampsAtSubmit: [] as number[], sends: 0, undelivered: '', sentAs: [] as { to: string; text: string }[] }
   on('session.id', () => ({ value: 's1' }))
   on('session.cwd', () => ({ value: '/work/repo' }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: w.tokens, window: 1000000 }, rateLimits: [{ kind: 'five_hour', percentUsed: w.usage }, { kind: 'seven_day', percentUsed: 88 }] } }))
@@ -19,7 +19,7 @@ function world(on: any, answer: (argv: readonly string[]) => { exitCode?: number
   on('session.receive', (_: unknown, e: { text: string }) => { w.received.push(e.text); return { text: e.text } })
   on('prompt.submit', (_: unknown, e: { text: string; context?: readonly string[] }) => { if (w.failSubmit) throw new Error('refused'); w.stampsAtSubmit.push(w.stamps.length); w.submitted.push({ text: e.text, context: e.context }); return { text: e.text, context: e.context } })
   on('prompt.context', (_: unknown, e: { blocks: readonly unknown[] }) => ({ blocks: e.blocks }))
-  on('session.send', () => (w.undelivered ? { isDelivered: false, reason: w.undelivered } : (w.sends++, { isDelivered: true })))
+  on('session.send', (_: unknown, e: { to: string; text: string }) => { w.sentAs.push({ to: e.to, text: e.text }); return w.undelivered ? { isDelivered: false, reason: w.undelivered } : (w.sends++, { isDelivered: true }) })
   on('ui.log', () => ({ value: undefined }))
   return w
 }
@@ -183,7 +183,7 @@ test('the first message carries the house rules and the peer list', async ($, on
 test('a message this session sends is logged', async ($, on) => {
   const w = world(on, () => ({ stdout: '' }))
   await $.session.send({ to: 'api-b8', text: 'FYI: TICKET-11 queued', origin: { kind: 'model' } })
-  expect(w.calls.map(c => sub(c.argv))).toEqual(['redirect', 'sent'])
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['addressed', 'sent'])
   expect(w.calls[1]!.argv).toContain('api-b8')
   expect(w.calls[1]!.stdin).toBe('FYI: TICKET-11 queued')
 })
@@ -340,28 +340,37 @@ test('a VS Code session with no note left for it asks nothing', async ($, on) =>
   expect(w.submitted).toEqual([])
 })
 
-test('a message to a session that handed its role on goes to the holder, and is logged as sent there', async ($, on) => {
-  const w = world(on, argv => ({ stdout: sub(argv) === 'redirect' ? JSON.stringify({ action: 'redirect', to: 'desk-31', text: '[session hive: redirected]\n\nQuestion: merge 712?' }) : '' }))
-  await $.session.send({ to: 'desk-30', text: 'Question: merge 712?', origin: { kind: 'model' } })
-  expect(w.sends).toBe(1)
-  expect(w.calls.map(c => sub(c.argv))).toEqual(['redirect', 'sent'])
-  expect(w.calls[1]!.argv).toContain('desk-31')
-  expect(w.calls[1]!.stdin).toBe('[session hive: redirected]\n\nQuestion: merge 712?')
+test('a message to a session that handed off is refused naming the holder, and nothing is sent in its place', async ($, on) => {
+  const refusal = '[session hive] Not sent: desk-30 handed its desk role for hire to desk-31, who holds that role now. Nothing reached desk-30 or desk-31. Send this same message to desk-31.'
+  const w = world(on, argv => ({ stdout: sub(argv) === 'addressed' ? JSON.stringify({ action: 'refuse', holder: 'desk-31', message: refusal }) : '' }))
+  const r = await $.session.send({ to: 'desk-30', text: 'Question: merge 712?', origin: { kind: 'model' } })
+  expect(r).toMatchObject({ isDelivered: false, reason: refusal })
+  expect(w.sends).toBe(0)
+  expect(w.sentAs).toEqual([])
+  // hive.py logged the refusal itself: no `sent`, so no record says anything went out
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['addressed'])
+  expect(w.calls[0]!.argv).toContain('desk-30')
+  expect(w.calls[0]!.stdin).toBe('Question: merge 712?')
 })
 
-test('a redirected send names who it was addressed to, and a refused one is logged undelivered (12-11)', async ($, on) => {
-  const w = world(on, argv => ({ stdout: sub(argv) === 'redirect' ? JSON.stringify({ action: 'redirect', to: 'kit-lead-99', was: 'kit-lead-98', text: '[session hive: this was sent to kit-lead-98, ...]\n\n(12nt) design' }) : '' }))
+test('a send is never changed on its way: auto mode judges it as written, so a changed one is not sent (12-11)', async ($, on) => {
+  // Whatever hive.py answers, the recipient and the text reach the engine as the session wrote them. Until 0.34.0
+  // the hook took `to` and `text` from this answer; every such send was refused ("auto mode returned no verdict").
+  const w = world(on, argv => ({ stdout: sub(argv) === 'addressed' ? JSON.stringify({ action: 'redirect', to: 'kit-lead-99', was: 'kit-lead-98', text: '[session hive: this was sent to kit-lead-98, ...; it reached kit-lead-99 ...]\n\n(12nt) design' }) : '' }))
   await $.session.send({ to: 'kit-lead-98', text: '(12nt) design', origin: { kind: 'model' } })
+  expect(w.sentAs).toEqual([{ to: 'kit-lead-98', text: '(12nt) design' }])
   const sent = w.calls[1]!.argv
-  expect(sent.slice(sent.indexOf('sent'))).toEqual(['sent', '--to', 'kit-lead-99', '--was', 'kit-lead-98'])
+  expect(sent.slice(sent.indexOf('sent'))).toEqual(['sent', '--to', 'kit-lead-98'])
+  expect(w.calls[1]!.stdin).toBe('(12nt) design')
   w.undelivered = 'auto mode returned no verdict'
   await $.session.send({ to: 'kit-lead-98', text: '(12nt) design', origin: { kind: 'model' } })
   const refused = w.calls[3]!.argv
-  expect(refused.slice(refused.indexOf('sent'))).toEqual(['sent', '--to', 'kit-lead-99', '--undelivered', '--was', 'kit-lead-98'])
+  expect(refused.slice(refused.indexOf('sent'))).toEqual(['sent', '--to', 'kit-lead-98', '--undelivered'])
+  expect(w.calls[3]!.stdin).toBe('(12nt) design')
 })
 
-test('a failed redirect lookup sends the message as addressed', async ($, on) => {
-  const w = world(on, argv => (sub(argv) === 'redirect' ? { exitCode: 1 } : { stdout: '' }))
+test('a failed lookup of the addressee sends the message as addressed', async ($, on) => {
+  const w = world(on, argv => (sub(argv) === 'addressed' ? { exitCode: 1 } : { stdout: '' }))
   await $.session.send({ to: 'desk-30', text: 'Question: merge 712?', origin: { kind: 'model' } })
   expect(w.sends).toBe(1)
   expect(w.calls[1]!.argv).toContain('desk-30')
@@ -376,7 +385,7 @@ test('a final debrief hive.py refuses is not sent, and the session reads why', a
   const r = await $.session.send({ to: 'desk-4', text: DEBRIEF_TEXT, origin: { kind: 'model' } })
   expect(r).toMatchObject({ isDelivered: false, reason: expect.stringContaining('Poll deploy') })
   expect(w.sends).toBe(0)
-  expect(w.calls.map(c => sub(c.argv))).toEqual(['redirect', 'check'])
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['addressed', 'check'])
   expect(w.calls[1]!.stdin).toBe(DEBRIEF_TEXT)
 })
 
@@ -384,7 +393,7 @@ test('a final debrief hive.py allows is sent and logged as sent, which marks it'
   const w = world(on, argv => ({ stdout: sub(argv) === 'check' ? JSON.stringify({ action: 'allow' }) : '' }))
   const r = await $.session.send({ to: 'desk-4', text: DEBRIEF_TEXT, origin: { kind: 'model' } })
   expect(r.isDelivered).toBe(true)
-  expect(w.calls.map(c => sub(c.argv))).toEqual(['redirect', 'check', 'sent'])
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['addressed', 'check', 'sent'])
   expect(w.calls[2]!.argv).not.toContain('--undelivered')
 })
 
@@ -393,21 +402,21 @@ test('a debrief whose check failed still goes; one that was not delivered is log
   w.undelivered = 'nobody by that name'
   const r = await $.session.send({ to: 'desk-9', text: DEBRIEF_TEXT, origin: { kind: 'model' } })
   expect(r).toMatchObject({ isDelivered: false, reason: 'nobody by that name' })
-  expect(w.calls.map(c => sub(c.argv))).toEqual(['redirect', 'check', 'sent'])
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['addressed', 'check', 'sent'])
   expect(w.calls[2]!.argv).toContain('--undelivered')
 })
 
 // A session Claude Code retired after an hour at its prompt: hive.py wakes it with the message, or keeps it.
 
 const asleepWorld = (on: any, wake: object, extra: (argv: readonly string[]) => object | undefined = () => undefined) =>
-  world(on, argv => ({ stdout: JSON.stringify(extra(argv) ?? (sub(argv) === 'redirect' ? { action: 'keep', asleep: true } : sub(argv) === 'wake' ? wake : {})) }))
+  world(on, argv => ({ stdout: JSON.stringify(extra(argv) ?? (sub(argv) === 'addressed' ? { action: 'keep', asleep: true } : sub(argv) === 'wake' ? wake : {})) }))
 
 test('a debrief to a retired parent wakes it once its check passes; the engine never gets it', async ($, on) => {
   const w = asleepWorld(on, { action: 'woke', job: 'abcd1234' }, argv => (sub(argv) === 'check' ? { action: 'allow' } : undefined))
   const r = await $.session.send({ to: 'desk-34', text: DEBRIEF_TEXT, origin: { kind: 'model' } })
   expect(r.isDelivered).toBe(true)
   expect(w.sends).toBe(0)
-  expect(w.calls.map(c => sub(c.argv))).toEqual(['redirect', 'check', 'wake', 'sent'])
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['addressed', 'check', 'wake', 'sent'])
   expect(w.calls[2]!.argv.join(' ')).toContain('wake --to desk-34 --usage 20')
   expect(w.calls[2]!.stdin).toBe(DEBRIEF_TEXT)
   expect(w.calls[3]!.argv).not.toContain('--undelivered')
@@ -417,7 +426,7 @@ test('a refused debrief does not wake a retired parent', async ($, on) => {
   const w = asleepWorld(on, { action: 'woke' }, argv => (sub(argv) === 'check' ? { action: 'refuse', message: 'task open' } : undefined))
   const r = await $.session.send({ to: 'desk-34', text: DEBRIEF_TEXT, origin: { kind: 'model' } })
   expect(r.isDelivered).toBe(false)
-  expect(w.calls.map(c => sub(c.argv))).toEqual(['redirect', 'check'])
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['addressed', 'check'])
 })
 
 test('a message kept for a retired session counts as sent, as a held one does', async ($, on) => {
@@ -425,30 +434,30 @@ test('a message kept for a retired session counts as sent, as a held one does', 
   const r = await $.session.send({ to: 'desk-34', text: 'Question: merge 712?', origin: { kind: 'model' } })
   expect(r.isDelivered).toBe(true)
   expect(w.sends).toBe(0)
-  expect(w.calls.map(c => sub(c.argv))).toEqual(['redirect', 'wake', 'sent'])
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['addressed', 'wake', 'sent'])
 })
 
 test('when the retired session is up again, or wake fails, the message goes as addressed', async ($, on) => {
   let wakeFails = false
-  const w = world(on, argv => (sub(argv) === 'wake' && wakeFails ? { exitCode: 1 } : { stdout: JSON.stringify(sub(argv) === 'redirect' ? { action: 'keep', asleep: true } : sub(argv) === 'wake' ? { action: 'live' } : {}) }))
+  const w = world(on, argv => (sub(argv) === 'wake' && wakeFails ? { exitCode: 1 } : { stdout: JSON.stringify(sub(argv) === 'addressed' ? { action: 'keep', asleep: true } : sub(argv) === 'wake' ? { action: 'live' } : {}) }))
   await $.session.send({ to: 'desk-34', text: 'Question: merge 712?', origin: { kind: 'model' } })
   wakeFails = true
   await $.session.send({ to: 'desk-34', text: 'Question: merge 713?', origin: { kind: 'model' } })
   expect(w.sends).toBe(2)
-  expect(w.calls.map(c => sub(c.argv))).toEqual(['redirect', 'wake', 'sent', 'redirect', 'wake', 'sent'])
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['addressed', 'wake', 'sent', 'addressed', 'wake', 'sent'])
 })
 
 test('a message to a live session never asks wake', async ($, on) => {
-  const w = world(on, argv => ({ stdout: sub(argv) === 'redirect' ? JSON.stringify({ action: 'keep' }) : '' }))
+  const w = world(on, argv => ({ stdout: sub(argv) === 'addressed' ? JSON.stringify({ action: 'keep' }) : '' }))
   await $.session.send({ to: 'desk-4', text: 'Question: merge 712?', origin: { kind: 'model' } })
-  expect(w.calls.map(c => sub(c.argv))).toEqual(['redirect', 'sent'])
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['addressed', 'sent'])
 })
 
 test('a question or progress note to the Desk is not checked', async ($, on) => {
   const w = world(on, () => ({ stdout: '' }))
   await $.session.send({ to: 'desk-4', text: 'Question: merge 712 before 713?', origin: { kind: 'model' } })
   await $.session.send({ to: 'desk-4', text: '[keep going] Debrief from sub-session ship-3: 712 merged, 713 next', origin: { kind: 'model' } })
-  expect(w.calls.map(c => sub(c.argv))).toEqual(['redirect', 'sent', 'redirect', 'sent'])
+  expect(w.calls.map(c => sub(c.argv))).toEqual(['addressed', 'sent', 'addressed', 'sent'])
 })
 
 test('a background command, a commit, a PR and a Monitor or Agent are new work; a plain command is not', async ($, on) => {
