@@ -2840,9 +2840,12 @@ def cmd_resumed(a):
     if isinstance(waiting, str) and waiting.strip():
         print(f"[session hive] The user opened this session in VS Code while it was waiting on them "
               f"({waiting.strip()[:300]}). {where}Bringing it in from the background stopped it before that was "
-              "answered: nothing you asked permission for ran, and no answer came. Ask again now, the same "
-              "way: repeat the same tool call so its permission prompt shows here, or ask the same question "
-              f"again. {tail}")
+              "answered: nothing you asked permission for ran, and no answer came. Don't ask again in this "
+              "turn: a prompt or question box that appears while the user is still clicking into this pane "
+              "can take a click meant for something else (e1211-14). Make no tool call that needs their "
+              "permission. End this turn with one short message: what you were about to do, in plain words, "
+              "and that they can reply 'go' to see the prompt (or the question) again. When they reply, ask "
+              f"the same way as before: the same tool call, or the same question. {tail}")
         return 0
     if 'watching' not in note:
         if where:

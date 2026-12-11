@@ -698,7 +698,9 @@ class Hive(unittest.TestCase):
             json.dump(note, f)
         said = self.run_hive('resumed')
         self.assertIn('approve Bash: curl -sI https://example.org', said)
-        self.assertIn('Ask again now', said)
+        self.assertNotIn('Ask again now', said, 'e1211-14: no prompt fired while the user is clicking in')
+        self.assertIn("Don't ask again in this turn", said)
+        self.assertIn("reply 'go'", said)
         self.assertNotIn('background command', said)
         self.assertEqual(self.run_hive('resumed'), '', 'once')
 

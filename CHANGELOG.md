@@ -1,5 +1,8 @@
 # Changelog
 
+## session-trail 0.32.2 (companion mod) — 2026-12-11
+**A session opened while it waited on a prompt no longer asks again the moment it opens** (e1211-14). On 12-11 ci-minutes was waiting on a `gh pr create` prompt when Aaron opened it. As told, it repeated the call, and the new prompt appeared about 13 s after he clicked the row. The Claude pane took focus at 11:45:09.64 and allowed the call 49 ms later, 1.5 s after the prompt appeared (extension log: `webview_focused`, then `tool_permission_response` allow). Aaron meant no click: one that landed in the pane as the prompt popped in approved it, and PR #46 opened. The `resumed` note now says not to ask again in that turn: end with one message saying what it was about to do, then ask the same way once Aaron replies "go". 323 hive tests; the changed one fails without the fix.
+
 ## 0.47.1 — 2026-12-11
 **A session in a worktree of a repo nested in the window's folder is moved in as a copy again, not opened under its id.** On 12-11 a click on a background sit-down working in a worktree of a second git repo nested inside the window's folder linked its transcript into the window folder's project folder and stopped it, as 0.47.0's direct open does. VS Code then launched with `resume: undefined` and opened a blank session (twice, on a second click), so the sit-down was gone from the panel.
 - **Why the 12-10 hand test passed:** its sessions were in worktrees of the window folder's own repo. Claude Code's extension finds a conversation there by itself (its log: "Resolved session <id> by id under <worktree>, outside this window's session list"). It doesn't look in a nested repo's worktrees, and it ignored the link there.
