@@ -17,6 +17,7 @@
 //   place(folders, cwd, sessionId, transcript) -> links the transcript into the home folder's project folder; the link, or null
 //   restoresCwd(transcript, cwd)  -> whether resuming it brings the session back into `cwd` (its last worktree-state record)
 //   homeFolder(folders, cwd)      -> the window folder to move a session working in `cwd` into
+//   opensInPlace(folders, cwd)    -> whether VS Code opens it under its own id (not a nested repo's worktree)
 //   resumeArgs(sessionId, job, transcript, prompt) -> `claude` arguments that resume it as it was started
 //   resumeEnv(job)                -> the environment for that call
 //   movedNote(...) / backNote(...) -> the prompt the copy is started with
@@ -52,6 +53,18 @@ function homeFolder(folders, cwd) {
   const fs_ = folders.map(f => f.replace(/\/$/, ''));
   const under = p => fs_.find(f => p === f || p.startsWith(f + '/'));
   return (cwd && (under(cwd) || (worktreeRepo(cwd) && under(worktreeRepo(cwd))))) || fs_[0];
+}
+
+// Whether a session working in `cwd` can be opened in this window under its own id. Claude Code's
+// extension finds a conversation saved in a git worktree of a window folder's own repo by itself (its log
+// says "Resolved session <id> by id under <worktree>"), which is what the 12-10 hand test opened. It
+// doesn't look in a worktree of another repo nested inside a window folder, and ignores the link there
+// too: on 12-11 such a session was stopped and a blank session opened in its place. Such a session is moved in as a copy (moveIn) instead.
+function opensInPlace(folders, cwd) {
+  const repo = cwd ? worktreeRepo(cwd) : null;
+  if (!repo) return true;
+  const strip = f => String(f).replace(/\/$/, '');
+  return folders.some(f => strip(f) === strip(repo));
 }
 
 // Link the transcript into the project folder of the window folder the session belongs to, so Claude
@@ -176,4 +189,4 @@ function settled(rec, transcript) {
   return rec.status === 'waiting' || /"type":\s*"assistant"/.test(text.slice(text.indexOf('\n', at)));
 }
 
-module.exports = { MARK, openFrom, transcriptIn, homeFolder, place, restoresCwd, jobState, configOf, resumeArgs, resumeEnv, movedNote, backNote, backgrounded, settled };
+module.exports = { MARK, openFrom, transcriptIn, homeFolder, opensInPlace, place, restoresCwd, jobState, configOf, resumeArgs, resumeEnv, movedNote, backNote, backgrounded, settled };

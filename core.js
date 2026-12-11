@@ -498,8 +498,10 @@ class Provider {
   // window folder's project folder, where Claude Code's VS Code panel looks, and it opens under the same
   // id, with no copy to start and no reply to wait for. `movedFrom` is its folder when resuming won't
   // bring it back there (no worktree-state record), so the note tells it where its files are.
-  // { link, movedFrom }, or null when the link can't be made (moveIn, the copy, is the fallback).
+  // { link, movedFrom }, or null when the link can't be made or wouldn't be read (a worktree of a repo nested
+  // in the window's folder; move.opensInPlace): moveIn, the copy, is the fallback.
   placeIn(reg, folders, transcript) {
+    if (!move.opensInPlace(folders, reg.cwd)) return null;
     const link = move.place(folders, reg.cwd, reg.sessionId, transcript);
     if (!link) return null;
     return { link, movedFrom: reg.cwd && !move.restoresCwd(transcript, reg.cwd) ? reg.cwd : '' };

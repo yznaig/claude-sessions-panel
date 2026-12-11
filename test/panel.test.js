@@ -1470,7 +1470,7 @@ withHarness('a session started in VS Code opens as before, with no stop', async 
 function worktreeSession(h, name, opts = {}) {
   const wt = path.join(h.home, 'wt-' + name);
   fs.mkdirSync(wt, { recursive: true });
-  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${h.proj}/.git/worktrees/${name}\n`);
+  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${opts.repo || h.proj}/.git/worktrees/${name}\n`);
   const s = h.session(name, { bg: true, cwd: wt, transcript: [L.said('go', { cwd: wt }), L.text('Over to you.'), J({ type: 'permission-mode', permissionMode: 'auto' })], ...opts });
   const dir = path.join(h.home, '.claude/jobs', s.id.slice(0, 8));
   fs.mkdirSync(dir, { recursive: true });
@@ -1537,6 +1537,46 @@ withHarness('direct open: an asleep worktree session waiting on you opens under 
   same(h.bgCalls(), []); same(h.stopCalls(), []); eq(h.executed.at(-1)[1], a.id);
   const note = resumeNote(h, a.id);
   eq(note.waiting, 'ship today?'); eq(note.movedFrom, undefined); eq(note.watching, undefined);
+});
+
+// ---- a worktree of a repo nested in the window's folder: VS Code ignores the link ----
+// (12-11: such a session was stopped and a blank session opened in its place) so it is moved in as a copy.
+
+withHarness('a background session in a worktree of a repo nested in the window\'s folder is moved in as a copy, not linked and opened under its id', async h => {
+  const nested = path.join(h.proj, 'docs', 'po');
+  const { s: a, wt } = worktreeSession(h, 'wtnested', { repo: nested });
+  h.transcript('wtnested', [entered(wt)], wt);
+  h.bgReplies([{ out: 'backgrounded · job-wtncopy\n', exit: 0 }]);
+  h.start();
+  assert.ok(h.row('wtnested'), 'listed in the window that holds the nested repo');
+  const clicked = h.send({ type: 'focus', id: a.id });
+  await h.until(() => h.bgCalls().length === 1, 'the resume');
+  const call = h.bgCalls()[0];
+  eq(call.cwd, h.proj, 'resumed from the window\'s folder');
+  same(call.args.slice(0, 3), ['--bg', '--resume', a.id]);
+  assert.ok(!fs.existsSync(path.join(projDir(h), a.id + '.jsonl')), 'no link made');
+  const b = h.session('wtncopy', { bg: true, status: 'busy', transcript: [
+    J({ type: 'derived-from', v: 1, sessionId: h.id('wtncopy'), sessions: [{ type: 'claude_code_session', id: a.id, via: 'fork' }] }), L.user(call.args[10])] });
+  const jd = path.join(h.home, '.claude/jobs', b.id.slice(0, 8));
+  fs.mkdirSync(jd, { recursive: true });
+  fs.writeFileSync(path.join(jd, 'state.json'), J({ state: 'working', sessionId: b.id, linkScanPath: path.join(projDir(h), b.id + '.jsonl') }));
+  h.transcript('wtncopy', [L.text('Back again; over to you.')]); b.set('idle');
+  await clicked;
+  assert.ok(!h.executed.some(e => e[0] === 'claude-vscode.editor.open' && e[1] === a.id), 'the original id is never opened');
+  eq(h.executed.at(-1)[0], 'claude-vscode.editor.open'); eq(h.executed.at(-1)[1], b.id, 'the copy opens');
+  h.session('wtncopy');
+  h.step(); h.step(31e3);
+});
+
+const move = require('../move');
+withHarness('opensInPlace: a worktree of a window folder\'s own repo opens in place; one of a nested repo doesn\'t; a plain folder does', async h => {
+  const own = worktreeSession(h, 'wtown').wt;
+  const nested = worktreeSession(h, 'wtnest2', { repo: path.join(h.proj, 'docs', 'po') }).wt;
+  eq(move.opensInPlace([h.proj], own), true);
+  eq(move.opensInPlace([h.proj + '/'], own), true, 'a trailing slash on the folder');
+  eq(move.opensInPlace([h.proj], nested), false);
+  eq(move.opensInPlace([h.proj], h.proj), true);
+  eq(move.opensInPlace([h.proj], ''), true);
 });
 
 // ---- the fallback: the link can't be made, so it is moved in as a copy (e1123-25) ----

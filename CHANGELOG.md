@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.47.1 — 2026-12-11
+**A session in a worktree of a repo nested in the window's folder is moved in as a copy again, not opened under its id.** On 12-11 a click on a background sit-down working in a worktree of a second git repo nested inside the window's folder linked its transcript into the window folder's project folder and stopped it, as 0.47.0's direct open does. VS Code then launched with `resume: undefined` and opened a blank session (twice, on a second click), so the sit-down was gone from the panel.
+- **Why the 12-10 hand test passed:** its sessions were in worktrees of the window folder's own repo. Claude Code's extension finds a conversation there by itself (its log: "Resolved session <id> by id under <worktree>, outside this window's session list"). It doesn't look in a nested repo's worktrees, and it ignored the link there.
+- **Now:** `move.opensInPlace(folders, cwd)` is true unless `cwd` is a git worktree whose repo is not itself a window folder. `placeIn` returns null for such a session, so the click (and an asleep row's wake) takes the 0.32.3 move (e1123-25): stop, `claude --bg --resume` from the window's folder, open the copy once it replies. A worktree of the window folder's own repo still opens directly (e1210-30).
+- **Restored by hand:** the stopped session was resumed with `claude --bg --resume` from the window's folder, with the move note; its hive record follows it.
+- Tests: 203 panel (+2: a nested repo's worktree is moved in as a copy, not linked, and the original id is never opened; `opensInPlace` cases). The new click test fails without the fix.
+
 ## session-trail 0.32.1 (companion mod) — 2026-12-10
 **An auto-resume restart is no turn the user typed.** 0.32.0's close of runner-builder-a267d was refused with "the user typed to it since", but the only such turn was command-hq's `[auto-resume] Your last turn was cut off ...` prompt. That came a day after its hand-off, and the session answered "Nothing is left for this session". Claude Code stamps that prompt `human`, like the hive's own wakes, which 0.27.1 already left out. `HIVE_PROMPT` now leaves it out too. `TYPED_CHECK` goes to 3, so a "kept for good" stamp from the old reading is tried once more, and the lead's crew sweep now honours that number (and writes it), as the successor's turn end already did. Blind review (a Claude reader; staging `C:\HQ\review\20261210-auto-resume-typed`) passed every item. Its one low finding, a malformed stamp crashing the sweep, is fixed. 323 hive tests (+1).
 
