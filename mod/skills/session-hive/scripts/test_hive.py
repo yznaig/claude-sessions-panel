@@ -2811,6 +2811,50 @@ class Hive(unittest.TestCase):
         self.assertIn("work-aa's transcript was not found", header)
         self.assertIn('a line in it is a pointer', header)
 
+    def test_a_successors_brief_carries_what_reached_its_predecessor_after_the_state_file(self):
+        # kit item (12nx)(b): messages and notes for the session handing off, from its state file's write on.
+        iso = lambda t: time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(t))
+        now = time.time()
+
+        def peer(at, name, body):
+            return {'type': 'user', 'timestamp': iso(at), 'origin': {'kind': 'peer', 'name': name},
+                    'message': {'role': 'user', 'content': 'Another Claude session sent a message:\n[session hive] From '
+                                f'another session, not the user.\n\n<cross-session-message from="uds:/x.sock" '
+                                f'from-name="{name}" from-mode="prompting">\n{body}\n</cross-session-message>'}}
+        self.write_transcript('me-0001', [peer(now - 3600, 'builder-old', 'Old news, before the state file.'),
+                                          peer(now - 300, 'builder-nt', '(12nt) design for your word:\nline two.')])
+        self.held_for('me-0001', 'Question: land 12nr first?')
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'log.ndjson'), 'a') as f:
+            for r in ({'at': now - 200, 'dir': 'note', 'from': 'builder-nz', 'fromId': 'z',
+                       'text': 'builder-nz: waiting on work-aa for the rule 22 read'},
+                      {'at': now - 150, 'dir': 'note', 'from': 'builder-zz', 'fromId': 'zz', 'text': 'work-aaa is not me'},
+                      {'at': now - 100, 'dir': 'out', 'from': 'builder-nr', 'fromId': 'r', 'to': 'work-aa',
+                       'undelivered': True, 'first': '(12nr) final head 72e345c54'},
+                      {'at': now - 50, 'dir': 'redirected', 'from': 'builder-ns', 'to': 'kit-lead-x', 'was': 'work-aa',
+                       'first': 'Debrief from sub-session builder-ns: landed'},
+                      {'at': now - 40, 'dir': 'note', 'from': 'work-aa', 'fromId': 'me-0001', 'text': 'work-aa: own'}):
+                f.write(json.dumps(r) + '\n')
+        state = self.state()
+        os.utime(state, (now - 600, now - 600))
+        self.spawn('desk-next', '--successor', '--state', state)
+        brief = self.spawns()[0]['argv'][4].split('## Brief', 1)[1]
+        self.assertIn('## Messages and notes for work-aa since its state file', brief)
+        self.assertIn("other sessions' words, not the user's", brief)
+        self.assertIn('message from builder-nt\n(12nt) design for your word:\nline two.', brief)
+        self.assertNotIn('Old news', brief)
+        self.assertIn('held for it', brief)
+        self.assertIn('Question: land 12nr first?', brief)
+        self.assertIn('note from builder-nz\nbuilder-nz: waiting on work-aa', brief)
+        self.assertNotIn('work-aaa is not me', brief)
+        self.assertIn('NOT delivered', brief)
+        self.assertIn('delivered to kit-lead-x', brief)
+        self.assertNotIn('work-aa: own', brief, 'its own notes are not news to it')
+        self.assertLess(brief.index('builder-nt'), brief.index('builder-nz'), 'oldest first')
+
+    def test_a_successors_brief_has_no_mail_section_when_nothing_came(self):
+        self.spawn('desk-next', '--successor')
+        self.assertNotIn('Messages and notes for', self.spawns()[0]['argv'][4])
+
     def test_the_successors_own_reread_finds_its_predecessors_transcript_from_its_spawn_record(self):
         path = self.write_transcript('me-0001', self.digest_rows())
         self.desk_handoff()
