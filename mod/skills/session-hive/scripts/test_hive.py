@@ -3607,6 +3607,21 @@ class Asleep(unittest.TestCase):
         self.live('succ-0003', 'runner-builder-a3')
         self.assertEqual(self.redirect('runner-builder-a1')['holder'], 'runner-builder-a3')
 
+    def test_the_refusal_names_the_holder_when_the_live_successor_has_handed_its_role_on_unmarked(self):
+        # 12-11: kit-lead-100 (closed) → kit-lead-101 (live, no hand-off mark yet) → kit-lead-102 holds the role.
+        hire = os.path.join(self.home, 'hire')
+        self.closed_crew('kit-lead-1', 'aaaa1111', to='kit-lead-2')
+        self.live('lead-0002', 'kit-lead-2')
+        self.live('lead-0003', 'kit-lead-3')
+        self.add_log({'at': time.time() - 3700, 'dir': 'role', 'from': 'kit-lead-2', 'fromId': 'lead-0002', 'workspace': hire,
+                      'area': 'runner', 'role': 'kit-lead'})
+        self.assertEqual(self.redirect('kit-lead-1')['holder'], 'kit-lead-2')
+        self.add_log({'at': time.time() - 60, 'dir': 'role', 'from': 'kit-lead-3', 'fromId': 'lead-0003', 'workspace': hire,
+                      'area': 'runner', 'role': 'kit-lead'})
+        v = self.redirect('kit-lead-1')
+        self.assertEqual(v['holder'], 'kit-lead-3')
+        self.assertIn('Send this same message to kit-lead-3.', v['message'])
+
     def handed(self, name, of, of_id, at=None, **more):
         return {'name': name, 'parent': of, 'parentId': of_id, 'at': at or time.time() - 900, 'successor': True,
                 'state': '/x/state.md', 'successorOf': of, 'successorOfId': of_id, **more}
@@ -3656,6 +3671,42 @@ class Asleep(unittest.TestCase):
         self.add_log({'at': time.time() - 3800, 'dir': 'closed', 'from': 'work-aa', 'to': 'desk-34', 'toId': sid})
         self.assertEqual(self.redirect('desk-34'), {'action': 'keep', 'asleep': True})
         self.assertEqual(self.wake('desk-34')['action'], 'woke')
+
+    def test_a_message_to_a_closed_crew_session_is_refused_and_wakes_nothing(self):
+        # 12-11: runner-builder-mk2, closed 15:41 after its debrief, was woken at 16:05 by another builder's FYI; it
+        # dropped its ready-to-close mark and took a crew place, and the lead's next spawn was refused at the cap.
+        hire = os.path.join(self.home, 'hire')
+        self.add_log({'at': time.time() - 9000, 'dir': 'role', 'from': 'work-aa', 'fromId': 'me-0001', 'workspace': hire,
+                      'area': 'runner', 'role': 'kit-lead'})
+        sid = self.job('runner-builder-m2', 'cccc3333')
+        with open(self._mk_children(), 'w') as f:
+            json.dump([{'name': 'runner-builder-m2', 'parent': 'work-aa', 'parentId': 'me-0001', 'bgId': 'cccc3333',
+                        'at': time.time() - 8000, 'kind': 'errand',
+                        'route': {'workspace': hire, 'area': 'runner', 'role': 'kit-lead'}}], f)
+        self.add_log({'at': time.time() - 3900, 'dir': 'done', 'from': 'runner-builder-m2', 'fromId': sid, 'how': 'final debrief'})
+        self.assertEqual(self.redirect('runner-builder-m2', self_id='peer-0002'), {'action': 'keep', 'asleep': True},
+                         'ready to close but not closed: a message still wakes it')
+        self.add_log({'at': time.time() - 3800, 'dir': 'closed', 'from': 'work-aa', 'to': 'runner-builder-m2', 'toId': sid})
+        v = self.redirect('runner-builder-m2', 'runner-builder-nz: my landing runs have ended', self_id='peer-0002')
+        self.assertEqual((v['action'], v['holder']), ('refuse', 'work-aa'))
+        self.assertIn('Not sent: runner-builder-m2 is a crew session the hive closed at ', v['message'])
+        self.assertIn('Nothing reached runner-builder-m2. An FYI needs no one: drop it. If someone has to act on this, '
+                      'send it to work-aa, who holds the kit-lead role for runner.', v['message'])
+        self.assertIn('start the message with [new job] and the decision id', v['message'])
+        last = self.log()[-1]
+        self.assertEqual((last['dir'], last['to'], last.get('undelivered'), last.get('closed'), last['first']),
+                         ('out', 'runner-builder-m2', True, True, 'runner-builder-nz: my landing runs have ended'))
+        self.assertIn('work-bb → runner-builder-m2  NOT sent (runner-builder-m2 is closed and was not woken; work-bb was '
+                      'told its lead is work-aa): runner-builder-nz: my landing runs have ended',
+                      self.run_hive('log', '--hours', '1'))
+        own = self.redirect('runner-builder-m2')   # its lead writing to it
+        self.assertEqual(own['action'], 'refuse')
+        self.assertNotIn('holder', own)
+        self.assertNotIn('send it to work-aa', own['message'])
+        self.assertEqual(self.spawns(), [], 'nothing was woken')
+        self.assertNotIn('woke', [r.get('dir') for r in self.log()])
+        self.assertEqual(self.redirect('runner-builder-m2', '[new job] e1211-36: re-cut the three'),
+                         {'action': 'keep', 'asleep': True}, 'a job handed to it on purpose still wakes it')
 
     def test_debrief_and_who_name_a_retired_parent_as_asleep(self):
         sid = self.job('desk-34', 'd8dd355a')

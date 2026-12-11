@@ -1187,6 +1187,9 @@ def out_said(r):
     said "it reached", written before the send) shows as what it was: a redirect tried, the message's own first line
     not kept."""
     first = r.get('first') or ''
+    if r.get('closed'):
+        return (f"NOT sent ({r.get('to')} is closed and was not woken"
+                + (f"; {r.get('from')} was told its lead is {r['holder']}" if r.get('holder') else '') + ')', first)
     if r.get('holder'):
         return (f"NOT sent ({r.get('to')} handed off; {r.get('from')} was told to send it to {r['holder']})", first)
     label = 'NOT delivered' if r.get('undelivered') else 'sent'
@@ -2095,7 +2098,8 @@ def mailbox(name, session_id, transcript, since):
             continue
         k = r.get('dir')
         if k == 'out' and r.get('to') == name and r.get('undelivered'):
-            how = (f"not sent: it was told to send it to {r['holder']}" if r.get('holder') else 'NOT delivered')
+            how = ('not sent: it was closed' if r.get('closed') else
+                   f"not sent: it was told to send it to {r['holder']}" if r.get('holder') else 'NOT delivered')
             items.append((at, f"message from {r.get('from')}, {how} (only its first line was kept)", out_said(r)[1]))
         elif k == 'redirected' and r.get('was') == name:
             items.append((at, f"message from {r.get('from')} addressed to it, delivered to {r.get('to')} (first line)",
@@ -4300,15 +4304,37 @@ def carried_by(named, reg, kids=None):
     return (*best, seen[1:])
 
 
-def not_sent(me, a, named, holder, text, why, tail=''):
-    """Refuses a send to a session that handed off: logs it as an `out` record that was not delivered, naming the
-    session the sender is told to write to, and prints the refusal the send hook hands back."""
-    append(LOG, {'at': time.time(), 'dir': 'out', **stamp_of(me, a), 'to': named, 'undelivered': True, 'holder': holder,
+def not_sent(me, a, named, holder, text, why, tail='', closed=False):
+    """Refuses a send to a session that handed off, or to a closed crew session: logs it as an `out` record that was
+    not delivered, naming the session the sender is told to write to, and prints the refusal the send hook hands
+    back."""
+    append(LOG, {'at': time.time(), 'dir': 'out', **stamp_of(me, a), 'to': named, 'undelivered': True,
+                 **({'holder': holder} if holder else {}), **({'closed': True} if closed else {}),
                  'first': short(first_line(text, None), 160)})
-    print(json.dumps({'action': 'refuse', 'holder': holder, 'message':
-                      f"[session hive] Not sent: {why}. Nothing reached {named} or {holder}. Send this same message "
-                      f"to {holder}{tail}."}))
+    said = (f"{why}{tail}" if closed else
+            f"{why}. Nothing reached {named} or {holder}. Send this same message to {holder}{tail}.")
+    print(json.dumps({'action': 'refuse', **({'holder': holder} if holder else {}),
+                      'message': f"[session hive] Not sent: {said}"}))
     return 0
+
+
+def closed_crew(named, reg):
+    """For a crew session the hive closed that nobody has run since: (when it was closed; the live holder of the
+    lead role it was routed under, or None; that role's record), else None. A message used to wake it: it dropped its ready-to-close
+    mark and took one of its lead's crew places again (12-11: runner-builder-nt and runner-builder-nr2, closed
+    after their debriefs, were woken by another builder's FYI and kit-lead-100's next spawn was refused at the cap;
+    runner-builder-mk2 twice the same way). A session of any other kind wakes as before (0.27.1): its user may
+    want it back."""
+    if not crew_name(named):
+        return None
+    st = retired_named(named, reg)   # its newest job: a wake resumes it as a new one, closed again or not
+    at = log_index()['closed'].get(st['sessionId']) if st else None
+    if at is None:
+        return None
+    kid = max((k for k in children() if k.get('name') == named), key=lambda k: k.get('at') or 0, default=None)
+    held = current_holder(argparse.Namespace(**kid['route'])) if kid and kid.get('route') else None
+    lead = live_name(held.get('fromId')) if held else None
+    return at, lead, (held or {})
 
 
 def cmd_addressed(a):
@@ -4335,6 +4361,9 @@ def cmd_addressed(a):
         now, chain = crew
         if now and now.get('sessionId') != me.get('sessionId'):
             new_name = now.get('name') or now['sessionId'][:8]
+            on = replaced_by(new_name)   # that one handed a role on since, with no hand-off mark yet: name the holder
+            if on and on[1].get('sessionId') != me.get('sessionId'):
+                new_name = on[1].get('name') or on[1]['sessionId'][:8]
             return not_sent(me, a, named, new_name, text,
                             f"{named} handed its work to {chain[0]} and was closed; {new_name} carries that work now")
         # No one down the chain is live: the send hook asks `wake`, which holds it for the newest; never woken.
@@ -4357,6 +4386,21 @@ def cmd_addressed(a):
                     'starting': ' (it is still starting: if it is not reachable yet, send again in a minute)'}[how]
             return not_sent(me, a, named, new_name, text,
                             f"{named} handed its work to {new_name}, who carries it now", tail)
+        # A closed crew session is not woken by a message, unless the message hands it a job (`[new job]`).
+        shut = None if first_line(text, None).startswith(NEW_JOB) else closed_crew(named, reg)
+        if shut:
+            from datetime import datetime
+            at, lead, held = shut
+            mine = lead and lead == me.get('name')
+            return not_sent(
+                me, a, named, None if mine else lead, text,
+                f"{named} is a crew session the hive closed at {datetime.fromtimestamp(at).strftime('%m-%d %H:%M')}; a "
+                f"message would wake it, and it would take a crew place again. Nothing reached {named}. An FYI needs no "
+                "one: drop it.",
+                (f" If someone has to act on this, send it to {lead}, who holds the {held.get('role')} role for "
+                 f"{held.get('area')}." if lead and not mine else '')
+                + f" To give {named} new work on purpose, start the message with {NEW_JOB} and the decision id.",
+                closed=True)
         # Not live but retired by Claude Code: the send hook asks `wake` once the message has passed its checks.
         if not any(r.get('name') == named for r in reg.values()) and retired_named(named, reg):
             keep['asleep'] = True
@@ -4560,7 +4604,8 @@ def fold_line(r):
     elif k == 'note':
         what = f"note {f('text', 140)}{said} ({who})"   # a repeated word noted with `decide --restates`
     elif k == 'out' and not (r.get('first') or '').startswith(MOVED):   # a handoff shows as its `moved` record
-        how = (f" (NOT sent: {to} handed off; {who} was told to send it to {f('holder')})" if r.get('holder') else
+        how = (f" (NOT sent: {to} is closed and was not woken)" if r.get('closed') else
+               f" (NOT sent: {to} handed off; {who} was told to send it to {f('holder')})" if r.get('holder') else
                ' (NOT delivered)' if r.get('undelivered') else '')
         what = f"message {who} → {to}{how}: {f('first', 110)}"
     elif k == 'claim':
