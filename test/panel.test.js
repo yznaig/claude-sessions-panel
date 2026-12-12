@@ -1952,6 +1952,56 @@ test('usage: the plan tier follows the profile in .claude.json, not the stale si
   eq(usage.claudePlan({ claudeAiOauth: { subscriptionType: 'pro' } }, { organizationRateLimitTier: 'default_claude_pro' }), 'Pro');
 });
 
+// ---- the panel's own headless runs ------------------------------------------------
+
+withHarness('headless runs: Ask Claude, a recap and Wake start in the panel\'s own empty folder, never the temp folder', async h => {
+  const os = require('os');
+  const usage = require('../usage');
+  const { headlessDir } = require('../headless');
+  const own = path.join(h.home, '.claude', 'sessions-panel', 'headless');
+  eq(headlessDir(), own);
+  assert.ok(!fs.existsSync(own), 'not there before the first run');
+  // Ask Claude
+  past(h, 'moon', { title: 'Sessions panel folders', you: ['where should the moon go'], claude: ['One moon, top of panel'] });
+  h.config.recaps = true; h.recapReply(RECAP);
+  h.session('a', { transcript: [L.said('Fix the walk recorder'), L.text('Fixed it.')] });
+  h.start();
+  h.askReply = { answer: 'One moon at the top of the panel.', sources: [] };
+  eq((await h.ask('where did we put the moon')).state, 'done');
+  eq(h.askCwd, own);
+  // a recap
+  await h.recapsDone();
+  eq(h.recapCalls().length, 1); eq(h.recapCwd, own);
+  // Wake: `claude` is found on the PATH, ~/.local/bin first
+  const bin = path.join(h.home, '.local', 'bin'); fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'claude'), `#!/usr/bin/env node\nrequire('fs').writeFileSync(${JSON.stringify(path.join(h.home, 'wake-cwd.txt'))}, process.cwd());\n`, { mode: 0o755 });
+  fs.rmSync(own, { recursive: true }); // made again when missing
+  eq(await usage.wakeClaude({ isDefault: false, dir: path.join(h.home, '.claude-other') }), null);
+  eq(fs.readFileSync(path.join(h.home, 'wake-cwd.txt'), 'utf8'), own);
+  for (const at of [h.askCwd, h.recapCwd, own]) assert.notEqual(at, fs.realpathSync(os.tmpdir()));
+  same(fs.readdirSync(own), [], 'nothing is left in it');
+});
+
+withHarness('headless runs: a session in the panel\'s folder is in no window, even one opened on the home folder', h => {
+  const { windowScope } = require('../window');
+  const own = path.join(h.home, '.claude', 'sessions-panel', 'headless');
+  fs.mkdirSync(own, { recursive: true });
+  const scope = windowScope(() => [h.home]);
+  eq(scope.owns(own), false); eq(scope.shows(own), false);
+  eq(scope.shows(path.join(h.home, '.claude', 'sessions-panel')), true, 'its other folders are the window\'s like any');
+  eq(windowScope(() => []).shows(own), true, 'a window with no folder lists every session, as before');
+  // Through the list: no row and no sound when its run ends.
+  h.folders = [h.home];
+  const run = h.session('run', { status: 'busy', cwd: own });
+  const a = h.session('a', { status: 'busy' });
+  h.start();
+  eq(h.row('run'), undefined); assert.ok(h.row('a'));
+  run.set('idle'); h.step();
+  same(h.takeSounds(), []); eq(h.row('run'), undefined);
+  a.set('idle'); h.step();
+  same(h.takeSounds(), ['ready']);
+});
+
 // ---- put to sleep from the menu --------------------------------------------------
 
 withHarness('put to sleep: stops an idle session at once; it stays where it is, asleep, through a restart', async h => {

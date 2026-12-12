@@ -64,6 +64,7 @@ Focusing a session calls the Claude Code extension's own `claude-vscode.editor.o
 | `procs.js` | Session processes: is a pid still the session's, stop it, which sessions are running a background command (Linux `/proc`, one pass for all of them). |
 | `transcript.js` | Reading transcripts (from every `~/.claude*/projects`, `~/.claude`'s first): titles, "Good to close", the waiting reply and its time estimate, and whether a tool call still waits on your answer (the dialog that makes a row blue). |
 | `window.js` | Which sessions belong to this window. |
+| `headless.js` | The empty folder the panel's own `claude -p` runs start in (Ask Claude, recaps, Wake). |
 | `away.js` | The moon's file: read and write `away.json`. |
 | `spawns.js` | Hive sub-sessions as tabs: this window's requests to open, and the file that tells the hive which folders the window has open. |
 | `recap.js` | The one-line recaps: which sessions need a new one, the model's prompt and answer, one call at a time, kept in globalState. |

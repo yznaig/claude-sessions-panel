@@ -25,6 +25,7 @@ const https = require('https');
 const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
+const { headlessCwd } = require('./headless');
 
 const CACHE_KEY = 'claudeSessions.usage.last';
 const CLAUDE_URL = 'https://api.anthropic.com/api/oauth/usage';
@@ -228,7 +229,8 @@ async function readOne(acct) {
 }
 
 // Wake: one print-mode prompt on that login, so Claude Code renews its token. No tools, no MCP,
-// no saved session; run from the temp folder so no project's settings or hooks load.
+// no saved session; run from the panel's own empty folder (headless.js) so no project's settings or
+// hooks load and no other folder is read.
 // Claude Code renews the token before it sends the prompt, so a login that is out of usage
 // renews and then exits with "You've hit your weekly limit": a renewed token is a wake, whatever
 // the exit code; only a token still expired afterwards is reported as a failure.
@@ -238,7 +240,9 @@ function wakeClaude(acct) {
   env.PATH = [path.join(os.homedir(), '.local', 'bin'), env.PATH || ''].join(path.delimiter);
   const args = ['-p', 'Reply with the single word: ok', '--model', 'haiku', '--no-session-persistence', '--strict-mcp-config', '--tools', ''];
   return new Promise(resolve => {
-    execFile('claude', args, { env, cwd: os.tmpdir(), timeout: 90000 }, (err, stdout, stderr) => {
+    let cwd;
+    try { cwd = headlessCwd(); } catch (e) { resolve(`Could not make the panel's folder (${e.message})`); return; }
+    execFile('claude', args, { env, cwd, timeout: 90000 }, (err, stdout, stderr) => {
       if (!err || tokenLive(acct.dir)) resolve(null);
       else resolve(String(stderr || '').trim().split('\n').pop() || err.message);
     });

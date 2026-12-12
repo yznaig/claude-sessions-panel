@@ -5,6 +5,7 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const { headlessDir } = require('./headless');
 
 // The repo a git worktree belongs to: a folder at or above `cwd` whose `.git` is a file reading
 // `gitdir: <repo>/.git/worktrees/<name>` gives `<repo>`. A session working in a worktree kept outside
@@ -31,7 +32,8 @@ function worktreeRepo(cwd, now = Date.now()) {
 function windowScope(folders) {
   const under = (cwd, fs) => fs.some(f => cwd === f || cwd.startsWith(f + '/'));
   const inside = cwd => {
-    if (!cwd) return false;
+    // The panel's own headless runs (headless.js) belong to no window, whatever folders it has open.
+    if (!cwd || cwd === headlessDir()) return false;
     const fs = folders().map(f => f.replace(/\/$/, ''));
     if (!fs.length) return false;
     if (under(cwd, fs)) return true;

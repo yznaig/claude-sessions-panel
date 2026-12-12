@@ -83,6 +83,7 @@ const { readAway, writeAway } = require('./away');
 const { SearchIndex, askPrompt, readAnswer } = require('./search');
 const spawns = require('./spawns');
 const move = require('./move');
+const { headlessCwd } = require('./headless');
 const windowFolders = () => (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath);
 
 // ---- sound ------------------------------------------------------------------
@@ -701,7 +702,8 @@ class Provider {
   }
 }
 
-// `claude -p` with no tools, MCP servers or settings files, and nothing saved to the session list.
+// `claude -p` with no tools, MCP servers or settings files, and nothing saved to the session list,
+// started in the panel's own empty folder (headless.js).
 function claudeCommand() {
   const set = cfg().get('askCommand');
   if (set) return set;
@@ -714,7 +716,7 @@ function runAsk(prompt, model) {
       '--strict-mcp-config', '--setting-sources', '', '--output-format', 'json'];
     let child;
     try {
-      child = require('child_process').execFile(claudeCommand(), args, { cwd: os.tmpdir(), timeout: 120e3, maxBuffer: 8 << 20 }, (err, stdout, stderr) => {
+      child = require('child_process').execFile(claudeCommand(), args, { cwd: headlessCwd(), timeout: 120e3, maxBuffer: 8 << 20 }, (err, stdout, stderr) => {
         let out = null;
         try { out = JSON.parse(stdout); } catch { /* not JSON */ }
         if (out && !out.is_error && !err) return resolve({ text: out.result });

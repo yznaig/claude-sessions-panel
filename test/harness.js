@@ -170,12 +170,14 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
   if (process.argv.includes('haiku')) { // a recap: recorded, answered from recap-reply.json
     fs.appendFileSync(dir + '/recap-calls.ndjson', JSON.stringify(input) + '\\n');
     fs.writeFileSync(dir + '/recap-args.json', JSON.stringify(process.argv.slice(2)));
+    fs.writeFileSync(dir + '/recap-cwd.txt', process.cwd());
     let reply = { text: '', exit: 1 };
     try { reply = JSON.parse(fs.readFileSync(dir + '/recap-reply.json', 'utf8')); } catch {}
     process.stdout.write(JSON.stringify({ type: 'result', is_error: reply.exit !== 0, result: reply.text }));
     process.exit(reply.exit);
   }
   fs.writeFileSync(dir + '/ask-input.txt', input); fs.writeFileSync(dir + '/ask-args.json', JSON.stringify(process.argv.slice(2)));
+  fs.writeFileSync(dir + '/ask-cwd.txt', process.cwd());
   const reply = JSON.parse(fs.readFileSync(dir + '/ask-reply.json', 'utf8'));
   process.stdout.write(JSON.stringify({ type: 'result', is_error: reply.exit !== 0, result: JSON.stringify(reply.body) }));
   process.exit(reply.exit);
@@ -389,6 +391,9 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
   }
   get askInput() { return fs.readFileSync(path.join(this.home, 'ask-input.txt'), 'utf8'); }
   get askArgs() { return JSON.parse(fs.readFileSync(path.join(this.home, 'ask-args.json'), 'utf8')); }
+  // Where the stand-in was started for the last Ask Claude call, and for the last recap.
+  get askCwd() { return fs.readFileSync(path.join(this.home, 'ask-cwd.txt'), 'utf8'); }
+  get recapCwd() { return fs.readFileSync(path.join(this.home, 'recap-cwd.txt'), 'utf8'); }
   get rows() { return this.state.rows; }
   get badge() { return this.panel.badge ? this.panel.badge.value : 0; }
   row(name) { return this.rows.find(r => r.id === this.id(name)); }

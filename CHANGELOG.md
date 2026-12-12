@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.47.2 — 2026-12-11
+**The panel's own `claude -p` runs start in an empty folder of the panel's, not the system temp folder** (found by kit-lead-102, filed by desk-104).
+- **What happened.** Ask Claude and the recaps (`runAsk` in `core.js`) and the Usage view's Wake (`wakeClaude` in `usage.js`) started `claude` with `/tmp` as its working folder. Claude Code reads its working folder when it starts, so each run, one per recap, read every session's and every test's temp folders. kit-lead-102 reports that since 12-10 this made two tests of HIRE's runner kit fail at random in full suite runs (kit item (12ma); not re-checked here).
+- **The step that let it in.** The temp folder was picked so that no project's settings or hooks load (0.45.0's Wake, and Ask Claude before it). It belongs to no project, but every program on the machine writes there.
+- **Now.** Both start in `~/.claude/sessions-panel/headless/`, made when missing (`headless.js`). Nothing is written there, so there is nothing to read, and still no project's settings. If the folder can't be made, the run is not started anywhere else: Ask Claude answers "Could not start claude" with the reason, a recap is left unwritten, and Wake warns with the reason.
+- **No window lists them.** A window lists the sessions whose folder is inside its own, and a run in `/tmp` was inside none. The new folder is under the home folder, so `window.js` leaves it out of every window by name, whatever folders the window has open: no row and no sound when a run ends. A window with no folder, and "all windows", list them for their few seconds as they listed the `/tmp` ones.
+- **Left as found:** the hive's relevance screen (`hive.py`, session-trail) starts its `claude -p` in `~/.claude/session-hive/`, the hive's own folder, which is not empty. `claude stop` and `claude --bg --resume` run in the session's or the window's folder, as they must.
+- Reload Panel picks it up once 0.47.2 is installed (`core.js`, `usage.js`, `window.js` and the new `headless.js` are loaded from the newest installed copy; the loader is unchanged).
+- Tests: 205 panel (+2: Ask Claude, a recap and Wake each start in the panel's folder, it is made again when missing and left empty; a session in it is in no window, even one opened on the home folder). Both fail without the fix.
+
 ## session-trail 0.34.1 (companion mod) — 2026-12-11
 **A message to a closed crew session is refused; it no longer wakes the session** (decision e1211-11; found by kit-lead-101, sent by desk-104).
 - **What happened.** A crew session the lead had closed after its debrief was woken by a later message from another session. It dropped its ready-to-close mark and took one of the lead's six crew places again (e1210-16). On 12-11: runner-builder-nr2 (closed 10:08) was woken at 10:14 and 13:07, and runner-builder-nt (closed 10:43) at 13:07, each by an FYI from runner-builder-mk2. runner-builder-mk2 (closed 15:05 and 15:41) was woken at 15:40 by runner-builder-ny and at 16:05 by runner-builder-nz. kit-lead-101 reports that the cap then refused the spawns of runner-builder-ob and runner-builder-oj (not re-checked here).
