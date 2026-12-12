@@ -236,7 +236,7 @@
 
   // Whose session a row is: Claude's burst or Codex's prompt, a small badge on the dot (e1211-79). Each
   // is drawn twice, first as a wider stroke in the panel's background, so it reads over any dot.
-  const APPS = { claude: ['Claude', 'M8 1.6v12.8M2.5 4.8l11 6.4M13.5 4.8l-11 6.4'], codex: ['Codex', 'M2 2.8 7.2 8 2 13.2M9.4 13.2h5'] };
+  const APPS = { claude: ['Claude', 'M8 1.6v12.8M2.5 4.8l11 6.4M13.5 4.8l-11 6.4'], codex: ['Codex', 'M2 1.4 7 6.4 2 11.4M8.6 14.4h6'] };
   function appBadge(app) {
     const ns = 'http://www.w3.org/2000/svg', s = document.createElementNS(ns, 'svg');
     for (const [k, v] of Object.entries({ viewBox: '0 0 16 16', class: 'app ' + app, role: 'img', 'aria-label': APPS[app][0] })) s.setAttribute(k, v);
