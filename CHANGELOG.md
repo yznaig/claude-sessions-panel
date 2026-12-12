@@ -3,13 +3,13 @@
 ## 0.49.0 — 2026-12-11
 **Every row says whose session it is, with a small icon before the name** (Aaron's pick, "Icon lane", e1211-74; branch `prototype/codex-mark`, 3878ae1).
 - Claude's burst in Claude orange (`#d97757`, `#c15f3c` on a light theme), Codex's `>_` prompt in the text color. It replaces the boxed **codex** tag, and stays at every width, where the tag stepped aside under 480px. Crew and Removed rows have it too; search results don't (they are all Claude's).
-- It costs each name 20px.
+- It costs each name 20px. Under about 560px that shows: names keep 60px, and one beside the **crew** tag only 13. A wider name column was tried and pushed the rows off the edge at 560px.
 - `docs/design.md` starts here: the panel's UI tier and its first locked look.
 
 ## 0.48.1 — 2026-12-11
 **A Codex row opens in the sidebar, and a window that can't open it says why** (Aaron's first click, 12-11; decision e1211-59).
-- **Where it opens.** 0.48.0 opened every Codex session as an editor tab. It now follows Claude Code's *Preferred Location* as Claude rows do: `sidebar` opens it in the Codex sidebar, and a session that already has its own tab is shown there. The sidebar is reached through the Codex extension's link handler (`vscode://openai.chatgpt/local/<id>`), so VS Code asks once whether to allow Codex links. If the link isn't taken, it opens as a tab.
-- **A window on its own server.** The click said "no rollout found": that window had started its Codex before `chatgpt.cliExecutable` was set, on another login. The Codex extension keeps the server it started with until the window reloads, so `windowServer()` in `codex.js` looks at what this extension host started. On a private server the click opens nothing and offers **Reload Window**; with the setting missing it names the setting instead.
+- **Where it opens.** 0.48.0 opened every Codex session as an editor tab. It now follows Claude Code's *Preferred Location* as Claude rows do: `sidebar` opens it in the Codex sidebar, and a session that already has its own tab is shown there. The sidebar is reached through the Codex extension's link handler (`vscode://openai.chatgpt/local/<id>`), so VS Code asks once whether to allow Codex links. If VS Code can't hand the link over, it opens as a tab; a no to its question opens nothing.
+- **A window on its own server.** The click said "no rollout found": that window had started its Codex before `chatgpt.cliExecutable` was set, on another login. The Codex extension keeps the server it started with until the window reloads, so `windowServer()` in `codex.js` looks at what this extension host started. On a private server the click opens nothing, leaves the reply unread and offers **Reload Window**; with the setting missing it names the setting instead.
 - Tests: 220 panel (+2). Not tried in a running VS Code before install.
 
 ## 0.48.0 — 2026-12-11

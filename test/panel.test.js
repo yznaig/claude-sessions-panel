@@ -2871,13 +2871,14 @@ withHarness('a click opens a Codex session in the sidebar where Claude sessions 
 });
 
 withHarness('a window on its own Codex server offers a reload instead of a session it cannot open', async h => {
-  const c = h.codex('cx', { status: 'idle' });
+  const c = h.codex('cx', { status: 'busy' }); c.asked('Look at it');
   Object.assign(h.config, { preferredLocation: 'sidebar', cliExecutable: '/x/codex/codex-shared' });
-  h.start(); h.step();
+  h.start(); c.replied('Done.'); c.set('idle'); h.step();
   const old = h.windowCodex('/ext/openai.chatgpt/bin/codex');
   await h.send({ type: 'focus', id: c.id });
   same(h.links, []); same(h.executed.filter(x => x[0] === 'vscode.openWith'), []);
   assert.ok(/Reload the window/.test(h.warned.at(-1)));
+  eq(h.row('cx').attention, 'ready', 'still unread: nothing opened');
   h.warnPick = 'Reload Window'; await h.send({ type: 'focus', id: c.id });
   same(h.executed.at(-1), ['workbench.action.reloadWindow']);
   h.config.cliExecutable = undefined; await h.send({ type: 'focus', id: c.id });

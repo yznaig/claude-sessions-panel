@@ -332,6 +332,9 @@ class Provider {
     switch (m.type) {
       case 'focus': {
         this.back();
+        const reg = list.reg(m.id);
+        // Refused before it counts as read: nothing opened, so its green stays for after the reload.
+        if (reg && reg.codex && windowServer() === 'private') { await offerReload(); break; }
         list.act({ type: 'ack', id: m.id });
         const open = await this.handOver(m.id);
         if (!open) break;
@@ -762,11 +765,10 @@ function openSession(id) {
 // Opens a Codex session where a Claude one would open: in the Codex sidebar when Claude Code's "Preferred
 // Location" is "sidebar", unless it already has its own tab, which is then shown. The sidebar is reached
 // through the Codex extension's own link handler, its only way in from outside; VS Code asks once whether
-// to allow that. A tab is the fallback when the link isn't taken.
+// to allow that, and a no there opens nothing. A tab is the fallback when the link can't be handed over.
 const CODEX = 'openai.chatgpt';
 const RELOAD_WINDOW = 'Reload Window';
 async function openCodex(id) {
-  if (windowServer() === 'private') return offerReload();
   const uri = vscode.Uri.from({ scheme: 'openai-codex', authority: 'route', path: `/local/${id}` });
   const open = vscode.window.tabGroups.all.find(g => g.tabs.some(t => t.input && t.input.uri && t.input.uri.toString() === uri.toString()));
   if (!open && vscode.workspace.getConfiguration('claudeCode').get('preferredLocation') === 'sidebar') {
@@ -777,14 +779,14 @@ async function openCodex(id) {
     { viewColumn: open ? open.viewColumn : vscode.ViewColumn.Active, preserveFocus: false, preview: false });
 }
 
-// This window's Codex is on a private server, which would answer "no rollout found" for every session
-// here. A reload joins it to the shared one, if the setting that does so is there.
+// This window's Codex is on a private server: on another login it answers "no rollout found" for every
+// session here, and two servers must not write in one session. A reload joins it to the shared one, if the setting that does so is there.
 async function offerReload() {
   if (!/codex-shared$/.test(vscode.workspace.getConfiguration('chatgpt').get('cliExecutable') || '')) {
-    vscode.window.showWarningMessage('This window\'s Codex runs on its own server, so it can\'t open this session. Set "chatgpt.cliExecutable" to this checkout\'s codex/codex-shared (README, "Codex on one server"), then reload the window.');
+    vscode.window.showWarningMessage('This window\'s Codex runs on its own server, so it can\'t open this session. Set "chatgpt.cliExecutable" to codex/codex-shared in a checkout of claude-sessions-panel (README, "Codex on one server"), then reload the window.');
     return;
   }
-  const pick = await vscode.window.showWarningMessage('This window started its own Codex server, which can\'t open this session. Reload the window to join it to the shared one. A Claude reply in progress in this window is cut off by the reload.', RELOAD_WINDOW);
+  const pick = await vscode.window.showWarningMessage('This window\'s Codex isn\'t on the shared server this session runs on. Reload the window to join it. A Claude reply in progress in this window is cut off by the reload.', RELOAD_WINDOW);
   if (pick === RELOAD_WINDOW) await vscode.commands.executeCommand('workbench.action.reloadWindow');
 }
 
