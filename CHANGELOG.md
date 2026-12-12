@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.50.1 — 2026-12-11
+**The note's yellow dot mirrors the badge** (Aaron, after trying 0.49.1; e1211-79). Its center now sits where the badge's does, on the left side instead of the right; both read one pair of offsets (`--mark-x`, `--mark-y` in `.dotwrap`), so they stay mirrored.
+
 ## 0.50.0 — 2026-12-11
 **The session hive reaches Codex sessions, both ways** (decision e1211-59; codex-panel plan step 3). The mod is 0.35.0.
 - **One registry.** `codex_sessions.py` gives Codex sessions the shape of Claude Code's registry records, read from the register `codex-shared` keeps, so `peers`, `close`, `who`, the log and the rest take one by name. One with no name goes by `codex-` and the end of its id. A session quiet for a day is left out of the list; a message still reaches it.

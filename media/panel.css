@@ -34,19 +34,22 @@ body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size
 .row.open .dotcell .dot.closed, .row.open .dotcell .dot.asleep, .row.open .dotcell .dot.offline, .row.open .dotcell .dot.paused { width: 12px; height: 12px; border-width: 2px; }
 .row.open .dotcell .dot.watching { width: 20px; height: 15px; }
 .row.open .dotcell .dot.watching i { width: 4px; height: 4px; }
-/* a closed row with a note: a tiny yellow dot on the top-left edge of its dot (e1211-79) */
+/* The badge (top right) and a closed row's note dot (top left) are mirror images: their centers sit
+   --mark-x outside the dot's box and --mark-y above its top edge, the badge's on the right, the note
+   dot's on the left (Aaron, 12-11, e1211-79). */
 .dotwrap { position: relative; display: inline-flex; align-items: center; justify-content: center; }
-.dotwrap .notemark { position: absolute; top: -3px; left: -4px; width: 5px; height: 5px; border-radius: 50%; background: var(--vscode-charts-yellow, #d7ba7d); box-shadow: 0 0 0 1px var(--vscode-panel-background, var(--vscode-editor-background, #1e1e1e)); pointer-events: none; }
+.dotwrap > * { --mark-x: 1px; --mark-y: 0px; }
+/* three dots fill the mark's whole width, so both marks sit above them */
+.row:not(.open) .dot.watching ~ * { --mark-y: -2px; }
+.dotwrap .notemark { position: absolute; top: calc(var(--mark-y) - 2.5px); left: calc(-1 * var(--mark-x) - 2.5px); width: 5px; height: 5px; border-radius: 50%; background: var(--vscode-charts-yellow, #d7ba7d); box-shadow: 0 0 0 1px var(--vscode-panel-background, var(--vscode-editor-background, #1e1e1e)); pointer-events: none; }
 /* Whose session it is, a small badge on the top-right edge of every row's dot (e1211-79): Claude's
    burst in Claude orange, a step deeper on a light theme; Codex's prompt in the text color. The halo
    is the panel's background, so the mark stays clear of a filled, glowing or spinning dot. */
-.dotwrap .app { position: absolute; top: -4px; right: -5px; width: 8px; height: 8px; overflow: visible; fill: none; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+.dotwrap .app { position: absolute; top: calc(var(--mark-y) - 4px); right: calc(-1 * var(--mark-x) - 4px); width: 8px; height: 8px; overflow: visible; fill: none; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
 .dotwrap .app .mark { stroke: currentColor; stroke-width: 2.6; }
 .dotwrap .app .halo { stroke: var(--vscode-panel-background, var(--vscode-editor-background, #1e1e1e)); stroke-width: 6.6; }
 .dotwrap .app.claude { color: #d97757; }
 .vscode-light .dotwrap .app.claude, .vscode-high-contrast-light .dotwrap .app.claude { color: #c15f3c; }
-/* three dots fill the mark's whole width, so the badge sits above the last one */
-.row:not(.open) .dot.watching ~ .app { top: -6px; }
 /* hover ring only on a dot that opens something */
 .dotcell.folds:hover .dot { outline: 1px solid color-mix(in srgb, var(--vscode-foreground, #ccc) 30%, transparent); outline-offset: 2px; }
 .dotcell.folds:hover .dot.watching { outline: none; }
