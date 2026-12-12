@@ -259,7 +259,12 @@ class Shared(unittest.TestCase):
             self.m.register()  # ends
             self.assertEqual(len(ran), 1)
             f.truncate(0)
-            f.write('/older/codex-shared 1')
+            f.write(SCRIPT.replace('/codex-shared', '/test_codex_shared.py') + ' 1')  # another checkout's: left alone
+            f.flush()
+            self.real_start_register()
+            self.assertEqual(len(ran), 1)
+            f.truncate(0)
+            f.write('/removed/codex-shared 1')
             f.flush()
             self.real_start_register()
         self.assertEqual([ran[1][2], ran[1][3], ran[2][-1]], ['stop', 't-register', '--register'])
@@ -338,6 +343,32 @@ class Shared(unittest.TestCase):
         self.m.Client.sessions = lambda c: [{'status': {'type': self.m.UNREADABLE}}]
         self.m.ensure()
         self.assertEqual(calls, [])
+
+    def test_stop_reaches_the_subagents_too(self):
+        calls = []
+
+        class C:
+            def sessions(c):
+                return [{'id': 'a'}, {'id': 'b', 'parentThreadId': 'a'}, {'id': 'c', 'parentThreadId': 'b'},
+                        {'id': 'other'}, {'id': 'x', 'parentThreadId': 'other'}]
+
+            def call(c, m, p):
+                if m == 'turn/interrupt':
+                    calls.append(p['threadId'])
+                return {'data': [{'id': 't', 'status': 'completed' if p['threadId'] == 'b' else 'inProgress'}]}
+        self.m.Client = C
+        self.m.stop('a')
+        self.assertEqual(calls, ['a', 'c'])
+
+    def test_a_subagents_question_shows_when_its_session_cannot_be_read(self):
+        reg = self.register()
+        self.thread('a')
+        self.status(reg, 'a', 'active')
+        reg = self.m.Register()
+        self.client.threads = {'a': {'id': 'a', 'status': {'type': self.m.UNREADABLE}}}
+        self.thread('b', 'active', ['waitingOnApproval'], parentThreadId='a')
+        reg.catch_up(self.client)
+        self.assertEqual(self.on_disk('a')['status'], 'waiting')
 
     def test_stop_never_starts_a_server(self):
         self.m.launch = lambda: self.fail('launched')

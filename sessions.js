@@ -4,7 +4,7 @@
 //   const list = new SessionList({ store, transcripts, procs, hive, autoColors, scope, now, removedClearMs, autoCloseMs, live, ended }, carried)
 //   list.observe(registry, trail) -> sounds to play ('ready' | 'waiting'), for this window's sessions only;
 //   also stops sessions quiet for autoCloseMs
-//   list.act({ type, id, folder, name, to, stop, areas, on })   ack | mark | keep | cut | dismiss | restore | move | addFolder | renameFolder | deleteFolder | setAreas
+//   list.act({ type, id, folder, name, to, stop, areas })   ack | mark | keep | dismiss | restore | move | addFolder | renameFolder | deleteFolder | setAreas
 //   list.knownAreas() -> the hive's areas, newest first, each with the folder it files into ('' = none)
 //   list.areasOf(folder) -> the hive areas a folder files ([{ workspace, area }])
 //   list.newAreaOffer() -> a hive area first taken since the panel started offering, with no folder and
@@ -456,7 +456,6 @@ class SessionList {
     this.colors = new Colors(store);
     this.notes = new Notes(store);
     this.carriedOn = new CarriedOn(store);
-    this.cut = new Set();  // Codex sessions whose turn the X is interrupting (act 'cut'), until they are idle
     this.stuck = new Map(); // pid -> when a stop of it did not take
     this.saved = new Saved(store, scope, carried, upgrade, id => this.asleep.has(id) || !!this.parkedJob(id));
     this.folders = new Folders(store);
@@ -527,16 +526,12 @@ class SessionList {
       const prev = this.prevStatus.get(id);
       const t = this.transcripts.readTranscript(r);
       const crew = this.isCrew(r);
-      // Nobody can say what it does now (codex.js): what it was stands, and no reply is read from the change.
-      if (r.unsure) {
-        if (status === 'idle') { this.prevStatus.set(id, status); if (this.attention.get(id) === 'waiting') this.attention.delete(id); }
-        continue;
-      }
-      // You stopped its turn with the X: ending it is no reply, and nothing to bring the row back for.
-      if (this.cut.has(id)) {
-        this.prevStatus.set(id, status);
-        this.attention.delete(id);
-        if (status === 'idle') this.cut.delete(id);
+      // Its turn stopped without finishing (you stopped it, or its server went; codex.js): no reply to
+      // read, nothing to bring a removed row back for. Looked at again each time, as its file may say a
+      // moment later that the turn did finish.
+      if (status === 'idle' && t.unfinished && prev !== undefined) {
+        if (this.attention.get(id) === 'waiting') this.attention.delete(id);
+        this.prevStatus.set(id, prev === 'idle' ? 'idle' : 'stopped');
         continue;
       }
       // Blue lasts as long as the dialog: answered, cancelled or gone, it goes.
@@ -575,7 +570,7 @@ class SessionList {
         // lead's timer and wakes, not replies for you. An automatic green left from before goes; the star stays.
         if (this.attention.get(id) === 'ready' && this.readyTurn.has(id)) { this.attention.delete(id); this.readyTurn.delete(id); this.readyAt.delete(id); }
         if (status === 'idle' && (prev === 'busy' || prev === 'watching')) this.restore(id);
-      } else if ((status === 'idle' && (prev === 'busy' || prev === 'watching')) || (status === 'watching' && prev === 'busy' && this.repliedToYou(id, t))) {
+      } else if ((status === 'idle' && (prev === 'busy' || prev === 'watching' || prev === 'stopped')) || (status === 'watching' && prev === 'busy' && this.repliedToYou(id, t))) {
         // Green: its turn ended. A watching one only when that turn answered your own prompt in
         // words (it replied and started a watch, maybe on you); a turn it began itself to check on
         // its command, or one that only launched the command, stays gray.
@@ -884,7 +879,6 @@ class SessionList {
       case 'ack': this.attention.delete(a.id); this.asleep.clearReady(a.id); break;
       case 'keep': this.kept.toggle(a.id); break;
       case 'park': this.parked.toggle(a.id); break;
-      case 'cut': if (a.on) this.cut.add(a.id); else this.cut.delete(a.id); break;
       case 'sleep': this.stop(this.reg(a.id)); break;
       case 'color': this.colors.set(a.id, a.color); break;
       case 'note': this.notes.set(a.id, a.text); break;
@@ -1034,7 +1028,7 @@ class SessionList {
       rows.push({
         id, pid: r.pid, codex: !!r.codex, unnamed: !!r.unnamed, name: this.transcripts.displayName(r), cwd: r.cwd || '',
         repo: path.basename(r.cwd || '') || '?', status, attention, dismissed, handle: r.name || '',
-        waitingFor: r.waitingFor || '', endedAsking: r.endedAsking || '', since, startedAt: r.startedAt || since,
+        cutOff: status === 'idle' && !!t.unfinished, waitingFor: r.waitingFor || '', endedAsking: r.endedAsking || '', since, startedAt: r.startedAt || since,
         closed: status === 'idle' && t.closed, folder: this.folders.of(id),
         watchingFor: status === 'watching' ? this.transcripts.watchingFor(r) : '',
         cost: attention === 'ready' ? this.transcripts.replyCost(t.reply) : null,

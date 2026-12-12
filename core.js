@@ -637,9 +637,7 @@ class Provider {
         STOP_AND_REMOVE, REMOVE_ONLY);
       if (!pick) return;
       stop = pick === STOP_AND_REMOVE;
-      if (stop && codex) this.list.act({ type: 'cut', id, on: true });
       if (stop && codex && !(await this.codex.stop(id))) {
-        this.list.act({ type: 'cut', id, on: false });
         vscode.window.showWarningMessage(`Claude Sessions: couldn't stop "${row.name}", so it stays listed. Open it to stop it there.`);
         return;
       }

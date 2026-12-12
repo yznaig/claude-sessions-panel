@@ -2854,17 +2854,27 @@ withHarness('a click opens a Codex session in the Codex editor, in the tab it al
   eq(h.executed.at(-1)[3].viewColumn, 2);
 });
 
-withHarness('the X on a working Codex session asks, then interrupts its turn', async h => {
-  const c = h.codex('cx', { status: 'busy' });
-  h.start();
+withHarness('the X on a working Codex session asks, then interrupts its turn, which is no reply', async h => {
+  const c = h.codex('cx', { status: 'busy' }); c.asked('Audit the retry path');
+  h.start(); h.step();
   h.confirm = undefined; await h.send({ type: 'dismiss', id: c.id });
   eq(h.row('cx').dismissed, false); same(c.calls(), []);
-  h.confirm = 'Stop and remove'; await h.send({ type: 'dismiss', id: c.id });
-  eq(h.row('cx').dismissed, true); same(c.calls(), ['--stop ' + c.id]);
-  h.takeSounds(); h.step(); c.set('idle'); h.step();
-  eq(h.row('cx').dismissed, true, 'its turn ending is no reply'); same(h.takeSounds(), []); eq(h.badge, 0);
-  c.set('busy'); h.step();
+  h.confirm = 'Stop and remove'; h.takeSounds(); await h.send({ type: 'dismiss', id: c.id });
+  same(c.calls(), ['--stop ' + c.id]); h.step(); h.step();
+  eq(h.row('cx').dismissed, true); same(h.takeSounds(), []); eq(h.badge, 0);
+  c.set('busy'); c.asked('Go on after all'); h.step();
   eq(h.row('cx').dismissed, false, 'a new turn brings it back');
+  c.set('waiting', { waitingFor: 'your permission' }); h.step();
+  same(h.takeSounds(), ['waiting']); eq(h.badge, 1);
+});
+
+withHarness('a Codex turn that stops without finishing reads cut off; one whose file says so late is ready', h => {
+  const c = h.codex('cx', { status: 'busy' }); c.asked('Audit the retry path');
+  h.start(); h.step(); h.takeSounds();
+  c.set('idle'); h.step();
+  eq(h.row('cx').attention, null); eq(h.row('cx').cutOff, true); same(h.takeSounds(), []);
+  c.replied('Two gaps.'); h.step();
+  eq(h.row('cx').attention, 'ready'); eq(h.row('cx').cutOff, false); same(h.takeSounds(), ['ready']);
 });
 
 withHarness('a Codex session that could not be stopped stays listed', async h => {
@@ -2909,18 +2919,18 @@ withHarness('a Codex session gets its ASKED / NOW line from its own file', async
 });
 
 withHarness('while the register\'s writer restarts, a running Codex session stays running and its real end is the one that counts', h => {
-  const c = h.codex('cx', { status: 'busy' });
+  const c = h.codex('cx', { status: 'busy' }); c.asked('Audit');
   const alive = c.rec.procStart;
   h.start(); h.takeSounds();
   c.set('busy', { procStart: '1' }); h.step();
   eq(h.row('cx').status, 'busy'); same(h.takeSounds(), []);
   c.set('busy', { procStart: alive }); h.step(); same(h.takeSounds(), []);
-  c.set('idle'); h.step();
+  c.replied('Done.'); c.set('idle'); h.step();
   eq(h.row('cx').attention, 'ready'); same(h.takeSounds(), ['ready']);
 });
 
 withHarness('a Codex session whose register stays without a writer ends up idle, with no ready', h => {
-  const c = h.codex('cx', { status: 'waiting' });
+  const c = h.codex('cx', { status: 'waiting' }); c.asked('Audit');
   h.start(); h.takeSounds();
   c.set('waiting', { procStart: '1' }); h.step();
   eq(h.row('cx').attention, 'waiting');

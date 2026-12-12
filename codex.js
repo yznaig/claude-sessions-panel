@@ -6,15 +6,17 @@
 //   codex.regs() -> registry records ({ sessionId, cwd, name, status, waitingFor, …, codex: true }), read fresh
 //   codex.has(id)
 //   codex.over(transcripts) -> the same reader, answering for Codex sessions too
-//   codex.stop(id) -> interrupts the turn it is on; resolves to whether that worked
+//   codex.stop(id) -> interrupts its turn and its subagents'; resolves to whether that worked, once the
+//   register says so too
 //
 // A Codex session has no process of its own: the server loads it when someone writes in it and lets go
 // of it later, which changes nothing for you, so it is idle either way and never asleep. That is also
 // why the panel has no process to stop: the X interrupts a turn, and auto-close leaves it alone.
 //
-// While the register's writer is away (it restarts by itself), its last word stands, marked `unsure`: a
-// session it called running may have finished or not, so the list draws no "ready" from it. After
-// UNSURE_MS without a writer the server is gone too, and the session is idle.
+// Whether a turn finished is the session file's word (`unfinished` on its transcript), never guessed from
+// "no longer running": a stopped turn, or a server that went away, leaves no reply.
+// While the register's writer is away (it restarts by itself) its last word stands. After AWAY_MS without
+// one the server is gone too, and the session is idle.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -23,7 +25,7 @@ const cp = require('child_process');
 const { procStartOf } = require('./procs');
 const { FRESH, keepAsk, readOn } = require('./transcript');
 
-const UNSURE_MS = 2 * 60e3;
+const AWAY_MS = 2 * 60e3;
 const registerDir = () => path.join(os.homedir(), '.claude', 'codex-sessions');
 // A message another session sent, as the hive hands it over.
 const PEER = /<cross-session-message([^>]*)>([\s\S]*?)(?:<\/cross-session-message>|$)/;
@@ -40,8 +42,10 @@ function scanLine(entry, line) {
     entry.turnAt = Date.parse(r.timestamp) || entry.turnAt;
     entry.turnByPeer = false;
     entry.reply = '';
+    entry.unfinished = true;
   } else if (p.type === 'task_complete') {
     entry.reply = p.last_agent_message || '';
+    entry.unfinished = false;
   } else if (p.type === 'item_completed' && p.item && p.item.type === 'UserMessage') {
     const text = (p.item.content || []).map(c => (c && c.text) || '').join(' ');
     const peer = PEER.exec(text);
@@ -60,8 +64,9 @@ class CodexSessions {
     for (const k of this.goneAt.keys()) this.goneAt.set(k, 0); // gone before this panel started
   }
 
+  // How long the process that wrote this record has been away, in ms.
   writerGone(r) {
-    if (String(procStartOf(r.pid)) === String(r.procStart)) return null;
+    if (String(procStartOf(r.pid)) === String(r.procStart)) return 0;
     const k = `${r.pid} ${r.procStart}`;
     if (!this.goneAt.has(k)) this.goneAt.set(k, Date.now());
     return Date.now() - this.goneAt.get(k);
@@ -78,14 +83,14 @@ class CodexSessions {
       try { r = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); }
       catch (e) { r = e.code === 'ENOENT' ? null : this.recs.get(f.slice(0, -5)); }
       if (!r || !r.sessionId || !r.status) continue;
-      const gone = r.status === 'idle' ? null : this.writerGone(r);
-      if (gone !== null) { r.unsure = true; if (gone > UNSURE_MS) Object.assign(r, { status: 'idle', waitingFor: '' }); }
+      const gone = r.status === 'idle' ? 0 : this.writerGone(r);
+      if (gone > AWAY_MS) Object.assign(r, { status: 'idle', waitingFor: '' });
       held.set(r.sessionId, r);
     }
     this.recs = held;
     return [...this.recs.values()].map(r => ({
       sessionId: r.sessionId, cwd: r.cwd, name: r.name, status: r.status, waitingFor: r.waitingFor,
-      statusUpdatedAt: r.statusUpdatedAt, startedAt: r.startedAt, kind: 'codex', entrypoint: 'codex', codex: true, unnamed: !r.named, unsure: !!r.unsure,
+      statusUpdatedAt: r.statusUpdatedAt, startedAt: r.startedAt, kind: 'codex', entrypoint: 'codex', codex: true, unnamed: !r.named,
     }));
   }
   has(id) { return this.recs.has(id); }
@@ -111,11 +116,14 @@ class CodexSessions {
     return both;
   }
 
-  stop(id) {
+  async stop(id) {
     const r = this.recs.get(id);
-    return new Promise(resolve => {
+    const done = await new Promise(resolve => {
       try { cp.execFile(r.tool, ['--stop', id], { timeout: 20e3 }, err => resolve(!err)); } catch { resolve(false); }
     });
+    const idle = () => { this.regs(); return !this.has(id) || this.recs.get(id).status === 'idle'; };
+    for (let i = 0; done && i < 30 && !idle(); i++) await new Promise(res => setTimeout(res, 100));
+    return done;
   }
 }
 

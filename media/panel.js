@@ -51,7 +51,7 @@
     if (r.status === 'busy') return 'running';
     if (r.status === 'watching') return r.watchingFor ? 'watching · ' + r.watchingFor : 'watching';
     if (r.status === 'waiting') return 'needs you';
-    return 'idle';
+    return r.cutOff ? 'cut off' : 'idle';
   }
   // A status that says what it is about (paused · …, needs you: …, watching · …) runs across its own
   // row's star and time-chip columns too (such a row has neither), widens no column, and is cut off
@@ -269,7 +269,7 @@
     cell.addEventListener('contextmenu', ev => { ev.preventDefault(); ev.stopPropagation(); colorMenu(r, ev.clientX, ev.clientY); });
     d.appendChild(cell);
     const nm = el('span', 'name', crewRow ? r.short || r.name : r.name);
-    if (r.codex) d.title = 'A Codex session\n' + d.title;
+    if (r.codex) d.title = 'A Codex session\n' + d.title + (r.cutOff ? '\nIts last turn stopped before it finished. Open it and ask it to carry on.' : '');
     if (crewRow && nm.textContent !== r.name) d.title = r.name + '\n' + d.title;
     // The tags stay in sight when a long name is cut short.
     const tags = [lifted && 'crew', r.codex && 'codex'].filter(Boolean);
