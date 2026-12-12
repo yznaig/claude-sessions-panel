@@ -170,6 +170,31 @@ async function tellWhatWasCutOff($: EngineInterface): Promise<void> {
   if (note) void $.prompt.submit({ text: note })
 }
 
+// What a Codex session sends this one: it has no SendMessage, so hive.py leaves the message in a file and this
+// hands it over, framed by hive.py as another session's and never as the user's words. It enters a running turn
+// or starts one, as a message Claude Code carries does. The gates (parked, long, usage) were the sender's to pass.
+const INBOX_EVERY_MS = 3000
+
+async function watchInbox($: EngineInterface): Promise<void> {
+  const box = `${await $.env.get('HOME')}/.claude/session-hive/inbox/${await $.session.id()}.ndjson`
+  let taking = false
+  $.clock.every(INBOX_EVERY_MS, () => {
+    if (taking) return
+    taking = true
+    void (async () => {
+      if (!(await $.fs.exists(box))) return
+      const text = (await hive($, ['inbox'])).trim()
+      if (!text) return
+      // Not waited for: it resolves when the turn takes it. Refused, it waits for the user's next prompt.
+      void $.prompt.submit({ text, wait: false })
+        .catch(() => hive($, ['inbox', '--restore'], text))
+        .catch(err => $.ui.log(`session hive: a message was lost (${err})`, { to: 'debug' }))
+    })()
+      .catch(err => $.ui.log(`session hive: inbox not read (${err})`, { to: 'debug' }))
+      .finally(() => { taking = false })
+  })
+}
+
 export const register: Register = on => {
   on('prompt.context', async ($, e, next) => {
     const r = await next(e)
@@ -340,6 +365,7 @@ export const register: Register = on => {
     headless = entrypoint.startsWith('sdk')
     const r = await next(e)
     if (await vscodeShows($)) await write($, true).catch(() => {})
+    if (!headless) await watchInbox($).catch(err => $.ui.log(`session hive: no inbox (${err})`, { to: 'debug' }))
     // VS Code starts its sessions with isInteractive false, so the entrypoint is the test.
     if (entrypoint === 'claude-vscode') {
       await watchForSubSession($).catch(() => {})

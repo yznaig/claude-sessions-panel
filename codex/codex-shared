@@ -4,15 +4,19 @@ sessions live and any of them can type in one.
 
   codex-shared [codex args]      what VS Code runs as `codex` (setting chatgpt.cliExecutable): its private
                                  `app-server` becomes a bridge to the shared one; anything else runs Codex as is
-  codex-shared --new [--cwd D] [--model M] [--effort E] [--sandbox S] "<prompt>"   start a session, print its id
+  codex-shared --new [--cwd D] [--name N] [--model M] [--effort E] [--sandbox S] "<prompt>"   start a session,
+                                 print its id
   codex-shared --send ID "<text>"     a message to it: queued while it works, a turn at once while it is idle
   codex-shared --stop ID              interrupt its turn and its subagents'; the session stays
+  codex-shared --archive ID           put it away: it leaves the panel and the hive, its file stays
   codex-shared --status               the server's version and the sessions it holds, as JSON
   codex-shared --register             keep the register below (started with the server, as a user unit)
 
 The server is the transient user unit codex-shared, on the login in CODEX_HOME_DIR and the newest Codex found
 (the VS Code extension's, or one unpacked in ~/.local/share/codex/<version>). Whoever needs it starts it. A server
-older than the newest Codex is replaced when nothing is connected to it and no session is working. When it can't
+older than the newest Codex, or started with other settings, is replaced when nothing is connected to it and no
+session is working. Its sessions have the session hive as tools (hive-tools, beside this file); Codex run any other
+way on the same login does not. When it can't
 start, VS Code gets its own private server on the same login, as before this existed.
 
 The register is ~/.claude/codex-sessions/<id>.json, one file per session, what ~/.claude/sessions is for Claude
@@ -40,14 +44,18 @@ RUN = os.environ.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')  # sy
 UNIT = os.environ.get('CODEX_SHARED_UNIT') or 'codex-shared'
 SOCK = f'{RUN}/{UNIT}.sock'
 LOCK = f'{RUN}/{UNIT}.lock'
+STARTED_AS = f'{RUN}/{UNIT}.settings'  # the settings the running server was started with
 REGISTER = os.environ.get('CODEX_SHARED_REGISTER') or HOME + '/.claude/codex-sessions'
 REGISTER_LOCK = f'{RUN}/{UNIT}-register.lock'  # held by the register's one writer while it runs
 KEEP_DAYS = 30
 GONE_S = 60  # the register's writer ends when the server has been away this long
 PLACES = (HOME + '/.vscode-server/extensions/openai.chatgpt-*/bin/linux-x86_64/codex',
           HOME + '/.local/share/codex/[0-9]*/bin/codex')
-# What the VS Code extension passes to its private server.
-FEATURES = ['-c', 'features.code_mode_host=true', '-c', 'features.windows_sandbox_service=true']
+TOOLS = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'hive-tools')
+# What the VS Code extension passes to its private server, and the hive's tools: given here, not in the login's
+# config.toml, because the runner's Codex reads that too.
+FEATURES = ['-c', 'features.code_mode_host=true', '-c', 'features.windows_sandbox_service=true',
+            '-c', f'mcp_servers.hive.command={json.dumps(TOOLS)}', '-c', 'mcp_servers.hive.tool_timeout_sec=180']
 
 
 class Down(Exception):
@@ -191,6 +199,14 @@ def server_version(client):
     return m.group(1) if m else ''
 
 
+def same_settings():
+    try:
+        with open(STARTED_AS) as f:
+            return json.load(f) == FEATURES
+    except (OSError, ValueError):
+        return False
+
+
 def launch():
     _, binary = newest()
     subprocess.run(['systemctl', '--user', 'stop', UNIT], capture_output=True)
@@ -206,6 +222,8 @@ def launch():
                         f'unix://{SOCK}'], capture_output=True, text=True)
     if r.returncode:
         raise Down(r.stderr.strip())
+    with open(STARTED_AS, 'w') as f:
+        json.dump(FEATURES, f)
     for _ in range(120):
         try:
             Wire(timeout=5).s.close()
@@ -231,7 +249,7 @@ def ensure():
     else:
         # It answers, so it is replaced only when it says that nothing is working on it.
         try:
-            stale = alone and server_version(c) != newest()[0] \
+            stale = alone and (server_version(c) != newest()[0] or not same_settings()) \
                 and not any(t['status']['type'] in ('active', UNREADABLE) for t in c.sessions())
         except Down:
             stale = False
@@ -491,13 +509,15 @@ def as_codex(args):
     os.execv(binary, [binary, *args])
 
 
-def new(prompt, cwd, model=None, effort=None, sandbox='read-only'):
+def new(prompt, cwd, model=None, effort=None, sandbox='read-only', name=None):
     lock = ensure()
     c = Client()
     opts = {'cwd': os.path.abspath(cwd), 'sandbox': sandbox, 'approvalPolicy': 'on-request'}
     if model:
         opts['model'] = model
     tid = c.call('thread/start', opts)['thread']['id']
+    if name:
+        c.call('thread/name/set', {'threadId': tid, 'name': name})
     turn = {'threadId': tid, 'input': [{'type': 'text', 'text': prompt}]}
     if effort:
         turn['effort'] = effort
@@ -529,6 +549,12 @@ def stop(tid):
             c.call('turn/interrupt', {'threadId': t, 'turnId': turns[0]['id']})
 
 
+def archive(tid):
+    lock = ensure()
+    Client().call('thread/archive', {'threadId': tid})
+    lock.close()
+
+
 def status():
     lock = ensure()
     c = Client()
@@ -544,16 +570,19 @@ def main(args):
         import argparse
         p = argparse.ArgumentParser(prog='codex-shared --new')
         p.add_argument('--cwd', default='.')
+        p.add_argument('--name')
         p.add_argument('--model')
         p.add_argument('--effort')
         p.add_argument('--sandbox', default='read-only', choices=['read-only', 'workspace-write'])
         p.add_argument('prompt')
         a = p.parse_args(args[1:])
-        print(new(a.prompt, a.cwd, a.model, a.effort, a.sandbox))
+        print(new(a.prompt, a.cwd, a.model, a.effort, a.sandbox, a.name))
     elif args[:1] == ['--send'] and len(args) == 3:
         print(send(args[1], args[2]))
     elif args[:1] == ['--stop'] and len(args) == 2:
         stop(args[1])
+    elif args[:1] == ['--archive'] and len(args) == 2:
+        archive(args[1])
     elif args[:1] == ['--register']:
         register()
     elif args[:1] == ['--status']:

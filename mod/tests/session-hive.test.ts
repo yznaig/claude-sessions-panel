@@ -328,6 +328,47 @@ test('a session brought into VS Code mid-watch is told what was cut off, as the 
   expect(w.submitted.map(s => s.text)).toEqual([note])
 })
 
+// A session with a message from Codex in its inbox; `box` empties when hive.py takes it.
+async function withInbox($: any, on: any, entrypoint = 'claude-vscode') {
+  const box = { full: true }
+  const w = world(on, argv => {
+    if (sub(argv) !== 'inbox' || argv.includes('--restore')) return { stdout: '' }
+    box.full = false
+    return { stdout: '[session hive] From another session\n\nthe leak is in worker.py\n' }
+  })
+  const clock = mock.clock(on)
+  mock.env(on, { CLAUDE_CODE_ENTRYPOINT: entrypoint, HOME: '/home/me' })
+  on('session.surfaces', () => ({ value: [] }))
+  on('session.turns', () => ({ value: 12 }))
+  on('fs.exists', (_: unknown, e: { path: string }) => ({ value: box.full && e.path === '/home/me/.claude/session-hive/inbox/s1.ndjson' }))
+  on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/work/repo', surface: null, isInteractive: false })
+  return { w, box, pass: async (ms: number) => { await clock.advance(ms); await clock.settle() } }
+}
+const inboxCalls = (w: { calls: Call[] }) => w.calls.filter(c => sub(c.argv) === 'inbox')
+
+test('a message a Codex session left is handed over once, as the plugin', async ($, on) => {
+  const { w, pass } = await withInbox($, on)
+  await pass(3000)
+  await pass(9000)
+  expect(w.submitted.map(s => s.text)).toEqual(['[session hive] From another session\n\nthe leak is in worker.py'])
+  expect(inboxCalls(w).length).toBe(1)
+})
+
+test('a message that could not be handed over is put back for the next prompt', async ($, on) => {
+  const { w, pass } = await withInbox($, on)
+  w.failSubmit = true
+  await pass(3000)
+  const back = inboxCalls(w).filter(c => c.argv.includes('--restore'))
+  expect(back.map(c => c.stdin)).toEqual(['[session hive] From another session\n\nthe leak is in worker.py'])
+})
+
+test('a headless run looks in no inbox', async ($, on) => {
+  const { w, pass } = await withInbox($, on, 'sdk-cli')
+  await pass(9000)
+  expect(inboxCalls(w)).toEqual([])
+})
+
 test('a VS Code session with no note left for it asks nothing', async ($, on) => {
   const w = world(on, () => ({ stdout: '' }))
   mock.env(on, { CLAUDE_CODE_ENTRYPOINT: 'claude-vscode', HOME: '/home/me' })

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.50.0 — 2026-12-11
+**The session hive reaches Codex sessions, both ways** (decision e1211-59; codex-panel plan step 3). The mod is 0.35.0.
+- **One registry.** `codex_sessions.py` gives Codex sessions the shape of Claude Code's registry records, read from the register `codex-shared` keeps, so `peers`, `close`, `who`, the log and the rest take one by name. One with no name goes by `codex-` and the end of its id. A session quiet for a day is left out of the list; a message still reaches it.
+- **Claude Code to Codex.** SendMessage to a Codex session's name goes through the send hook as a message to a sleeping session does, and `wake` hands it to `codex-shared --send`. Parked sessions and the ten-an-hour limit hold it back as before.
+- **Codex to Claude Code.** `codex/hive-tools` is a tool server with `peers`, `send`, `debrief`, `spawn`, `decide`, `note` and `log`, each one `hive.py` command run as the session that called (Codex stamps the caller on the call; the model can't). A message to a live session goes to `~/.claude/session-hive/inbox/`, which its hook looks at every 3 seconds and submits as the plugin's words, never the user's. The sender is told "delivered" only when it was taken. A session started before this has no such hook: it gets the message with its user's next prompt.
+- **Sub-sessions.** `spawn --on codex [--model] [--effort]` starts an errand or sit-down on Codex, read-only until the user's guards work there. A Codex session starts one on either side, and Codex asks the user each time. Successors stay on Claude Code.
+- **The tools are given to the shared server alone**, as start-up settings, not written in the login's `config.toml`: the runner's Codex reads that file too. A server started with other settings is replaced as an older one is, when nothing is connected and no session works.
+- `codex-shared`: `--new --name`, `--archive`.
+
 ## 0.49.1 — 2026-12-11
 **The Claude / Codex icon is a small badge on the session's dot** (Aaron, after trying 0.49.0; e1211-79, amends e1211-74).
 - The burst and the `>_` sit on the dot's top-right edge at 8px (they were 14px, before the name), so every name gets its 20px back. At that size the burst has six rays, not eight, both marks have a heavier stroke, and a halo in the panel's background keeps them clear of a filled, glowing or spinning dot.

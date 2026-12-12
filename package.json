@@ -2,7 +2,7 @@
   "name": "claude-sessions-panel",
   "displayName": "Claude Sessions",
   "description": "A bottom-panel tab listing your live Claude Code and Codex sessions: running, response ready (green), needs an answer (blue). Click to focus the session. Plus a Usage view: the current usage windows of every Claude Code and Codex login on the machine.",
-  "version": "0.49.1",
+  "version": "0.50.0",
   "publisher": "yznaig",
   "license": "MIT",
   "author": "yznaig",
@@ -278,7 +278,7 @@
   },
   "scripts": {
     "package": "vsce package --allow-missing-repository",
-    "test": "node --test test/panel.test.js && python3 codex/test_codex_shared.py"
+    "test": "node --test test/panel.test.js && python3 codex/test_codex_shared.py && python3 codex/test_hive_tools.py"
   },
   "devDependencies": {
     "@vscode/vsce": "^4.0.0"

@@ -88,6 +88,7 @@ class Shared(unittest.TestCase):
         self.m.start_register = lambda: None  # a user unit
         # Codex binaries that print a version, and say so when they are run as Codex
         self.m.PLACES = (self.dir.name + '/*/codex',)
+        self.settings(self.m.FEATURES)
         for v in ('0.177.0-alpha.2.1', '0.177.3'):
             os.mkdir(f'{self.dir.name}/{v}')
             with open(f'{self.dir.name}/{v}/codex', 'w') as f:
@@ -111,6 +112,10 @@ class Shared(unittest.TestCase):
         for n in (3, 200, 70000):
             self.assertEqual(c.call('x', {'t': 'é' * n}), {'echo': {'t': 'é' * n}})
 
+    def settings(self, now):
+        with open(self.m.STARTED_AS, 'w') as f:
+            json.dump(now, f)
+
     def launches(self, version, sessions=()):
         FakeServer(self.m.SOCK, version)
         calls = []
@@ -124,6 +129,14 @@ class Shared(unittest.TestCase):
 
     def test_an_older_server_is_replaced_when_no_session_works(self):
         self.assertEqual(self.launches('0.177.0', ['idle']), 1)
+
+    def test_a_server_started_with_other_settings_is_replaced_the_same_way(self):
+        self.settings(['-c', 'what it was before'])
+        self.assertEqual(self.launches('0.177.3', ['idle']), 1)
+
+    def test_a_server_started_with_other_settings_stays_while_a_session_works(self):
+        self.settings(['-c', 'what it was before'])
+        self.assertEqual(self.launches('0.177.3', ['active']), 0)
 
     def test_an_older_server_stays_while_a_session_works(self):
         self.assertEqual(self.launches('0.177.0', ['idle', 'active']), 0)
