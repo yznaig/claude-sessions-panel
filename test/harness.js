@@ -4,6 +4,8 @@
 // the panel shows (posted rows, the badge, sounds, the snapshot file), so they don't depend on how
 // the panel is built inside.
 'use strict';
+// The machine's own AWS profile wins over a job's (resumeEnv), so a test that checks the job's must not inherit one.
+delete process.env.AWS_PROFILE;
 const Module = require('module');
 const fs = require('fs');
 const os = require('os');
