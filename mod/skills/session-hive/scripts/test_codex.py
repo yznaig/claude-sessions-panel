@@ -10,6 +10,7 @@ CHILD = '01a267f3-ffff-7143-915a-aaaaaa000001'
 
 class Codex(unittest.TestCase):
     register, fake_claude = test_hive.Hive.register, test_hive.Hive.fake_claude
+    transcript = test_hive.Hive.transcript
     spawns, snapshot = test_hive.Hive.spawns, test_hive.Hive.snapshot
 
     def setUp(self):
@@ -80,6 +81,13 @@ class Codex(unittest.TestCase):
         self.assertNotIn('python3 -I', said)
         self.assertIn('python3 -I', self.run_hive('peers'))
 
+    def test_a_name_both_have_is_the_claude_code_sessions(self):
+        self.codex(CODEX, 'work-bb')
+        self.assertNotIn('asleep', json.loads(self.run_hive('addressed', '--to', 'work-bb', stdin='hi')))
+        self.assertEqual(json.loads(self.run_hive('wake', '--to', 'work-bb', stdin='hi'))['action'], 'none')
+        self.assertIn('**work-bb-043331**', self.run_hive('peers'), 'the Codex one can still be told apart')
+        self.assertEqual(self.from_claude('hi', to='work-bb-043331')['action'], 'woke')
+
     # --- Claude Code to Codex ---
 
     def test_a_message_to_codex_arrives_framed_as_another_sessions(self):
@@ -116,6 +124,45 @@ class Codex(unittest.TestCase):
         self.assertLess(text.index('first'), text.index('second'))
         self.assertLess(text.index('second'), text.index('third'))
 
+    def test_mail_longer_than_one_argument_still_arrives(self):
+        self.snapshot([{'id': CODEX, 'parked': True}])
+        for n in range(3):
+            self.from_claude(f'note {n} ' + 'x' * 60_000)
+        self.snapshot([])
+        self.assertEqual(self.from_claude('y' * 200_000 + ' the end')['action'], 'woke')
+        said = [c[2] for c in self.calls()]
+        self.assertEqual([n for s in said for n in range(3) if f'note {n} ' in s], [0, 1, 2])
+        self.assertIn('too long for Codex', said[-1])
+        self.assertNotIn('the end', said[-1])
+        self.from_claude('short')
+        self.assertNotIn('note', self.calls()[-1][2], 'nothing is left over')
+
+    def test_what_waits_stays_on_disk_until_codex_has_it(self):
+        self.snapshot([{'id': CODEX, 'parked': True}])
+        self.from_claude('first')
+        self.snapshot([])
+        box = os.path.join(self.home, '.claude', 'session-hive', 'held', CODEX + '.ndjson')
+        with open(self.tool, 'w') as f:   # what is on disk while it is being sent
+            f.write(f'#!/bin/sh\ncp {box} {self.home}/during\n')
+        self.assertEqual(self.from_claude('second')['action'], 'woke')
+        with open(self.home + '/during') as f:
+            self.assertIn('first', f.read())
+        self.assertFalse(os.path.exists(box))
+
+    def test_no_note_is_lost_to_a_file_being_taken(self):
+        sys.path.insert(0, os.path.dirname(test_hive.HIVE))
+        import hive
+        box, took = os.path.join(self.home, 'inbox', 'x.ndjson'), []
+        was, hive.HIVE, hive.INBOX = (hive.HIVE, hive.INBOX), self.home, os.path.dirname(box)
+        self.addCleanup(lambda: (setattr(hive, 'HIVE', was[0]), setattr(hive, 'INBOX', was[1])))
+        writer = threading.Thread(target=lambda: [hive.append(box, {'at': 1.0, 'n': n}) for n in range(1500)])
+        writer.start()
+        while writer.is_alive():
+            took += hive.take_file(box)
+        writer.join()
+        took += hive.take_file(box)
+        self.assertEqual([n['n'] for n in took], list(range(1500)))
+
     def test_two_sessions_cannot_loop(self):
         for _ in range(10):
             self.assertEqual(self.from_claude('again')['action'], 'woke')
@@ -147,6 +194,25 @@ class Codex(unittest.TestCase):
         self.assertIn('Kept for work-aa', p.stdout)
         self.assertIn('The leak is in worker.py', self.run_hive('held', '--take'))
         self.assertEqual(self.run_hive('held', '--take'), '', 'once')
+
+    def test_a_message_left_for_a_session_goes_with_it_when_it_is_woken(self):
+        self.run_hive('spawn', '--kind', 'errand', '--name', 'napper', stdin='Wait.')
+        sid = 'abcd1234-aaaa-bbbb'
+        rec = self.register(os.getppid(), sid, 'napper', self.home)
+        self.assertIn('Kept for napper', self.from_codex('the first note', to='napper').stdout)
+        os.remove(os.path.join(self.sessions, f"{rec['pid']}.json"))   # Claude Code retires it at its prompt
+        job = os.path.join(self.home, '.claude', 'jobs', sid[:8])
+        os.makedirs(job)
+        self.transcript(sid, self.home, [{'type': 'user', 'message': {'content': 'hi'}, 'timestamp': '2026-12-11T10:00:00Z'}])
+        with open(os.path.join(job, 'state.json'), 'w') as f:
+            json.dump({'state': 'done', 'name': 'napper', 'sessionId': sid, 'cwd': self.home, 'backend': 'daemon',
+                       'updatedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                       'createdAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                       'linkScanPath': os.path.join(self.home, '.claude', 'projects', '-work-repo', sid + '.jsonl')}, f)
+        p = self.from_codex('the second note', to='napper')
+        woke = self.spawns()[-1]['argv'][-1]
+        self.assertIn('the first note', woke, p.stdout + p.stderr)
+        self.assertIn('the second note', woke)
 
     def test_a_message_its_hook_could_not_hand_over_waits_for_the_next_prompt(self):
         self.run_hive('inbox', '--restore', stdin='framed words')

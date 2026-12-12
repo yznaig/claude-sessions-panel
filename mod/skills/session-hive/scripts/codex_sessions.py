@@ -82,8 +82,8 @@ def _run(args, timeout):
     return p.stdout.strip(), None
 
 
-def send(session_id, text):
-    return _run(['--send', session_id, text], 90)[1]
+def send(session_id, text, seconds=45):
+    return _run(['--send', session_id, text], seconds)[1]
 
 
 def start(cwd, name, prompt, model=None, effort=None):

@@ -6,8 +6,8 @@ import { expect, mock, test } from 'claude-code/testing'
 type Call = { argv: readonly string[]; stdin: string }
 
 function world(on: any, answer: (argv: readonly string[]) => { exitCode?: number; stdout?: string }) {
-  const w = { calls: [] as Call[], received: [] as string[], submitted: [] as { text: string; context?: readonly string[] }[], failSubmit: false, tokens: 50000, usage: 20, edits: [] as string[], stamps: [] as any[], stampsAtSubmit: [] as number[], sends: 0, undelivered: '', sentAs: [] as { to: string; text: string }[] }
-  on('session.id', () => ({ value: 's1' }))
+  const w = { calls: [] as Call[], received: [] as string[], submitted: [] as { text: string; context?: readonly string[] }[], failSubmit: false, tokens: 50000, usage: 20, id: 's1', drop: '', edits: [] as string[], stamps: [] as any[], stampsAtSubmit: [] as number[], sends: 0, undelivered: '', sentAs: [] as { to: string; text: string }[] }
+  on('session.id', () => ({ value: w.id }))
   on('session.cwd', () => ({ value: '/work/repo' }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: w.tokens, window: 1000000 }, rateLimits: [{ kind: 'five_hour', percentUsed: w.usage }, { kind: 'seven_day', percentUsed: 88 }] } }))
   on('tool.call', (_: unknown, e: { tool: string }) => { w.edits.push(e.tool); return { result: 'ok' } })
@@ -17,7 +17,7 @@ function world(on: any, answer: (argv: readonly string[]) => { exitCode?: number
     return { value: { exitCode: a.exitCode ?? 0, stdout: a.stdout ?? '', stderr: '' } }
   })
   on('session.receive', (_: unknown, e: { text: string }) => { w.received.push(e.text); return { text: e.text } })
-  on('prompt.submit', (_: unknown, e: { text: string; context?: readonly string[] }) => { if (w.failSubmit) throw new Error('refused'); w.stampsAtSubmit.push(w.stamps.length); w.submitted.push({ text: e.text, context: e.context }); return { text: e.text, context: e.context } })
+  on('prompt.submit', (_: unknown, e: { text: string; context?: readonly string[] }) => { if (w.failSubmit) throw new Error('refused'); if (w.drop) return { drop: w.drop }; w.stampsAtSubmit.push(w.stamps.length); w.submitted.push({ text: e.text, context: e.context }); return { text: e.text, context: e.context } })
   on('prompt.context', (_: unknown, e: { blocks: readonly unknown[] }) => ({ blocks: e.blocks }))
   on('session.send', (_: unknown, e: { to: string; text: string }) => { w.sentAs.push({ to: e.to, text: e.text }); return w.undelivered ? { isDelivered: false, reason: w.undelivered } : (w.sends++, { isDelivered: true }) })
   on('ui.log', () => ({ value: undefined }))
@@ -330,7 +330,7 @@ test('a session brought into VS Code mid-watch is told what was cut off, as the 
 
 // A session with a message from Codex in its inbox; `box` empties when hive.py takes it.
 async function withInbox($: any, on: any, entrypoint = 'claude-vscode') {
-  const box = { full: true }
+  const box = { full: true, of: 's1' }
   const w = world(on, argv => {
     if (sub(argv) !== 'inbox' || argv.includes('--restore')) return { stdout: '' }
     box.full = false
@@ -340,7 +340,7 @@ async function withInbox($: any, on: any, entrypoint = 'claude-vscode') {
   mock.env(on, { CLAUDE_CODE_ENTRYPOINT: entrypoint, HOME: '/home/me' })
   on('session.surfaces', () => ({ value: [] }))
   on('session.turns', () => ({ value: 12 }))
-  on('fs.exists', (_: unknown, e: { path: string }) => ({ value: box.full && e.path === '/home/me/.claude/session-hive/inbox/s1.ndjson' }))
+  on('fs.exists', (_: unknown, e: { path: string }) => ({ value: box.full && e.path === `/home/me/.claude/session-hive/inbox/${box.of}.ndjson` }))
   on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/work/repo', surface: null, isInteractive: false })
   return { w, box, pass: async (ms: number) => { await clock.advance(ms); await clock.settle() } }
@@ -361,6 +361,23 @@ test('a message that could not be handed over is put back for the next prompt', 
   await pass(3000)
   const back = inboxCalls(w).filter(c => c.argv.includes('--restore'))
   expect(back.map(c => c.stdin)).toEqual(['[session hive] From another session\n\nthe leak is in worker.py'])
+})
+
+test('a message a hook or a standing Stop dropped is put back too', async ($, on) => {
+  const { w, pass } = await withInbox($, on)
+  w.drop = 'a Stop stands'
+  await pass(3000)
+  expect(inboxCalls(w).filter(c => c.argv.includes('--restore')).length).toBe(1)
+})
+
+test('after /clear the inbox looked in is the new conversation\'s', async ($, on) => {
+  const { w, box, pass } = await withInbox($, on)
+  box.of = 's2'
+  await pass(3000)
+  expect(inboxCalls(w)).toEqual([])
+  w.id = 's2'
+  await pass(3000)
+  expect(w.submitted.length).toBe(1)
 })
 
 test('a headless run looks in no inbox', async ($, on) => {

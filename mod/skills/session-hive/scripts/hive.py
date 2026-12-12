@@ -82,7 +82,7 @@ Codex sessions are in the same registry (codex_sessions.py), so every command ta
 This session is found by walking up the process tree to a registered Claude Code process,
 so --self is only needed from outside a session.
 """
-import argparse, copy, glob, json, os, re, sys, time
+import argparse, contextlib, copy, glob, json, os, re, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'read-sessions', 'scripts'))
@@ -95,6 +95,7 @@ HIVE = os.path.join(HOME, '.claude', 'session-hive')
 LOG = os.path.join(HIVE, 'log.ndjson')
 HELD = os.path.join(HIVE, 'held')
 INBOX = os.path.join(HIVE, 'inbox')   # <session id>.ndjson: what a Codex session sent a live Claude Code one
+CODEX_SECONDS = 45   # for codex-shared to take a message: the send hook gives hive.py 60
 INBOX_SECONDS = float(os.environ.get('HIVE_INBOX_SECONDS', 12))   # for its hook to take it (it looks every 3)
 SNAPSHOTS = os.path.join(HOME, '.claude', 'sessions-panel')
 
@@ -315,7 +316,7 @@ def on_codex(r):
 
 def registry():
     """Every session that can take a message now: pid -> a live Claude Code process's registry entry, session id ->
-    a Codex session's."""
+    a Codex session's. No Codex session goes by a name another one here has."""
     out = {}
     for f in glob.glob(os.path.join(HOME, '.claude*', 'sessions', '*.json')):
         try:
@@ -328,7 +329,13 @@ def registry():
         if started is None or (r.get('procStart') and str(r['procStart']) != started):
             continue
         out[pid] = r
-    return {**out, **{r['sessionId']: r for r in codex.records(proc_start)}}
+    taken = {r.get('name') for r in out.values()}
+    for r in codex.records(proc_start):
+        if r['name'] in taken:   # a name is an address: the Claude Code session keeps it
+            r['name'] += '-' + r['sessionId'][-6:]
+        taken.add(r['name'])
+        out[r['sessionId']] = r
+    return out
 
 
 def find_self(reg, given=None):
@@ -1019,6 +1026,8 @@ def wake(a, text):
         reason = f"its folder is gone ({st.get('cwd')})"
     flagged = unrecorded_approval(text)
     held_path = os.path.join(HELD, sid + '.ndjson')
+    for n in take_file(os.path.join(INBOX, sid + '.ndjson')):   # left for it while it was live, and not taken
+        append(held_path, {**n, 'reason': 'it was not picked up when it came'})
     outcome, said = None, None
     if not reason:
         held = read_lines(held_path)
@@ -1071,10 +1080,21 @@ def hold_for_successor(named, chain, sender, text, reg):
 
 # ---------- the log and held notes ----------
 
+@contextlib.contextmanager
+def mail_lock():
+    """Held while a waiting-messages file (HELD, INBOX) is added to or taken, so no note lands in one just taken."""
+    import fcntl
+    os.makedirs(HIVE, exist_ok=True)
+    with open(os.path.join(HIVE, 'mail.lock'), 'w') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
 def append(path, rec):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, 'a') as f:
-        f.write(json.dumps(rec) + '\n')
+    with mail_lock() if os.path.dirname(path) in (HELD, INBOX) else contextlib.nullcontext():
+        with open(path, 'a') as f:
+            f.write(json.dumps(rec) + '\n')
 
 
 def read_from(path, offset=0):
@@ -1148,30 +1168,56 @@ def keep_for(sid, sender, text, reason):
                                                  **({'unrecorded': True} if unrecorded_approval(text) else {})})
 
 
-def take_file(path):
-    """The records of a waiting-messages file, taken: a writer after this starts a new file."""
-    mine = f'{path}.{os.getpid()}'
-    try:
-        os.rename(path, mine)
-    except OSError:
-        return []
-    notes = read_lines(mine)
-    os.remove(mine)
+def take_file(path, sent=None):
+    """The records of a waiting-messages file, taken: it is gone, and a writer after this starts a new one. With
+    `sent`, only those records go; what came since stays."""
+    with mail_lock():
+        notes = read_lines(path)
+        left = [n for n in notes if n not in sent] if sent is not None else []
+        try:
+            if left:
+                with open(path + '.tmp', 'w') as f:
+                    f.writelines(json.dumps(n) + '\n' for n in left)
+                os.replace(path + '.tmp', path)
+            else:
+                os.remove(path)
+        except FileNotFoundError:
+            pass
     return notes
+
+
+def batches(notes, most=90_000):
+    """Waiting notes framed and put together, oldest first, each batch under what one command-line argument holds
+    (128 KB). A longer message is cut, and says so: [(the notes in it, the text)]."""
+    out = []
+    for n in notes:
+        text = n.get('text') or ''
+        if len(text.encode()) > most:
+            text = (text.encode()[:most].decode(errors='ignore')
+                    + '\n\n[session hive: cut here, the message is too long for Codex; ask the sender for a file]')
+        said = framed(n.get('from') or '?', text)
+        if out and len(out[-1][1].encode()) + len(said.encode()) < most:
+            out[-1] = (out[-1][0] + [n], out[-1][1] + '\n\n' + said)
+        else:
+            out.append(([n], said))
+    return out
 
 
 def to_codex(rec, sender, text):
     """Hands a message to a Codex session, which starts a turn on it or queues it behind the running one, with any
     that waited. `wake`'s answer: {"action": "woke"} or {"action": "hold", "reason"}."""
     sid, name = rec['sessionId'], rec['name']
-    reason, waited = why_held(sid, name, sender, text, rec['status'] != 'idle'), []
+    reason = why_held(sid, name, sender, text, rec['status'] != 'idle')
     if not reason:
-        waited = take_file(os.path.join(HELD, sid + '.ndjson'))
-        reason = codex.send(sid, '\n\n'.join(framed(n.get('from') or '?', n.get('text') or '')
-                                             for n in waited + [{'from': sender, 'text': text}]))
+        box, this = os.path.join(HELD, sid + '.ndjson'), {'from': sender, 'text': text}
+        until = time.time() + CODEX_SECONDS
+        for notes, said in batches(read_lines(box) + [this]):
+            left = until - time.time()
+            reason = codex.send(sid, said, left) if left > 1 else 'more was waiting for it than could be sent in time'
+            if reason:
+                break
+            take_file(box, sent=notes)
     if reason:
-        for n in waited:
-            append(os.path.join(HELD, sid + '.ndjson'), n)
         keep_for(sid, sender, text, reason)
         log_in(sender, name, text, held=reason)
         return {'action': 'hold', 'reason': f'{name} (Codex) did not get it: {reason}. It goes with the next message '
@@ -1265,7 +1311,10 @@ def cmd_held(a):
         n['reason'] = 'it was not picked up when it came'
         if a.take:
             log_in(n.get('from'), me.get('name', my_id), n.get('text') or '')
-    notes = read_lines(path) + missed
+    with mail_lock():
+        notes = read_lines(path) + missed
+        if a.take and os.path.exists(path):
+            os.replace(path, path + f'.read-{int(time.time())}')
     if not notes:
         return 0
     from datetime import datetime
@@ -1278,11 +1327,6 @@ def cmd_held(a):
         fwd = f", held for {n['forwardedFrom']}" if n.get('forwardedFrom') else ''
         out.append(f"\n--- from {n.get('from')} at {stamp} (waited: {n.get('reason')}{fwd}) ---\n{flag}{n.get('text', '').strip()}")
     print('\n'.join(out))
-    if a.take:
-        try:
-            os.replace(path, path + f'.read-{int(time.time())}')
-        except FileNotFoundError:   # every note was an inbox one
-            pass
     return 0
 
 

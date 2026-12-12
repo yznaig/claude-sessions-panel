@@ -176,18 +176,21 @@ async function tellWhatWasCutOff($: EngineInterface): Promise<void> {
 const INBOX_EVERY_MS = 3000
 
 async function watchInbox($: EngineInterface): Promise<void> {
-  const box = `${await $.env.get('HOME')}/.claude/session-hive/inbox/${await $.session.id()}.ndjson`
+  const dir = `${await $.env.get('HOME')}/.claude/session-hive/inbox`
   let taking = false
   $.clock.every(INBOX_EVERY_MS, () => {
     if (taking) return
     taking = true
     void (async () => {
-      if (!(await $.fs.exists(box))) return
+      // The id is asked for each time: /clear gives this process a new one.
+      if (!(await $.fs.exists(`${dir}/${await $.session.id()}.ndjson`))) return
       const text = (await hive($, ['inbox'])).trim()
       if (!text) return
-      // Not waited for: it resolves when the turn takes it. Refused, it waits for the user's next prompt.
+      // Not waited for: it resolves when the turn takes it. Dropped (a hook's block, a Stop that stands) or failed,
+      // it waits for the user's next prompt.
       void $.prompt.submit({ text, wait: false })
-        .catch(() => hive($, ['inbox', '--restore'], text))
+        .then(r => r.drop !== undefined, () => true)
+        .then(lost => lost && hive($, ['inbox', '--restore'], text))
         .catch(err => $.ui.log(`session hive: a message was lost (${err})`, { to: 'debug' }))
     })()
       .catch(err => $.ui.log(`session hive: inbox not read (${err})`, { to: 'debug' }))
