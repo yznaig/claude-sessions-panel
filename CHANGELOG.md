@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.49.1 — 2026-12-11
+**The Claude / Codex icon is a small badge on the session's dot** (Aaron, after trying 0.49.0; e1211-79, amends e1211-74).
+- The burst and the `>_` sit on the dot's top-right edge at 8px (they were 14px, before the name), so every name gets its 20px back. At that size the burst has six rays, not eight, both marks have a heavier stroke, and a halo in the panel's background keeps them clear of a filled, glowing or spinning dot.
+- The yellow dot of a row with a note moved to the top-left edge.
+
 ## 0.49.0 — 2026-12-11
 **Every row says whose session it is, with a small icon before the name** (Aaron's pick, "Icon lane", e1211-74; branch `prototype/codex-mark`, 3878ae1).
 - Claude's burst in Claude orange (`#d97757`, `#c15f3c` on a light theme), Codex's `>_` prompt in the text color. It replaces the boxed **codex** tag, and stays at every width, where the tag stepped aside under 480px. Crew and Removed rows have it too; search results don't (they are all Claude's).

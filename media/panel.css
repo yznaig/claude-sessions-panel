@@ -34,9 +34,19 @@ body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size
 .row.open .dotcell .dot.closed, .row.open .dotcell .dot.asleep, .row.open .dotcell .dot.offline, .row.open .dotcell .dot.paused { width: 12px; height: 12px; border-width: 2px; }
 .row.open .dotcell .dot.watching { width: 20px; height: 15px; }
 .row.open .dotcell .dot.watching i { width: 4px; height: 4px; }
-/* a closed row with a note: a tiny yellow dot on the top-right edge of its dot */
+/* a closed row with a note: a tiny yellow dot on the top-left edge of its dot (e1211-79) */
 .dotwrap { position: relative; display: inline-flex; align-items: center; justify-content: center; }
-.dotwrap .notemark { position: absolute; top: -3px; right: -4px; width: 5px; height: 5px; border-radius: 50%; background: var(--vscode-charts-yellow, #d7ba7d); box-shadow: 0 0 0 1px var(--vscode-panel-background, var(--vscode-editor-background, #1e1e1e)); pointer-events: none; }
+.dotwrap .notemark { position: absolute; top: -3px; left: -4px; width: 5px; height: 5px; border-radius: 50%; background: var(--vscode-charts-yellow, #d7ba7d); box-shadow: 0 0 0 1px var(--vscode-panel-background, var(--vscode-editor-background, #1e1e1e)); pointer-events: none; }
+/* Whose session it is, a small badge on the top-right edge of every row's dot (e1211-79): Claude's
+   burst in Claude orange, a step deeper on a light theme; Codex's prompt in the text color. The halo
+   is the panel's background, so the mark stays clear of a filled, glowing or spinning dot. */
+.dotwrap .app { position: absolute; top: -4px; right: -5px; width: 8px; height: 8px; overflow: visible; fill: none; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+.dotwrap .app .mark { stroke: currentColor; stroke-width: 2.6; }
+.dotwrap .app .halo { stroke: var(--vscode-panel-background, var(--vscode-editor-background, #1e1e1e)); stroke-width: 6.6; }
+.dotwrap .app.claude { color: #d97757; }
+.vscode-light .dotwrap .app.claude, .vscode-high-contrast-light .dotwrap .app.claude { color: #c15f3c; }
+/* three dots fill the mark's whole width, so the badge sits above the last one */
+.row:not(.open) .dot.watching ~ .app { top: -6px; }
 /* hover ring only on a dot that opens something */
 .dotcell.folds:hover .dot { outline: 1px solid color-mix(in srgb, var(--vscode-foreground, #ccc) 30%, transparent); outline-offset: 2px; }
 .dotcell.folds:hover .dot.watching { outline: none; }
@@ -216,11 +226,6 @@ h4 { margin: 10px 0 4px; font-weight: 600; color: var(--vscode-descriptionForegr
 .row.crewrow { font-size: 0.94em; }
 .row.crewrow:not(.waiting):not(.closable) { opacity: 0.82; }
 .row.crewrow:hover { opacity: 1; }
-/* Whose session it is, a small icon before every name so the names line up (Icon lane, e1211-74):
-   Claude's burst in Claude orange, a step deeper on a light theme; Codex's prompt in the text color. */
 .row .name { display: flex; align-items: center; min-width: 0; }
-.name .app { flex: none; width: 14px; height: 14px; margin-right: 6px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
-.name .app.claude { color: #d97757; }
-.vscode-light .name .app.claude, .vscode-high-contrast-light .name .app.claude { color: #c15f3c; }
 .row .name .ntext { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .name .tag { flex: none;  font-size: 0.75em; letter-spacing: .05em; text-transform: uppercase; color: var(--vscode-descriptionForeground); border: 1px solid var(--vscode-panel-border); border-radius: 3px; padding: 0 4px; margin-left: 6px; font-weight: 400; vertical-align: 1px; }

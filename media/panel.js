@@ -234,13 +234,18 @@
     return chip;
   }
 
-  // Whose session a row is: Claude's burst or Codex's prompt, before the name (Icon lane, e1211-74).
-  const APPS = { claude: ['Claude', 'M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4'], codex: ['Codex', 'M3 4.2 6.6 8 3 11.8M8.4 12h4.8'] };
-  function appIcon(app) {
-    const ns = 'http://www.w3.org/2000/svg', s = document.createElementNS(ns, 'svg'), p = document.createElementNS(ns, 'path');
+  // Whose session a row is: Claude's burst or Codex's prompt, a small badge on the dot (e1211-79). Each
+  // is drawn twice, first as a wider stroke in the panel's background, so it reads over any dot.
+  const APPS = { claude: ['Claude', 'M8 1.6v12.8M2.5 4.8l11 6.4M13.5 4.8l-11 6.4'], codex: ['Codex', 'M2 2.8 7.2 8 2 13.2M9.4 13.2h5'] };
+  function appBadge(app) {
+    const ns = 'http://www.w3.org/2000/svg', s = document.createElementNS(ns, 'svg');
     for (const [k, v] of Object.entries({ viewBox: '0 0 16 16', class: 'app ' + app, role: 'img', 'aria-label': APPS[app][0] })) s.setAttribute(k, v);
-    p.setAttribute('d', APPS[app][1]);
-    s.appendChild(p);
+    for (const cls of ['halo', 'mark']) {
+      const p = document.createElementNS(ns, 'path');
+      p.setAttribute('class', cls);
+      p.setAttribute('d', APPS[app][1]);
+      s.appendChild(p);
+    }
     return s;
   }
 
@@ -269,11 +274,12 @@
     const cell = el('span', 'dotcell' + (hasLines ? ' folds' : ''));
     cell.title = (hasLines ? (isOpen ? 'Click to hide what it was asked and where it stands' : 'Click to show what it was asked and where it stands') + (r.note ? ', and your note' : '') : 'No recap yet') +
       '\nRight-click for a color' + (r.autoColor && !r.manualColor ? ' (this one is automatic, from its name or role)' : '');
-    // A closed row with a note: a tiny yellow dot on the edge of its dot (beside it, so it doesn't
-    // spin or pulse with it).
+    // On the dot's edges, beside it so they don't spin or pulse with it: whose session it is, top
+    // right, and on a closed row with a note a tiny yellow dot, top left.
     const wrap = el('span', 'dotwrap');
     wrap.appendChild(dot(kind, r.color, r.status === 'watching' && PIPPED.has(kind)));
     if (r.note && !isOpen) wrap.appendChild(el('b', 'notemark'));
+    wrap.appendChild(appBadge(r.codex ? 'codex' : 'claude'));
     cell.appendChild(wrap);
     cell.addEventListener('click', ev => { ev.preventDefault(); ev.stopPropagation(); closeMenu(); toggleOpen(r.id); });
     cell.addEventListener('contextmenu', ev => { ev.preventDefault(); ev.stopPropagation(); colorMenu(r, ev.clientX, ev.clientY); });
@@ -281,8 +287,8 @@
     const nm = el('span', 'name', crewRow ? r.short || r.name : r.name);
     if (r.codex) d.title = 'A Codex session\n' + d.title + (r.cutOff ? '\nIts last turn stopped before it finished. Open it and ask it to carry on.' : '');
     if (crewRow && nm.textContent !== r.name) d.title = r.name + '\n' + d.title;
-    // The icon and the tag stay in sight when a long name is cut short.
-    nm.replaceChildren(appIcon(r.codex ? 'codex' : 'claude'), el('span', 'ntext', nm.textContent), ...(lifted ? [el('span', 'tag', 'crew')] : []));
+    // The tag stays in sight when a long name is cut short.
+    nm.replaceChildren(el('span', 'ntext', nm.textContent), ...(lifted ? [el('span', 'tag', 'crew')] : []));
     d.appendChild(nm);
     const repo = el('span', 'repo', clip(r.repo, REPO_LABEL_MAX));
     if (r.repo.length > REPO_LABEL_MAX) repo.title = r.repo + '\n' + d.title;
