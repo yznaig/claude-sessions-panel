@@ -478,7 +478,7 @@ class SessionList {
   entryOf(r, now) {
     const since = r.statusUpdatedAt || r.updatedAt || r.startedAt || now;
     // handle: the registry's name for it (myapp-17), which other sessions use to message it.
-    return { id: r.sessionId, cwd: r.cwd || '', name: this.transcripts.displayName(r), handle: r.name || '', since, startedAt: r.startedAt || since };
+    return { id: r.sessionId, cwd: r.cwd || '', name: this.transcripts.displayName(r), handle: r.name || '', since, startedAt: r.startedAt || since, ...(r.codex ? { codex: true } : {}) };
   }
   closedAt(id, cwd) { return this.transcripts.readTranscript({ sessionId: id, cwd }).closed; }
 
@@ -670,7 +670,7 @@ class SessionList {
     for (const [id, e] of this.saved.listed) add(id, e);
     for (const [id, f] of this.folders.filed) add(id, f.entry);
     for (const id of this.removed.at.keys()) add(id, this.saved.known.get(id));
-    const live = regs.map(r => ({ r, names: new Set([r.name, this.transcripts.displayName(r)].filter(Boolean)) }));
+    const live = regs.filter(r => !r.codex).map(r => ({ r, names: new Set([r.name, this.transcripts.displayName(r)].filter(Boolean)) }));
     const found = [];
     for (const [id, e] of offline) {
       const names = [e.handle, e.name].filter(Boolean);
@@ -806,7 +806,7 @@ class SessionList {
 
   stopRisk(id) {
     const r = this.reg(id);
-    if (!r || !this.stoppable(r)) return null;
+    if (!r || !(this.stoppable(r) || r.codex)) return null;
     if ((r.status || 'idle') === 'busy') return 'working';
     if (r.status === 'waiting' || this.attention.get(id) === 'waiting') return 'waiting';
     if (r.status === 'watching') return 'watching';
@@ -930,7 +930,7 @@ class SessionList {
     if (relayedTo) attention = 'relayed';
     attention = (a && this.marked(attention, 'asleep', mark)) || attention;
     return {
-      id: e.id, pid: null, name: this.transcripts.displayName({ sessionId: e.id, cwd: e.cwd, name: e.name }), cwd: e.cwd,
+      id: e.id, pid: null, codex: !!e.codex, name: this.transcripts.displayName({ sessionId: e.id, cwd: e.cwd, name: e.name }), cwd: e.cwd,
       repo: path.basename(e.cwd) || '?', status: a ? 'asleep' : 'offline', attention, dismissed, handle: e.handle || '',
       waitingFor: '', since: e.since, startedAt: e.startedAt || e.since, closed: false, folder: this.folders.of(e.id),
       keep: kept.has(e.id), stopping: false, canStop: !!a, parked: parked.has(e.id),
@@ -1016,7 +1016,7 @@ class SessionList {
       if (dismissed && this.removed.expired(id, now, clearMs)) continue;
       const t = this.transcripts.readTranscript(r);
       rows.push({
-        id, pid: r.pid, name: this.transcripts.displayName(r), cwd: r.cwd || '',
+        id, pid: r.pid, codex: !!r.codex, name: this.transcripts.displayName(r), cwd: r.cwd || '',
         repo: path.basename(r.cwd || '') || '?', status, attention, dismissed, handle: r.name || '',
         waitingFor: r.waitingFor || '', endedAsking: r.endedAsking || '', since, startedAt: r.startedAt || since,
         closed: status === 'idle' && t.closed, folder: this.folders.of(id),

@@ -6,13 +6,22 @@ sessions live and any of them can type in one.
                                  `app-server` becomes a bridge to the shared one; anything else runs Codex as is
   codex-shared --new [--cwd D] [--model M] [--effort E] [--sandbox S] "<prompt>"   start a session, print its id
   codex-shared --send ID "<text>"     a message to it: queued while it works, a turn at once while it is idle
+  codex-shared --stop ID              interrupt the turn it is on; the session stays
   codex-shared --status               the server's version and the sessions it holds, as JSON
+  codex-shared --register             keep the register below (started with the server, as a user unit)
 
 The server is the transient user unit codex-shared, on the login in CODEX_HOME_DIR and the newest Codex found
 (the VS Code extension's, or one unpacked in ~/.local/share/codex/<version>). Whoever needs it starts it. A server
 older than the newest Codex is replaced when nothing is connected to it and no session is working. When it can't
-start, VS Code gets its own private server on the same login, as before this existed."""
+start, VS Code gets its own private server on the same login, as before this existed.
+
+The register is ~/.claude/codex-sessions/<id>.json, one file per session, what ~/.claude/sessions is for Claude
+Code's: the panel and the hive read it and never ask the server (whose full list takes seconds: the runner's
+thousands of sessions are on the same login). Its one writer hears every session's status from the server. A
+session opened only to read leaves it when it is closed; one that did a turn stays until it is archived, deleted,
+or quiet for KEEP_DAYS. Subagents and throwaway sessions are never in it."""
 import base64
+import collections
 import fcntl
 import glob
 import json
@@ -31,6 +40,10 @@ RUN = os.environ.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')  # sy
 UNIT = os.environ.get('CODEX_SHARED_UNIT') or 'codex-shared'
 SOCK = f'{RUN}/{UNIT}.sock'
 LOCK = f'{RUN}/{UNIT}.lock'
+REGISTER = os.environ.get('CODEX_SHARED_REGISTER') or HOME + '/.claude/codex-sessions'
+REGISTER_LOCK = f'{RUN}/{UNIT}-register.lock'  # held by the register's one writer while it runs
+KEEP_DAYS = 30
+GONE_S = 60  # the register's writer ends when the server has been away this long
 PLACES = (HOME + '/.vscode-server/extensions/openai.chatgpt-*/bin/linux-x86_64/codex',
           HOME + '/.local/share/codex/[0-9]*/bin/codex')
 # What the VS Code extension passes to its private server.
@@ -124,6 +137,7 @@ class Client:
         self.w = Wire(timeout=timeout)
         self.n = 0
         self.inbox = self.w.messages()
+        self.events = collections.deque(maxlen=1000)  # what arrived while a call waited for its answer
         self.info = self.call('initialize', {'clientInfo': {'name': name, 'title': name, 'version': '1'},
                                              'capabilities': {'experimentalApi': True}})
         self.w.send(b'{"method":"initialized"}')
@@ -138,9 +152,21 @@ class Client:
                     if 'error' in d:
                         raise Down(f"{method}: {d['error'].get('message')}")
                     return d['result']
+                self.events.append(d)
         except OSError as e:
             raise Down(f'{method}: {e}') from None
         raise Down(f'{method}: the server closed')
+
+    def heard(self):
+        """Each message the server sends on its own, in order; ends when the server closes."""
+        self.w.s.settimeout(None)
+        while True:
+            while self.events:
+                yield self.events.popleft()
+            raw = next(self.inbox, None)
+            if raw is None:
+                return
+            yield json.loads(raw)
 
     def sessions(self):
         ids = self.call('thread/loaded/list', {})['data']
@@ -203,7 +229,153 @@ def ensure():
         if stale:
             launch()
     fcntl.flock(lock, fcntl.LOCK_SH)
+    start_register()
     return lock
+
+
+def start_register():
+    """The register's writer runs whenever the server is in use: whoever needs the server starts it too."""
+    with open(REGISTER_LOCK, 'a') as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return  # running
+    env = {k: os.environ[k] for k in ('CODEX_SHARED_HOME', 'CODEX_SHARED_UNIT', 'CODEX_SHARED_REGISTER',
+                                      'XDG_RUNTIME_DIR') if os.environ.get(k)}
+    subprocess.run(['systemd-run', '--user', '--quiet', '--collect', f'--unit={UNIT}-register',
+                    '--description=Register of Codex sessions for the sessions panel and the hive',
+                    '-p', 'Restart=on-failure', *[f'--setenv={k}={v}' for k, v in env.items()],
+                    sys.executable, '-I', os.path.realpath(__file__), '--register'], capture_output=True)
+
+
+class Register:
+    """One JSON file per session, rewritten when something about it changes."""
+
+    def __init__(self):
+        os.makedirs(REGISTER, exist_ok=True)
+        with open('/proc/self/stat') as f:
+            start = f.read().rpartition(')')[2].split()[19]
+        # a reader takes a session as running only while this process is there to say otherwise
+        self.writer = {'pid': os.getpid(), 'procStart': start, 'tool': os.path.realpath(__file__)}
+        self.recs, self.skip = {}, set()
+        for p in glob.glob(REGISTER + '/*.json'):
+            try:
+                with open(p) as f:
+                    rec = json.load(f)
+                self.recs[rec['sessionId']] = rec
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
+    def put(self, tid, **new):
+        old = self.recs.get(tid, {})
+        rec = {**old, **new, **self.writer, 'sessionId': tid}
+        if rec == old:
+            return
+        self.recs[tid] = rec
+        path = f'{REGISTER}/{tid}.json'
+        with open(path + '.tmp', 'w') as f:
+            json.dump(rec, f)
+        os.replace(path + '.tmp', path)
+
+    def drop(self, tid):
+        if self.recs.pop(tid, None):
+            os.unlink(f'{REGISTER}/{tid}.json')
+
+    def see(self, thread):
+        """Who it is, from the server's own record. Its status comes with `status`."""
+        tid = thread['id']
+        source = thread.get('source')
+        if thread.get('ephemeral') or thread.get('parentThreadId') or isinstance(source, dict) and 'subAgent' in source:
+            self.skip.add(tid)
+            return
+        name = ' '.join((thread.get('name') or thread.get('preview') or '').split())[:80]
+        self.put(tid, cwd=thread.get('cwd') or '', name=name or self.recs.get(tid, {}).get('name', ''),
+                 named=bool(thread.get('name')), path=thread.get('path'), startedAt=thread['createdAt'] * 1000)
+
+    def status(self, tid, status):
+        if tid not in self.recs:
+            return
+        kind, flags = status['type'], status.get('activeFlags') or []
+        if kind == 'notLoaded':
+            return self.unload(tid)
+        asks = 'your permission' if 'waitingOnApproval' in flags else 'your answer' if 'waitingOnUserInput' in flags else ''
+        now = 'waiting' if asks else 'busy' if kind == 'active' else 'idle'
+        rec = self.recs[tid]
+        at = rec['statusUpdatedAt'] if rec.get('status') == now else int(time.time() * 1000)
+        self.put(tid, status=now, waitingFor=asks, statusUpdatedAt=at, loaded=True, ran=rec.get('ran') or now != 'idle')
+
+    def unload(self, tid):
+        rec = self.recs.get(tid)
+        if not rec:
+            return
+        if not rec.get('ran'):
+            return self.drop(tid)
+        at = rec['statusUpdatedAt'] if rec.get('status') == 'idle' else int(time.time() * 1000)
+        self.put(tid, status='idle', waitingFor='', statusUpdatedAt=at, loaded=False)
+
+    def catch_up(self, client):
+        """What changed while nobody wrote: the server's sessions as they are, every other one not loaded."""
+        threads = client.sessions()
+        for t in threads:
+            new = t['id'] not in self.recs
+            self.see(t)
+            self.status(t['id'], t['status'])
+            if new and t['id'] in self.recs and time.time() - t['updatedAt'] < 1800:
+                self.put(t['id'], ran=True)  # it did its turn just before this started
+        here = {t['id'] for t in threads}
+        for tid, rec in list(self.recs.items()):
+            if tid not in here:
+                self.unload(tid)
+            if time.time() * 1000 - rec.get('statusUpdatedAt', 0) > KEEP_DAYS * 86400e3 and tid not in here:
+                self.drop(tid)
+
+    def take(self, client, event):
+        method, p = event.get('method', ''), event.get('params') or {}
+        tid = p.get('threadId')
+        if method == 'thread/started':
+            self.see(p['thread'])
+            self.status(p['thread']['id'], p['thread']['status'])
+        elif not tid or tid in self.skip:
+            return
+        elif method == 'thread/status/changed':
+            if p['status']['type'] != 'notLoaded' and (tid not in self.recs or not self.recs[tid].get('named')):
+                self.look(client, tid)
+            self.status(tid, p['status'])
+        elif method == 'thread/name/updated':
+            self.look(client, tid)
+        elif method == 'thread/closed':
+            self.unload(tid)
+        elif method in ('thread/archived', 'thread/deleted'):
+            self.drop(tid)
+
+    def look(self, client, tid):
+        try:
+            self.see(client.call('thread/read', {'threadId': tid, 'includeTurns': False})['thread'])
+        except Down:
+            if tid not in self.recs:
+                self.skip.add(tid)
+
+
+def register():
+    """Writes the register for as long as there is a server; a second one ends at once."""
+    lock = open(REGISTER_LOCK, 'a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
+    reg, last = Register(), time.time()
+    while time.time() - last < GONE_S:
+        try:
+            c = Client('codex_register')
+            reg.catch_up(c)
+            for event in c.heard():
+                reg.take(c, event)
+        except (Down, OSError):
+            time.sleep(1)
+            continue
+        for tid in list(reg.recs):  # the server closed: nothing is running on it
+            reg.unload(tid)
+        last = time.time()
 
 
 def bridge():
@@ -270,6 +442,15 @@ def send(tid, text):
     return r.stdout.strip()
 
 
+def stop(tid):
+    lock = ensure()
+    c = Client()
+    turns = c.call('thread/turns/list', {'threadId': tid, 'limit': 1, 'sortDirection': 'desc'})['data']
+    if turns and turns[0]['status'] == 'inProgress':
+        c.call('turn/interrupt', {'threadId': tid, 'turnId': turns[0]['id']})
+    lock.close()
+
+
 def status():
     lock = ensure()
     c = Client()
@@ -293,6 +474,10 @@ def main(args):
         print(new(a.prompt, a.cwd, a.model, a.effort, a.sandbox))
     elif args[:1] == ['--send'] and len(args) == 3:
         print(send(args[1], args[2]))
+    elif args[:1] == ['--stop'] and len(args) == 2:
+        stop(args[1])
+    elif args[:1] == ['--register']:
+        register()
     elif args[:1] == ['--status']:
         print(json.dumps(status(), indent=1))
     else:

@@ -58,6 +58,7 @@ Focusing a session calls the Claude Code extension's own `claude-vscode.editor.o
 
 | File | What it owns |
 |---|---|
+| `codex.js` | Codex sessions, in the shapes the rest of the panel reads for Claude ones. |
 | `extension.js` | The loader: registers the views and Reload Panel, starts the newest installed `core.js`. |
 | `core.js` | The VS Code side: reads the registry and trail, plays sounds, the webview, commands, Alt+Q, Alt+A, the snapshot. |
 | `sessions.js` | Which sessions are listed and how each stands: ready, needs you, removed, filed, asleep, saved for the restart; and when to stop one. No VS Code, no files; everything comes in through its constructor. |
@@ -93,6 +94,10 @@ For later versions, press **↻ Reload Panel** instead of reloading the window. 
 VS Code's Codex extension normally starts a private server per window, so a Codex session started anywhere else is out of its sight. `codex/codex-shared` runs one server (the user unit `codex-shared`, on the login in `~/.codex-hire`) and joins every window to it: a session started in the background opens in VS Code while it works, and you and other sessions can both write in it.
 
 Set `chatgpt.cliExecutable` in VS Code's user settings to the checkout's `codex/codex-shared`, then reload the window. The server starts when something needs it, runs the newest Codex on the machine (the extension's, or one unpacked in `~/.local/share/codex/<version>`), and is replaced by a newer one when nothing uses it. If it can't start, the window gets its private server back. To undo it all, remove the setting and reload.
+
+Sessions on that server are rows in the panel, tagged **codex**: running, needs you (a permission or a question), response ready, with the same sounds, folders, colors, notes and ASKED / NOW lines. Click one and it opens in the Codex editor. The ✕ on a working one asks, then interrupts its turn. A Codex session has no process to stop or put to sleep, so it is simply idle when nothing happens in it, until you remove it. Search and Alt+Q cover Claude sessions only.
+
+The panel reads them from `~/.claude/codex-sessions/<id>.json`, which the unit `codex-shared-register` writes for as long as the server runs, with VS Code open or not. A session you only opened to read leaves the list when Codex closes it; one that did a turn stays until it is archived, deleted, or quiet for 30 days.
 
 ## Companion mod: session-trail
 

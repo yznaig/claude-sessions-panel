@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.48.0 — 2026-12-11
+**Codex sessions are rows in the panel** (decision e1211-59; codex-panel plan step 2).
+- **What you see.** A Codex session on the shared server is listed beside the Claude ones with a small **codex** tag: running, needs you, response ready, idle, with the same sounds and badge, time chip, folders, colors, notes and recap line. A click opens it in the Codex editor, in the tab it already has if there is one. In a narrow panel the tag steps aside for the name; the tooltip says it.
+- **Where it comes from.** `codex/codex-shared` now keeps a register, `~/.claude/codex-sessions/<id>.json`, as Claude Code keeps `~/.claude/sessions`. One writer (the user unit `codex-shared-register`, started with the server by whoever uses it) hears every session's status from the server. So a session that started and finished while VS Code was closed is there when it opens, and the hive can read the same files. The panel never asks the server for its list: the runner's thousands of sessions are on the same login, and that takes seconds.
+- **No second list.** `codex.js` gives Codex sessions the shapes the panel already reads (a registry record, a transcript), so `sessions.js` has three lines about Codex: it has no process to stop, its X can still cut off work, and it never carries on a Claude session.
+- **The X** on a working Codex session asks, then interrupts the turn (`codex-shared --stop`). If that fails the row stays and says so.
+- **Not yet:** search and Alt+Q cover Claude sessions only.
+- Tests: 213 panel (+8), 16 codex-shared (+6).
+
 ## codex-shared — 2026-12-11
 **VS Code's Codex, the panel and the hive share one Codex server on HIRE's login** (decisions e1211-59, e1211-60; codex-panel plan step 1).
 - **Why.** The Codex extension starts a private server per window on the personal login. A Codex session started in the background ran on another server, so no window could show it or write in it.

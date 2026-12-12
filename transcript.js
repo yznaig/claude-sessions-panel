@@ -227,6 +227,11 @@ function readTranscript(rec) {
     entry = { file, ...FRESH, missedAt: file ? 0 : Date.now() };
     transcriptCache.set(rec.sessionId, entry);
   }
+  return readOn(entry, scanLine);
+}
+
+// Reads what was added to entry.file since the last look, a line at a time into `scan`.
+function readOn(entry, scan) {
   if (!entry.file) return entry;
   let size;
   try { size = fs.statSync(entry.file).size; } catch { entry.file = null; entry.missedAt = Date.now(); return entry; }
@@ -239,7 +244,7 @@ function readTranscript(rec) {
       fs.readSync(fd, buf, 0, buf.length, entry.offset);
       const text = entry.tail + buf.toString('utf8');
       const cut = text.lastIndexOf('\n');
-      if (cut >= 0) for (const line of text.slice(0, cut).split('\n')) scanLine(entry, line);
+      if (cut >= 0) for (const line of text.slice(0, cut).split('\n')) scan(entry, line);
       entry.tail = cut < 0 ? text : text.slice(cut + 1); // a line still being written
       entry.offset = size;
     } catch { /* try again next pass */ } finally { if (fd !== undefined) fs.closeSync(fd); }
@@ -280,4 +285,4 @@ function displayName(rec) {
   return t.custom || t.ai || rec.name || String(rec.sessionId).slice(0, 8);
 }
 
-module.exports = { readTranscript, displayName, replyCost, lastWrite, watchingFor, transcriptFor, dialogOpen };
+module.exports = { readTranscript, displayName, replyCost, lastWrite, watchingFor, transcriptFor, dialogOpen, FRESH, keepAsk, readOn };

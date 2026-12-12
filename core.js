@@ -44,6 +44,7 @@ function sessionsDir() { return cfg().get('sessionsDir') || path.join(os.homedir
 
 const procs = require('./procs');
 const { HiveLog } = require('./hivelog');
+const { CodexSessions, registerDir } = require('./codex');
 const { procStartOf } = procs;
 
 function pidAlive(rec) {
@@ -433,6 +434,8 @@ class Provider {
       return null;
     }
     const reg = this.list.reg(id);
+    const row = this.list.rows(true).find(r => r.id === id);
+    if (row && row.codex) { await openCodex(id); return null; }
     if (!reg) return this.wakeIn(id);
     if (reg.kind !== 'bg') return id;
     const job = reg.jobId || String(reg.sessionId).slice(0, 8);
@@ -628,12 +631,17 @@ class Provider {
     let stop = true;
     if (risk) {
       const row = this.list.rows(true).find(r => r.id === id);
+      const codex = !!(row && row.codex);
       const pick = await vscode.window.showWarningMessage(
         `"${row ? row.name : id}" is ${RISK[risk][0]}. Stop it too?`,
-        { modal: true, detail: `Stopping ends its process and cuts off what it is ${RISK[risk][1]}. The conversation is saved: ↩ in Removed brings it back until VS Code restarts, and Claude Code's own session list always has it.` },
+        { modal: true, detail: `Stopping ${codex ? '' : 'ends its process and '}cuts off what it is ${RISK[risk][1]}. The conversation is saved: ↩ in Removed brings it back until VS Code restarts, and ${codex ? "Codex's" : "Claude Code's"} own session list always has it.` },
         STOP_AND_REMOVE, REMOVE_ONLY);
       if (!pick) return;
       stop = pick === STOP_AND_REMOVE;
+      if (stop && codex && !(await this.codex.stop(id))) {
+        vscode.window.showWarningMessage(`Claude Sessions: couldn't stop "${row.name}", so it stays listed. Open it to stop it there.`);
+        return;
+      }
     }
     this.list.act({ type: 'dismiss', id, stop });
   }
@@ -688,7 +696,7 @@ class Provider {
     const needing = live.filter(r => r.attention === 'waiting' || ((r.attention === 'ready' || r.answered) && !r.folder && !r.crew)).length;
     if (this.viewFolder && !folders.includes(this.viewFolder)) this.showFolder('');
     if (this.view) {
-      this.view.badge = needing ? { value: needing, tooltip: `${needing} Claude session${needing === 1 ? '' : 's'} need${needing === 1 ? 's' : ''} you` } : undefined;
+      this.view.badge = needing ? { value: needing, tooltip: `${needing} session${needing === 1 ? '' : 's'} need${needing === 1 ? 's' : ''} you` } : undefined;
       void this.view.webview.postMessage({
         type: 'state', rows, showAll: this.showAll, showDismissed: this.showDismissed,
         folders, viewFolder: this.viewFolder,
@@ -752,6 +760,15 @@ function openSession(id) {
   return vscode.commands.executeCommand(cmd, id, undefined, undefined, undefined, undefined, { programmatic: 'honor-preferred-location' });
 }
 
+// A Codex session opens in the Codex extension's chat editor, as that extension opens one itself. One
+// already open in a tab is shown there, not in a second tab beside it.
+async function openCodex(id) {
+  const uri = vscode.Uri.from({ scheme: 'openai-codex', authority: 'route', path: `/local/${id}` });
+  const open = vscode.window.tabGroups.all.find(g => g.tabs.some(t => t.input && t.input.uri && t.input.uri.toString() === uri.toString()));
+  await vscode.commands.executeCommand('vscode.openWith', uri, 'chatgpt.conversationEditor',
+    { viewColumn: open ? open.viewColumn : vscode.ViewColumn.Active, preserveFocus: false, preview: false });
+}
+
 // ---- snapshot for the sessions skill -------------------------------------------
 //
 // The rows this window's panel shows, written to ~/.claude/sessions-panel/<window>.json each
@@ -767,6 +784,7 @@ function writeSnapshot(rows, showAll) {
     rows: rows.map(r => ({
       id: r.id, name: r.name, cwd: r.cwd,
       state: r.attention || (r.closed ? 'closed' : r.status === 'offline' ? 'not running' : r.status),
+      ...(r.codex ? { codex: true } : {}),
       ...(r.folder ? { folder: r.folder } : {}),
       ...(r.parked ? { parked: true } : {}),
       ...(r.retired ? { retired: r.retired } : {}),
@@ -927,24 +945,28 @@ function start(host) {
   extensionRoot = host.root;
   const subs = [];
   const scope = windowScope(() => (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath));
+  const codex = new CodexSessions();
+  const readers = codex.over(transcripts);
+  const running = () => [...readRegistry(), ...codex.regs()];
   const list = new SessionList({
-    store: context.globalState, transcripts, procs, scope, now: () => Date.now(),
+    store: context.globalState, transcripts: readers, procs, scope, now: () => Date.now(),
     hive: new HiveLog(path.join(os.homedir(), '.claude', 'session-hive')),
     autoColors: () => cfg().get('autoColors'),
     noRemovedList: () => cfg().get('noRemovedList'),
     removedClearMs: () => (cfg().get('removedClearHours') || 12) * 3600e3,
     autoCloseMs: () => { const h = cfg().get('autoCloseHours'); return (typeof h === 'number' && h >= 0 ? h : 4) * 3600e3; },
-    live: readRegistry(), ended: () => readRegistry(true), parkedJob: jobs.parkedJob, failedSpent: jobs.failedSpent,
+    live: running(), ended: () => readRegistry(true), parkedJob: jobs.parkedJob, failedSpent: jobs.failedSpent,
     lineage: makeLineage(transcripts.transcriptFor),
   }, host.carried);
   // A look at the registry and the trail; plays the sounds the changes call for.
-  const look = () => { for (const kind of list.observe(readRegistry(), readTrail())) playSound(kind); };
+  const look = () => { for (const kind of list.observe(running(), readTrail())) playSound(kind); };
   const provider = new Provider(context, list, vscode.Uri.file(host.root), host.carried);
   provider.look = look;
   provider.scope = scope;
+  provider.codex = codex;
   // The one-line recaps: a small model's ASKED / NOW for each session, after its turn ends.
   const recaps = new Recaps({
-    store: context.globalState, transcripts, now: () => Date.now(),
+    store: context.globalState, transcripts: readers, now: () => Date.now(),
     run: prompt => runAsk(prompt, cfg().get('recapModel') || 'haiku'),
     onChange: () => provider.push(),
   });
@@ -963,8 +985,10 @@ function start(host) {
   try { watcher = fs.watch(sessionsDir(), { persistent: false }, schedule); } catch { /* dir may not exist yet */ }
   let trailWatcher = null; // a session shown or hidden: closed sessions leave at once
   try { fs.mkdirSync(trailDir(), { recursive: true }); trailWatcher = fs.watch(trailDir(), { persistent: false }, schedule); } catch { /* no watch: the poll covers it */ }
+  let codexWatcher = null; // Codex sessions' register
+  try { fs.mkdirSync(registerDir(), { recursive: true }); codexWatcher = fs.watch(registerDir(), { persistent: false }, schedule); } catch { /* the poll covers it */ }
   const poll = setInterval(tick, 5000); // fallback: pid deaths and missed events
-  subs.push({ dispose: () => { if (watcher) watcher.close(); if (trailWatcher) trailWatcher.close(); clearInterval(poll); if (timer) clearTimeout(timer); } });
+  subs.push({ dispose: () => { if (watcher) watcher.close(); if (trailWatcher) trailWatcher.close(); if (codexWatcher) codexWatcher.close(); clearInterval(poll); if (timer) clearTimeout(timer); } });
 
   // Hive sub-sessions open here as Claude Code tabs (spawns.js). The window announces its folders,
   // and opens each request for its first folder, the folder a new tab's session starts in.

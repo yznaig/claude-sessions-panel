@@ -269,9 +269,11 @@
     cell.addEventListener('contextmenu', ev => { ev.preventDefault(); ev.stopPropagation(); colorMenu(r, ev.clientX, ev.clientY); });
     d.appendChild(cell);
     const nm = el('span', 'name', crewRow ? r.short || r.name : r.name);
+    if (r.codex) d.title = 'A Codex session\n' + d.title;
     if (crewRow && nm.textContent !== r.name) d.title = r.name + '\n' + d.title;
-    // The tag stays in sight when a long name is cut short.
-    if (lifted) { nm.replaceChildren(el('span', 'ntext', r.name), el('span', 'tag', 'crew')); nm.classList.add('tagged'); }
+    // The tags stay in sight when a long name is cut short.
+    const tags = [lifted && 'crew', r.codex && 'codex'].filter(Boolean);
+    if (tags.length) { nm.replaceChildren(el('span', 'ntext', nm.textContent), ...tags.map(t => el('span', 'tag ' + t, t))); nm.classList.add('tagged'); }
     d.appendChild(nm);
     const repo = el('span', 'repo', clip(r.repo, REPO_LABEL_MAX));
     if (r.repo.length > REPO_LABEL_MAX) repo.title = r.repo + '\n' + d.title;

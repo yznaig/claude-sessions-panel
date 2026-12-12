@@ -44,14 +44,16 @@ const vscodeStub = {
     showQuickPick: async (items, o) => { current.quickPicks.push({ items, o }); return current.quickPick ? current.quickPick(items, o) : undefined; },
     showTextDocument: async doc => { current.opened.push(doc); },
     createTerminal: o => { const t = { ...o, sent: [], show() {}, sendText(x) { t.sent.push(x); } }; current.terminals.push(t); return t; },
+    get tabGroups() { return { all: current.tabGroups }; },
     createQuickPick() { throw new Error('not in tests'); },
   },
   commands: {
     registerCommand: (name, fn) => { current.commands.set(name, fn); return { dispose() {} }; },
     executeCommand: async (...args) => { current.executed.push(args); },
   },
-  Uri: { file: p => ({ fsPath: p }), joinPath: (u, ...a) => ({ fsPath: path.join(u.fsPath, ...a) }) },
+  Uri: { from: u => ({ ...u, toString: () => `${u.scheme}://${u.authority}${u.path}` }), file: p => ({ fsPath: p }), joinPath: (u, ...a) => ({ fsPath: path.join(u.fsPath, ...a) }) },
   ConfigurationTarget: { Global: 1 },
+  ViewColumn: { Active: -1 },
   env: { clipboard: { readText: async () => '', writeText: async () => {} } },
 };
 const load = Module._load;
@@ -196,6 +198,7 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
     this.quickPick = null;
     this.quickPicks = [];
     this.terminals = [];
+    this.tabGroups = []; // open editor tabs: [{ viewColumn, tabs: [{ input: { uri } }] }]
     this.bgStopWorks = true;
     this.confirm = 'Delete';
     this.sounds = [];
@@ -258,6 +261,27 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
         try { return fs.readFileSync(`/proc/${k.pid}/stat`, 'utf8').slice(fs.readFileSync(`/proc/${k.pid}/stat`, 'utf8').lastIndexOf(')') + 2)[0] !== 'Z'; }
         catch { return false; }
       },
+    };
+  }
+
+  // A Codex session: its register file, as codex-shared writes it (its writer is this test), and its
+  // session file. `stopWorks`: whether `codex-shared --stop` does.
+  codex(name, { status = 'idle', cwd = this.proj, title = name, stopWorks = true } = {}) {
+    const h = this, id = this.id(name), dir = path.join(this.home, '.claude/codex-sessions');
+    const tool = path.join(this.home, 'fake-codex-shared');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(tool, `#!/bin/sh\necho "$*" >> ${this.home}/codex-calls\nexit ${stopWorks ? 0 : 1}\n`, { mode: 0o755 });
+    const rec = { sessionId: id, cwd, name: title, status, waitingFor: '', statusUpdatedAt: this.now, startedAt: this.now, loaded: true, ran: true,
+      path: path.join(this.home, id + '.codex.jsonl'), pid: process.pid, procStart: procStart(process.pid), tool };
+    const write = () => fs.writeFileSync(path.join(dir, id + '.json'), J(rec));
+    const event = payload => fs.appendFileSync(rec.path, J({ timestamp: new Date(this.now).toISOString(), ordinal: 1, type: 'event_msg', payload }) + '\n');
+    write();
+    return {
+      id, rec,
+      set(st, extra = {}) { Object.assign(rec, { status: st, waitingFor: '', statusUpdatedAt: h.now }, extra); write(); },
+      asked(text) { event({ type: 'task_started', turn_id: 't' }); event({ type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text }] } }); },
+      replied(text) { event({ type: 'task_complete', turn_id: 't', last_agent_message: text }); },
+      calls() { try { return fs.readFileSync(path.join(h.home, 'codex-calls'), 'utf8').trim().split('\n'); } catch { return []; } },
     };
   }
 

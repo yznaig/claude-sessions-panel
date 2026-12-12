@@ -27,8 +27,8 @@ def load():
 class FakeServer:
     """Answers each call with {'echo': params}; what it got is in .got."""
 
-    def __init__(self, path, version='1.2.3'):
-        self.got, self.version = [], version
+    def __init__(self, path, version='1.2.3', also=None):
+        self.got, self.version, self.also = [], version, also
         self.s = socket.socket(socket.AF_UNIX)
         self.s.bind(path)
         self.s.listen()
@@ -67,6 +67,8 @@ class FakeServer:
             if 'id' in d:
                 res = {'userAgent': f'x/{self.version} (Linux)'} if d['method'] == 'initialize' else {'echo': d['params']}
                 out = json.dumps({'id': d['id'], 'result': res}).encode()
+                if self.also:
+                    c.sendall(self.frame(json.dumps(self.also).encode()))
                 half = len(out) // 2  # a ping, then the answer in two frames
                 c.sendall(self.frame(b'hi', 9) + self.frame(out[:half], 1, False) + self.frame(out[half:], 0))
 
@@ -75,11 +77,15 @@ class Shared(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
-        self.env = {k: os.environ.get(k) for k in ('XDG_RUNTIME_DIR', 'CODEX_SHARED_UNIT', 'CODEX_SHARED_HOME')}
-        os.environ.update(XDG_RUNTIME_DIR=self.dir.name, CODEX_SHARED_UNIT='t', CODEX_SHARED_HOME=self.dir.name)
+        self.env = {k: os.environ.get(k) for k in ('XDG_RUNTIME_DIR', 'CODEX_SHARED_UNIT', 'CODEX_SHARED_HOME',
+                                                   'CODEX_SHARED_REGISTER')}
+        os.environ.update(XDG_RUNTIME_DIR=self.dir.name, CODEX_SHARED_UNIT='t', CODEX_SHARED_HOME=self.dir.name,
+                          CODEX_SHARED_REGISTER=self.dir.name + '/register')
         self.addCleanup(lambda: [os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
                                  for k, v in self.env.items()])
         self.m = load()
+        self.real_start_register = self.m.start_register
+        self.m.start_register = lambda: None  # a user unit
         # Codex binaries that print a version, and say so when they are run as Codex
         self.m.PLACES = (self.dir.name + '/*/codex',)
         for v in ('0.177.0-alpha.2.1', '0.177.3'):
@@ -139,7 +145,7 @@ class Shared(unittest.TestCase):
         code = (f'import importlib.machinery as a, importlib.util as b, sys\n'
                 f'sys.dont_write_bytecode = True\n'
                 f'l = a.SourceFileLoader("s", {SCRIPT!r}); m = b.module_from_spec(b.spec_from_loader("s", l)); l.exec_module(m)\n'
-                f'm.PLACES = ({self.dir.name + "/*/codex"!r},); m.Client.sessions = lambda c: []\n'
+                f'm.PLACES = ({self.dir.name + "/*/codex"!r},); m.Client.sessions = lambda c: []; m.start_register = lambda: None\n'
                 f'm.main(["app-server", "--analytics-default-enabled"])')
         p = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         p.stdin.write('{"id":7,"method":"hello","params":{"a":1}}\n')
@@ -161,6 +167,95 @@ class Shared(unittest.TestCase):
         self.assertEqual(ran[0][1][1:], ['app-server', '--analytics-default-enabled'])
         self.assertTrue(ran[0][0].endswith('0.177.3/codex'))
         os.environ.pop('CODEX_HOME', None)
+
+    # ---- the register ----
+    def register(self):
+        reg = self.m.Register()
+        self.client = type('C', (), {'threads': {}, 'sessions': lambda c: list(c.threads.values()),
+                                     'call': lambda c, m, p: {'thread': c.threads[p['threadId']]}})()
+        return reg
+
+    def thread(self, tid, kind='idle', flags=(), **more):
+        t = {'id': tid, 'cwd': '/work', 'name': None, 'preview': '', 'ephemeral': False, 'parentThreadId': None,
+             'source': 'vscode', 'createdAt': 100, 'updatedAt': 100, 'path': f'/s/{tid}.jsonl',
+             'status': {'type': kind, 'activeFlags': list(flags)}, **more}
+        self.client.threads[tid] = t
+        return t
+
+    def on_disk(self, tid):
+        try:
+            with open(f'{self.m.REGISTER}/{tid}.json') as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+
+    def status(self, reg, tid, kind, *flags):
+        reg.take(self.client, {'method': 'thread/status/changed',
+                               'params': {'threadId': tid, 'status': {'type': kind, 'activeFlags': list(flags)}}})
+        rec = self.on_disk(tid)
+        return rec and (rec['status'], rec['waitingFor'])
+
+    def test_a_session_is_followed_from_start_to_finish(self):
+        reg = self.register()
+        reg.take(self.client, {'method': 'thread/started', 'params': {'thread': self.thread('a')}})
+        self.assertEqual(self.on_disk('a')['status'], 'idle')
+        self.client.threads['a']['preview'] = 'Fix the\n  walk recorder'  # filled in once the first turn begins
+        self.assertEqual(self.status(reg, 'a', 'active'), ('busy', ''))
+        self.assertEqual(self.on_disk('a')['name'], 'Fix the walk recorder')
+        self.assertEqual(self.status(reg, 'a', 'active', 'waitingOnApproval'), ('waiting', 'your permission'))
+        self.assertEqual(self.status(reg, 'a', 'active', 'waitingOnUserInput'), ('waiting', 'your answer'))
+        self.assertEqual(self.status(reg, 'a', 'idle'), ('idle', ''))
+        self.client.threads['a']['name'] = 'walk-fix'
+        reg.take(self.client, {'method': 'thread/name/updated', 'params': {'threadId': 'a'}})
+        self.assertEqual(self.on_disk('a')['name'], 'walk-fix')
+        reg.take(self.client, {'method': 'thread/closed', 'params': {'threadId': 'a'}})
+        self.assertEqual((self.on_disk('a')['status'], self.on_disk('a')['loaded']), ('idle', False))
+        reg.take(self.client, {'method': 'thread/archived', 'params': {'threadId': 'a'}})
+        self.assertIsNone(self.on_disk('a'))
+
+    def test_one_opened_only_to_read_leaves_when_it_is_closed(self):
+        reg = self.register()
+        reg.take(self.client, {'method': 'thread/started', 'params': {'thread': self.thread('old')}})
+        self.assertEqual(self.status(reg, 'old', 'notLoaded'), None)
+
+    def test_subagents_and_throwaway_sessions_are_not_in_it(self):
+        reg = self.register()
+        for tid, more in (('sub', {'parentThreadId': 'a'}), ('sub2', {'source': {'subAgent': 'review'}}), ('tmp', {'ephemeral': True})):
+            self.thread(tid, **more)
+            self.assertEqual(self.status(reg, tid, 'active'), None, tid)
+
+    def test_a_new_writer_takes_the_servers_word_over_the_old_records(self):
+        reg = self.register()
+        for tid in ('done', 'still', 'stale'):
+            reg.take(self.client, {'method': 'thread/started', 'params': {'thread': self.thread(tid)}})
+            self.status(reg, tid, 'active')
+        reg.put('stale', status='idle', statusUpdatedAt=0)
+        threads = self.client.threads
+        reg = self.register()
+        self.client.threads = {'still': threads['still'] | {'status': {'type': 'active', 'activeFlags': []}}}
+        self.thread('fresh', updatedAt=self.m.time.time())
+        reg.catch_up(self.client)
+        self.assertEqual({t: self.on_disk(t) and self.on_disk(t)['status'] for t in ('done', 'still', 'stale', 'fresh')},
+                         {'done': 'idle', 'still': 'busy', 'stale': None, 'fresh': 'idle'})
+        self.assertTrue(self.on_disk('fresh')['ran'])
+
+    def test_what_arrives_while_a_call_waits_is_heard_after_it(self):
+        FakeServer(self.m.SOCK, also={'method': 'thread/closed', 'params': {'threadId': 'a'}})
+        c = self.m.Client()
+        c.call('x', {})
+        self.assertEqual(next(c.heard())['method'], 'thread/closed')
+
+    def test_one_writer_at_a_time(self):
+        import fcntl
+        ran = []
+        self.m.subprocess = type('S', (), {'run': staticmethod(lambda *a, **k: ran.append(a[0]))})
+        self.real_start_register()
+        self.assertEqual(ran[0][-1], '--register')
+        with open(self.m.REGISTER_LOCK, 'a') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.real_start_register()
+            self.m.register()  # ends at once
+        self.assertEqual(len(ran), 1)
 
 
 if __name__ == '__main__':

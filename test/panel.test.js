@@ -2820,3 +2820,86 @@ withHarness('a kit lead\'s errand started with a state file under another crew n
   await k.end(); h.step(); h.step(31e3);
   eq(h.row('k9lead').status, 'asleep');
 });
+
+// ---- Codex sessions (codex.js; the register codex-shared keeps) ----
+
+withHarness('a Codex session runs, needs you, replies, with the sounds and badge of any other', h => {
+  h.session('claude', { transcript: [L.text('hi')] });
+  const c = h.codex('cx', { status: 'busy', title: 'Audit the retry path' });
+  h.start();
+  eq(h.row('cx').name, 'Audit the retry path'); eq(h.row('cx').codex, true); eq(h.row('claude').codex, false);
+  eq(h.row('cx').status, 'busy');
+  c.asked('Audit the retry path');
+  h.takeSounds();
+  c.set('waiting', { waitingFor: 'your permission' }); h.step();
+  eq(h.row('cx').attention, 'waiting'); eq(h.row('cx').waitingFor, 'your permission');
+  same(h.takeSounds(), ['waiting']); eq(h.badge, 1);
+  c.set('busy'); h.step();
+  eq(h.row('cx').attention, null);
+  c.replied(words(230) + '\n\n1. Keep it?'); c.set('idle'); h.step();
+  eq(h.row('cx').attention, 'ready'); eq(h.row('cx').cost.decisions, 1);
+  same(h.takeSounds(), ['ready']); eq(h.badge, 1);
+  eq(h.snapshot().rows.find(r => r.id === c.id).codex, true);
+});
+
+withHarness('a click opens a Codex session in the Codex editor, in the tab it already has', async h => {
+  const c = h.codex('cx', { status: 'busy' });
+  h.start(); c.set('idle'); h.step();
+  await h.send({ type: 'focus', id: c.id });
+  const [cmd, uri, editor, how] = h.executed.at(-1);
+  same([cmd, String(uri), editor, how.viewColumn], ['vscode.openWith', `openai-codex://route/local/${c.id}`, 'chatgpt.conversationEditor', -1]);
+  eq(h.row('cx').attention, null, 'read');
+  h.tabGroups = [{ viewColumn: 1, tabs: [{ input: {} }] }, { viewColumn: 2, tabs: [{ input: { uri } }] }];
+  await h.send({ type: 'focus', id: c.id });
+  eq(h.executed.at(-1)[3].viewColumn, 2);
+});
+
+withHarness('the X on a working Codex session asks, then interrupts its turn', async h => {
+  const c = h.codex('cx', { status: 'busy' });
+  h.start();
+  h.confirm = undefined; await h.send({ type: 'dismiss', id: c.id });
+  eq(h.row('cx').dismissed, false); same(c.calls(), []);
+  h.confirm = 'Stop and remove'; await h.send({ type: 'dismiss', id: c.id });
+  eq(h.row('cx').dismissed, true); same(c.calls(), ['--stop ' + c.id]);
+});
+
+withHarness('a Codex session that could not be stopped stays listed', async h => {
+  const c = h.codex('cx', { status: 'busy', stopWorks: false });
+  h.start();
+  h.confirm = 'Stop and remove'; await h.send({ type: 'dismiss', id: c.id });
+  eq(h.row('cx').dismissed, false);
+});
+
+withHarness('a Codex reply stays green until you open it, through a restart and hours at its prompt', h => {
+  const c = h.codex('cx', { status: 'busy' });
+  h.start(); c.set('idle', { loaded: false }); h.step(); h.step(6 * 3600e3);
+  eq(h.row('cx').attention, 'ready'); eq(h.row('cx').status, 'idle');
+  h.restart();
+  eq(h.row('cx').status, 'idle'); eq(h.row('cx').canStop, false);
+});
+
+withHarness('a Codex session whose register has no writer left does not read as running', h => {
+  const c = h.codex('cx', { status: 'busy' });
+  c.set('busy', { procStart: '1' });
+  h.start();
+  eq(h.row('cx').status, 'idle');
+});
+
+withHarness('a Codex session keeps a folder, a color and a note, and another folder\'s stays out of this window', async h => {
+  const c = h.codex('cx'); h.codex('far', { cwd: h.other });
+  h.start();
+  h.answers.push('Audits'); await h.send({ type: 'newFolder', id: c.id });
+  await h.send({ type: 'color', id: c.id, color: '#7bbee0' }); await h.send({ type: 'note', id: c.id, text: 'compare with Opus' });
+  h.restart();
+  same([h.row('cx').folder, h.row('cx').color, h.row('cx').note], ['Audits', '#7bbee0', 'compare with Opus']);
+  eq(h.row('far'), undefined);
+});
+
+withHarness('a Codex session gets its ASKED / NOW line from its own file', async h => {
+  h.config.recaps = true; h.recapReply('{"asked":"Audit the retry path","now":"Two gaps found"}');
+  const c = h.codex('cx', { status: 'busy' });
+  c.asked('Audit the retry path'); c.asked('<cross-session-message from-name="desk-9">\nalso the queue\n</cross-session-message>'); c.replied('Two gaps.'); c.set('idle');
+  h.start(); await h.recapsDone(); h.refresh();
+  same(h.row('cx').recap, { asked: 'Audit the retry path', now: 'Two gaps found' });
+  assert.match(h.recapCalls()[0], /\(message from session desk-9\) also the queue/);
+});
