@@ -71,6 +71,7 @@ Focusing a session calls the Claude Code extension's own `claude-vscode.editor.o
 | `search.js` | Search: the index over every transcript, ranking, snippets, and the Ask Claude request and answer. |
 | `usage.js` | The Usage view. |
 | `media/` | The webviews' scripts and styles. |
+| `codex/codex-shared` | One Codex server for every Codex session on the machine, and how VS Code joins it. Run from the checkout, not packaged. |
 
 ### Tests
 
@@ -86,6 +87,12 @@ code --install-extension claude-sessions-panel-0.1.0.vsix
 Under WSL run that from a VS Code terminal so it installs into the WSL side (the extension runs where Claude Code runs). Then reload the window and open the panel (`Ctrl+J`), tab **Claude Sessions**.
 
 For later versions, press **↻ Reload Panel** instead of reloading the window. That covers changes to `core.js` and `media/`. A change to `extension.js` (the loader) or to the `contributes` section of `package.json` (commands, keys, settings, menus) still needs one window reload.
+
+## Codex on one server
+
+VS Code's Codex extension normally starts a private server per window, so a Codex session started anywhere else is out of its sight. `codex/codex-shared` runs one server (the user unit `codex-shared`, on the login in `~/.codex-hire`) and joins every window to it: a session started in the background opens in VS Code while it works, and you and other sessions can both write in it.
+
+Set `chatgpt.cliExecutable` in VS Code's user settings to the checkout's `codex/codex-shared`, then reload the window. The server starts when something needs it, runs the newest Codex on the machine (the extension's, or one unpacked in `~/.local/share/codex/<version>`), and is replaced by a newer one when nothing uses it. If it can't start, the window gets its private server back. To undo it all, remove the setting and reload.
 
 ## Companion mod: session-trail
 

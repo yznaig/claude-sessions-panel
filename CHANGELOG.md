@@ -1,5 +1,13 @@
 # Changelog
 
+## codex-shared — 2026-12-11
+**VS Code's Codex, the panel and the hive share one Codex server on HIRE's login** (decisions e1211-59, e1211-60; codex-panel plan step 1).
+- **Why.** The Codex extension starts a private server per window on the personal login. A Codex session started in the background ran on another server, so no window could show it or write in it.
+- **Now.** `codex/codex-shared`, set as `chatgpt.cliExecutable`, joins each window to one server, the transient user unit `codex-shared`. Nothing has to be started by hand. When the server can't start, the window gets a private one on the same login.
+- **What it doesn't touch.** The runner and blind-review find the extension's own Codex and run it headless, as before. Codex 0.177.3 and the extension's 0.177.0-alpha.2.1 keep the same database versions in the login's folder.
+- Found on the way: `codex app-server proxy` passes raw bytes, and the server's unix socket speaks WebSocket, so VS Code's plain lines get no answer through it. The bridge translates.
+- Not in the packaged extension; run from the checkout. Tests: 10 in `codex/test_codex_shared.py`, part of `npm test`.
+
 ## 0.47.2 — 2026-12-11
 **The panel's own `claude -p` runs start in an empty folder of the panel's, not the system temp folder** (found by kit-lead-102, filed by desk-104).
 - **What happened.** Ask Claude and the recaps (`runAsk` in `core.js`) and the Usage view's Wake (`wakeClaude` in `usage.js`) started `claude` with `/tmp` as its working folder. Claude Code reads its working folder when it starts, so each run, one per recap, read every session's and every test's temp folders. kit-lead-102 reports that since 12-10 this made two tests of HIRE's runner kit fail at random in full suite runs (kit item (12ma); not re-checked here).

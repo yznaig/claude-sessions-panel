@@ -1,0 +1,306 @@
+#!/usr/bin/env -S python3 -I
+"""One Codex server for every Codex session on this machine, so VS Code, the panel and the hive see the same
+sessions live and any of them can type in one.
+
+  codex-shared [codex args]      what VS Code runs as `codex` (setting chatgpt.cliExecutable): its private
+                                 `app-server` becomes a bridge to the shared one; anything else runs Codex as is
+  codex-shared --new [--cwd D] [--model M] [--effort E] [--sandbox S] "<prompt>"   start a session, print its id
+  codex-shared --send ID "<text>"     a message to it: queued while it works, a turn at once while it is idle
+  codex-shared --status               the server's version and the sessions it holds, as JSON
+
+The server is the transient user unit codex-shared, on the login in CODEX_HOME_DIR and the newest Codex found
+(the VS Code extension's, or one unpacked in ~/.local/share/codex/<version>). Whoever needs it starts it. A server
+older than the newest Codex is replaced when nothing is connected to it and no session is working. When it can't
+start, VS Code gets its own private server on the same login, as before this existed."""
+import base64
+import fcntl
+import glob
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+HOME = os.path.expanduser('~')
+CODEX_HOME_DIR = os.environ.get('CODEX_SHARED_HOME') or HOME + '/.codex-hire'
+RUN = os.environ.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')  # systemd-run needs it too
+UNIT = os.environ.get('CODEX_SHARED_UNIT') or 'codex-shared'
+SOCK = f'{RUN}/{UNIT}.sock'
+LOCK = f'{RUN}/{UNIT}.lock'
+PLACES = (HOME + '/.vscode-server/extensions/openai.chatgpt-*/bin/linux-x86_64/codex',
+          HOME + '/.local/share/codex/[0-9]*/bin/codex')
+# What the VS Code extension passes to its private server.
+FEATURES = ['-c', 'features.code_mode_host=true', '-c', 'features.windows_sandbox_service=true']
+
+
+class Down(Exception):
+    """The shared server can't be reached or gave no answer."""
+
+
+def order(version):
+    """0.177.3 after 0.177.0-alpha.2.1; a release after its own pre-releases."""
+    main, _, pre = version.partition('-')
+    nums = tuple(int(n) for n in re.findall(r'\d+', main))
+    return nums, not pre, tuple(int(n) for n in re.findall(r'\d+', pre))
+
+
+def version_of(binary):
+    try:
+        out = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    m = re.search(r'\d+\.\d+\.\d+\S*', out)
+    return m.group(0) if m else ''
+
+
+def newest():
+    found = [(order(v), v, b) for p in PLACES for b in glob.glob(p) for v in [version_of(b)] if v]
+    if not found:
+        raise Down('no Codex on this machine')
+    return max(found)[1:]
+
+
+class Wire:
+    """JSON messages over the server's WebSocket on its unix socket."""
+
+    def __init__(self, path=None, timeout=10):
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.settimeout(timeout)
+        try:
+            self.s.connect(path or SOCK)
+            key = base64.b64encode(os.urandom(16)).decode()
+            self.s.sendall(('GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                            f'Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
+            self.f = self.s.makefile('rb')
+            first = self.f.readline()
+            while self.f.readline().strip():
+                pass
+        except OSError as e:
+            raise Down(str(e)) from None
+        if b' 101 ' not in first:
+            raise Down(f'unexpected answer {first!r}')
+        self.lock = threading.Lock()
+
+    def send(self, data, op=1):
+        n = len(data)
+        key = os.urandom(4)
+        size = bytes([0x80 | n]) if n < 126 else b'\xfe' + struct.pack('>H', n) if n < 65536 \
+            else b'\xff' + struct.pack('>Q', n)
+        mask = (key * (n // 4 + 1))[:n]
+        body = (int.from_bytes(data, 'big') ^ int.from_bytes(mask, 'big')).to_bytes(n, 'big') if n else b''
+        with self.lock:
+            self.s.sendall(bytes([0x80 | op]) + size + key + body)
+
+    def messages(self):
+        """Each whole message; ends when the server closes."""
+        parts = []
+        while True:
+            h = self.f.read(2)
+            if len(h) < 2:
+                return
+            op, n = h[0] & 15, h[1] & 127
+            if n > 125:
+                n = struct.unpack('>H', self.f.read(2))[0] if n == 126 else struct.unpack('>Q', self.f.read(8))[0]
+            data = self.f.read(n)
+            if len(data) < n or op == 8:
+                return
+            if op == 9:
+                self.send(data, 10)
+            elif op in (0, 1, 2):
+                parts.append(data)
+                if h[0] & 0x80:
+                    yield b''.join(parts)
+                    parts = []
+
+
+class Client:
+    """Calls to the shared server, one at a time."""
+
+    def __init__(self, name='session_hive', timeout=60):
+        self.w = Wire(timeout=timeout)
+        self.n = 0
+        self.inbox = self.w.messages()
+        self.info = self.call('initialize', {'clientInfo': {'name': name, 'title': name, 'version': '1'},
+                                             'capabilities': {'experimentalApi': True}})
+        self.w.send(b'{"method":"initialized"}')
+
+    def call(self, method, params):
+        self.n += 1
+        self.w.send(json.dumps({'id': self.n, 'method': method, 'params': params}).encode())
+        try:
+            for raw in self.inbox:
+                d = json.loads(raw)
+                if d.get('id') == self.n and 'method' not in d:
+                    if 'error' in d:
+                        raise Down(f"{method}: {d['error'].get('message')}")
+                    return d['result']
+        except OSError as e:
+            raise Down(f'{method}: {e}') from None
+        raise Down(f'{method}: the server closed')
+
+    def sessions(self):
+        ids = self.call('thread/loaded/list', {})['data']
+        return [self.call('thread/read', {'threadId': i, 'includeTurns': False})['thread'] for i in ids]
+
+
+def server_version(client):
+    m = re.search(r'/(\d+\.\d+\.\d+\S*)', client.info.get('userAgent', ''))
+    return m.group(1) if m else ''
+
+
+def launch():
+    _, binary = newest()
+    subprocess.run(['systemctl', '--user', 'stop', UNIT], capture_output=True)
+    if os.path.exists(SOCK):
+        os.unlink(SOCK)
+    env = {'CODEX_HOME': CODEX_HOME_DIR, 'CODEX_INTERNAL_ORIGINATOR_OVERRIDE': 'codex_vscode', 'RUST_LOG': 'warn'}
+    r = subprocess.run(['systemd-run', '--user', '--quiet', '--collect', f'--unit={UNIT}',
+                        '--description=Codex server shared by VS Code, the sessions panel and the hive',
+                        '-p', 'Restart=on-failure', '-p', f'WorkingDirectory={HOME}',
+                        *[f'--setenv={k}={v}' for k, v in env.items()],
+                        # a login shell: its PATH, whoever starts the server
+                        'bash', '-lc', 'exec "$@"', 'bash', binary, *FEATURES, 'app-server', '--listen',
+                        f'unix://{SOCK}'], capture_output=True, text=True)
+    if r.returncode:
+        raise Down(r.stderr.strip())
+    for _ in range(120):
+        try:
+            Wire(timeout=5).s.close()
+            return
+        except Down:
+            time.sleep(0.25)
+    raise Down('the server did not come up in 30 s')
+
+
+def ensure():
+    """The server is up and as new as it can be. Returns the lock every connection holds while it lasts."""
+    lock = open(LOCK, 'a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        alone = True
+    except OSError:
+        fcntl.flock(lock, fcntl.LOCK_SH)  # waits out someone else's launch
+        alone = False
+    try:
+        c = Client(timeout=10)
+        stale = alone and server_version(c) != newest()[0] \
+            and not any(t['status']['type'] == 'active' for t in c.sessions())
+        c.w.s.close()
+    except Down:
+        stale = True
+    if stale:
+        if not alone:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                Wire(timeout=5).s.close()  # another one relaunched it while this one waited
+                stale = False
+            except Down:
+                pass
+        if stale:
+            launch()
+    fcntl.flock(lock, fcntl.LOCK_SH)
+    return lock
+
+
+def bridge():
+    """VS Code's stdin and stdout, joined to the shared server until either side closes."""
+    lock = ensure()
+    wire = Wire()
+    wire.s.settimeout(None)
+
+    def up():
+        for line in sys.stdin.buffer:
+            if line.strip():
+                wire.send(line.rstrip(b'\r\n'))
+        os._exit(0)
+    threading.Thread(target=up, daemon=True).start()
+    for msg in wire.messages():
+        sys.stdout.buffer.write(msg + b'\n')
+        sys.stdout.buffer.flush()
+    lock.close()
+    sys.exit('codex-shared: the shared server closed')
+
+
+def is_private_server(args):
+    """`app-server` over stdio with no subcommand, as the extension starts it."""
+    if 'app-server' not in args:
+        return False
+    rest = args[args.index('app-server') + 1:]
+    return not any(not a.startswith('-') or a.startswith('--listen') or a in ('--help', '-h') for a in rest)
+
+
+def as_codex(args):
+    if is_private_server(args):
+        try:
+            bridge()
+        except (Down, OSError, subprocess.SubprocessError) as e:
+            print(f'codex-shared: {e}; starting a private server', file=sys.stderr)
+    os.environ['CODEX_HOME'] = CODEX_HOME_DIR
+    binary = newest()[1]
+    os.execv(binary, [binary, *args])
+
+
+def new(prompt, cwd, model=None, effort=None, sandbox='read-only'):
+    lock = ensure()
+    c = Client()
+    opts = {'cwd': os.path.abspath(cwd), 'sandbox': sandbox, 'approvalPolicy': 'on-request'}
+    if model:
+        opts['model'] = model
+    tid = c.call('thread/start', opts)['thread']['id']
+    turn = {'threadId': tid, 'input': [{'type': 'text', 'text': prompt}]}
+    if effort:
+        turn['effort'] = effort
+    c.call('turn/start', turn)
+    lock.close()
+    return tid
+
+
+def send(tid, text):
+    lock = ensure()
+    env = dict(os.environ, CODEX_HOME=CODEX_HOME_DIR)
+    r = subprocess.run([newest()[1], 'queue', '--remote', f'unix://{SOCK}', '--thread', tid, '--resume',
+                        '--message', text], env=env, capture_output=True, text=True, timeout=60)
+    lock.close()
+    if r.returncode:
+        raise Down(r.stderr.strip() or r.stdout.strip())
+    return r.stdout.strip()
+
+
+def status():
+    lock = ensure()
+    c = Client()
+    out = {'version': server_version(c), 'newest': newest()[0],
+           'sessions': [{'id': t['id'], 'status': t['status'], 'cwd': t.get('cwd'), 'name': t.get('name'),
+                         'preview': (t.get('preview') or '')[:80]} for t in c.sessions()]}
+    lock.close()
+    return out
+
+
+def main(args):
+    if args[:1] == ['--new']:
+        import argparse
+        p = argparse.ArgumentParser(prog='codex-shared --new')
+        p.add_argument('--cwd', default='.')
+        p.add_argument('--model')
+        p.add_argument('--effort')
+        p.add_argument('--sandbox', default='read-only', choices=['read-only', 'workspace-write'])
+        p.add_argument('prompt')
+        a = p.parse_args(args[1:])
+        print(new(a.prompt, a.cwd, a.model, a.effort, a.sandbox))
+    elif args[:1] == ['--send'] and len(args) == 3:
+        print(send(args[1], args[2]))
+    elif args[:1] == ['--status']:
+        print(json.dumps(status(), indent=1))
+    else:
+        as_codex(args)
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except Down as e:
+        sys.exit(f'codex-shared: {e}')

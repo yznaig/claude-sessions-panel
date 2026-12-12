@@ -278,7 +278,7 @@
   },
   "scripts": {
     "package": "vsce package --allow-missing-repository",
-    "test": "node --test test/panel.test.js"
+    "test": "node --test test/panel.test.js && python3 codex/test_codex_shared.py"
   },
   "devDependencies": {
     "@vscode/vsce": "^4.0.0"
