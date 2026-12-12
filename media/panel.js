@@ -234,6 +234,16 @@
     return chip;
   }
 
+  // Whose session a row is: Claude's burst or Codex's prompt, before the name (Icon lane, e1211-74).
+  const APPS = { claude: ['Claude', 'M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4'], codex: ['Codex', 'M3 4.2 6.6 8 3 11.8M8.4 12h4.8'] };
+  function appIcon(app) {
+    const ns = 'http://www.w3.org/2000/svg', s = document.createElementNS(ns, 'svg'), p = document.createElementNS(ns, 'path');
+    for (const [k, v] of Object.entries({ viewBox: '0 0 16 16', class: 'app ' + app, role: 'img', 'aria-label': APPS[app][0] })) s.setAttribute(k, v);
+    p.setAttribute('d', APPS[app][1]);
+    s.appendChild(p);
+    return s;
+  }
+
   // `crewRow`: drawn under the Crew line, a step quieter, by its short name. `lifted`: crew that needs
   // you, drawn among yours with a "crew" tag.
   function row(r, { crewRow = false, lifted = false } = {}) {
@@ -271,9 +281,8 @@
     const nm = el('span', 'name', crewRow ? r.short || r.name : r.name);
     if (r.codex) d.title = 'A Codex session\n' + d.title + (r.cutOff ? '\nIts last turn stopped before it finished. Open it and ask it to carry on.' : '');
     if (crewRow && nm.textContent !== r.name) d.title = r.name + '\n' + d.title;
-    // The tags stay in sight when a long name is cut short.
-    const tags = [lifted && 'crew', r.codex && 'codex'].filter(Boolean);
-    if (tags.length) { nm.replaceChildren(el('span', 'ntext', nm.textContent), ...tags.map(t => el('span', 'tag ' + t, t))); nm.classList.add('tagged'); }
+    // The icon and the tag stay in sight when a long name is cut short.
+    nm.replaceChildren(appIcon(r.codex ? 'codex' : 'claude'), el('span', 'ntext', nm.textContent), ...(lifted ? [el('span', 'tag', 'crew')] : []));
     d.appendChild(nm);
     const repo = el('span', 'repo', clip(r.repo, REPO_LABEL_MAX));
     if (r.repo.length > REPO_LABEL_MAX) repo.title = r.repo + '\n' + d.title;

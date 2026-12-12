@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.49.0 — 2026-12-11
+**Every row says whose session it is, with a small icon before the name** (Aaron's pick, "Icon lane", e1211-74; branch `prototype/codex-mark`, 3878ae1).
+- Claude's burst in Claude orange (`#d97757`, `#c15f3c` on a light theme), Codex's `>_` prompt in the text color. It replaces the boxed **codex** tag, and stays at every width, where the tag stepped aside under 480px. Crew and Removed rows have it too; search results don't (they are all Claude's).
+- It costs each name 20px.
+- `docs/design.md` starts here: the panel's UI tier and its first locked look.
+
 ## 0.48.1 — 2026-12-11
 **A Codex row opens in the sidebar, and a window that can't open it says why** (Aaron's first click, 12-11; decision e1211-59).
 - **Where it opens.** 0.48.0 opened every Codex session as an editor tab. It now follows Claude Code's *Preferred Location* as Claude rows do: `sidebar` opens it in the Codex sidebar, and a session that already has its own tab is shown there. The sidebar is reached through the Codex extension's link handler (`vscode://openai.chatgpt/local/<id>`), so VS Code asks once whether to allow Codex links. If the link isn't taken, it opens as a tab.

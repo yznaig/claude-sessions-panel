@@ -73,7 +73,7 @@ body { font-family: var(--vscode-font-family); font-size: var(--vscode-font-size
    under 480px a time chip keeps the count of decisions but not the word, so rows never run off the edge. */
 #list, #dismissed { container-type: inline-size; }
 @container (max-width: 640px) { .row .repo { display: none; } }
-@container (max-width: 480px) { .row .chip .dec, .name .tag.codex { display: none; } }
+@container (max-width: 480px) { .row .chip .dec { display: none; } }
 .state.ready { color: var(--vscode-testing-iconPassed, #73c991); font-weight: 600; }
 .state.waiting { color: var(--vscode-charts-blue, #3794ff); font-weight: 600; }
 .state.busy, .state.watching { color: var(--vscode-progressBar-background, #0e70c0); }
@@ -216,6 +216,11 @@ h4 { margin: 10px 0 4px; font-weight: 600; color: var(--vscode-descriptionForegr
 .row.crewrow { font-size: 0.94em; }
 .row.crewrow:not(.waiting):not(.closable) { opacity: 0.82; }
 .row.crewrow:hover { opacity: 1; }
-.name.tagged { display: flex; align-items: center; min-width: 0; }
-.name.tagged .ntext { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+/* Whose session it is, a small icon before every name so the names line up (Icon lane, e1211-74):
+   Claude's burst in Claude orange, a step deeper on a light theme; Codex's prompt in the text color. */
+.row .name { display: flex; align-items: center; min-width: 0; }
+.name .app { flex: none; width: 14px; height: 14px; margin-right: 6px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.name .app.claude { color: #d97757; }
+.vscode-light .name .app.claude, .vscode-high-contrast-light .name .app.claude { color: #c15f3c; }
+.row .name .ntext { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .name .tag { flex: none;  font-size: 0.75em; letter-spacing: .05em; text-transform: uppercase; color: var(--vscode-descriptionForeground); border: 1px solid var(--vscode-panel-border); border-radius: 3px; padding: 0 4px; margin-left: 6px; font-weight: 400; vertical-align: 1px; }
