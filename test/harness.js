@@ -33,7 +33,7 @@ const vscodeStub = {
       return answer;
     },
     showWarningMessage: async (msg, ...rest) => {
-      if (!rest.some(x => x && x.modal)) return undefined;
+      if (!rest.some(x => x && x.modal)) { current.warned.push(msg); return rest.includes(current.warnPick) ? current.warnPick : undefined; }
       current.asked.push(msg);
       return current.confirm;
     },
@@ -54,7 +54,7 @@ const vscodeStub = {
   Uri: { from: u => ({ ...u, toString: () => `${u.scheme}://${u.authority}${u.path}` }), file: p => ({ fsPath: p }), joinPath: (u, ...a) => ({ fsPath: path.join(u.fsPath, ...a) }) },
   ConfigurationTarget: { Global: 1 },
   ViewColumn: { Active: -1 },
-  env: { clipboard: { readText: async () => '', writeText: async () => {} } },
+  env: { clipboard: { readText: async () => '', writeText: async () => {} }, uriScheme: 'vscode', openExternal: async uri => { current.links.push(String(uri)); return current.linkTaken; } },
 };
 const load = Module._load;
 Module._load = function (req, ...rest) { return req === 'vscode' ? vscodeStub : load.call(this, req, ...rest); };
@@ -193,6 +193,10 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
     this.refused = [];
     this.asked = [];
     this.told = [];
+    this.warned = [];
+    this.warnPick = undefined;
+    this.links = [];
+    this.linkTaken = true;
     this.opened = [];
     this.pick = undefined;
     this.quickPick = null;
@@ -285,6 +289,14 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
       replied(text) { event({ type: 'task_complete', turn_id: 't', last_agent_message: text }); },
       calls() { try { return fs.readFileSync(path.join(h.home, 'codex-calls'), 'utf8').trim().split('\n'); } catch { return []; } },
     };
+  }
+
+  // A Codex server this window's Codex extension started: a child of the extension host (this process).
+  windowCodex(command) {
+    const k = realSpawn('bash', ['-c', `exec -a '${command} -c x=true app-server' sleep 60`], { stdio: 'ignore' });
+    kids.add(k);
+    for (let i = 0; i < 200 && !fs.readFileSync(`/proc/${k.pid}/cmdline`, 'utf8').startsWith(command); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    return { end: () => new Promise(r => { k.on('exit', r); kill(k); kids.delete(k); }) };
   }
 
   // This machine's process domain, as Claude Code writes it in the registry.

@@ -9,6 +9,9 @@
 //   codex.stop(id) -> interrupts its turn and its subagents'; resolves to whether that worked, once the
 //   register says so too
 //
+//   windowServer() -> which Codex server this VS Code window talks to: 'shared', 'private' (its own, which
+//   can't open these sessions) or null (none started yet)
+//
 // A Codex session has no process of its own: the server loads it when someone writes in it and lets go
 // of it later, which changes nothing for you, so it is idle either way and never asleep. That is also
 // why the panel has no process to stop: the X interrupts a turn, and auto-close leaves it alone.
@@ -22,7 +25,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const cp = require('child_process');
-const { procStartOf } = require('./procs');
+const { procStartOf, childCommands } = require('./procs');
 const { FRESH, keepAsk, readOn } = require('./transcript');
 
 const AWAY_MS = 2 * 60e3;
@@ -127,4 +130,13 @@ class CodexSessions {
   }
 }
 
-module.exports = { CodexSessions, registerDir };
+// The Codex extension starts its server when the window starts and keeps it, so a window older than the
+// chatgpt.cliExecutable setting, or one whose bridge gave up, stays on a private server until it reloads.
+// Both extensions run in this window's extension host, so that server is a child of this process.
+function windowServer() {
+  const servers = childCommands(process.pid).filter(c => / app-server( |$)/.test(c));
+  if (!servers.length) return null;
+  return servers.some(c => c.includes('codex-shared')) ? 'shared' : 'private';
+}
+
+module.exports = { CodexSessions, registerDir, windowServer };

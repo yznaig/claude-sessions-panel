@@ -36,6 +36,22 @@ function stop(rec) {
   try { process.kill(rec.pid, 'SIGTERM'); return true; } catch { return false; }
 }
 
+// The command lines of a process's children ([] where there is no /proc).
+function childCommands(pid) {
+  let entries = [];
+  try { entries = fs.readdirSync('/proc'); } catch { return []; }
+  const out = [];
+  for (const e of entries) {
+    if (!/^\d+$/.test(e)) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${e}/stat`, 'utf8');
+      if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]) !== pid) continue;
+      out.push(fs.readFileSync(`/proc/${e}/cmdline`, 'utf8').split('\0').filter(Boolean).join(' '));
+    } catch { /* gone meanwhile */ }
+  }
+  return out;
+}
+
 // A background command (run_in_background, Monitor) is a shell child of the session started from
 // Claude Code's shell snapshot. MCP helpers are children too, but not started that way. One pass over
 // the process table for all the given pids: the ones with such a child.
@@ -56,4 +72,4 @@ function withBackgroundCommand(pids) {
   return found;
 }
 
-module.exports = { procStartOf, isHere, stop, withBackgroundCommand };
+module.exports = { procStartOf, isHere, stop, childCommands, withBackgroundCommand };

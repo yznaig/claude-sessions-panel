@@ -2854,6 +2854,41 @@ withHarness('a click opens a Codex session in the Codex editor, in the tab it al
   eq(h.executed.at(-1)[3].viewColumn, 2);
 });
 
+withHarness('a click opens a Codex session in the sidebar where Claude sessions open there', async h => {
+  const c = h.codex('cx', { status: 'idle' });
+  h.config.preferredLocation = 'sidebar';
+  h.start(); h.step();
+  await h.send({ type: 'focus', id: c.id });
+  same(h.links, [`vscode://openai.chatgpt/local/${c.id}`]);
+  same(h.executed.filter(x => x[0] === 'vscode.openWith'), []);
+  h.linkTaken = false;
+  await h.send({ type: 'focus', id: c.id });
+  eq(h.executed.at(-1)[0], 'vscode.openWith', 'a tab when the link is not taken');
+  const uri = h.executed.at(-1)[1]; h.linkTaken = true;
+  h.tabGroups = [{ viewColumn: 2, tabs: [{ input: { uri } }] }];
+  await h.send({ type: 'focus', id: c.id });
+  eq(h.links.length, 2, 'its own tab is shown instead'); eq(h.executed.at(-1)[3].viewColumn, 2);
+});
+
+withHarness('a window on its own Codex server offers a reload instead of a session it cannot open', async h => {
+  const c = h.codex('cx', { status: 'idle' });
+  Object.assign(h.config, { preferredLocation: 'sidebar', cliExecutable: '/x/codex/codex-shared' });
+  h.start(); h.step();
+  const old = h.windowCodex('/ext/openai.chatgpt/bin/codex');
+  await h.send({ type: 'focus', id: c.id });
+  same(h.links, []); same(h.executed.filter(x => x[0] === 'vscode.openWith'), []);
+  assert.ok(/Reload the window/.test(h.warned.at(-1)));
+  h.warnPick = 'Reload Window'; await h.send({ type: 'focus', id: c.id });
+  same(h.executed.at(-1), ['workbench.action.reloadWindow']);
+  h.config.cliExecutable = undefined; await h.send({ type: 'focus', id: c.id });
+  assert.ok(/chatgpt\.cliExecutable/.test(h.warned.at(-1)), 'a reload alone would not help'); eq(h.executed.filter(x => x[0] === 'workbench.action.reloadWindow').length, 1);
+  await old.end();
+  const joined = h.windowCodex('python3 -I /x/codex/codex-shared');
+  await h.send({ type: 'focus', id: c.id });
+  eq(h.links.length, 1);
+  await joined.end();
+});
+
 withHarness('the X on a working Codex session asks, then interrupts its turn, which is no reply', async h => {
   const c = h.codex('cx', { status: 'busy' }); c.asked('Audit the retry path');
   h.start(); h.step();

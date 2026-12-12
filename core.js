@@ -44,7 +44,7 @@ function sessionsDir() { return cfg().get('sessionsDir') || path.join(os.homedir
 
 const procs = require('./procs');
 const { HiveLog } = require('./hivelog');
-const { CodexSessions, registerDir } = require('./codex');
+const { CodexSessions, registerDir, windowServer } = require('./codex');
 const { procStartOf } = procs;
 
 function pidAlive(rec) {
@@ -759,13 +759,33 @@ function openSession(id) {
   return vscode.commands.executeCommand(cmd, id, undefined, undefined, undefined, undefined, { programmatic: 'honor-preferred-location' });
 }
 
-// A Codex session opens in the Codex extension's chat editor, as that extension opens one itself. One
-// already open in a tab is shown there, not in a second tab beside it.
+// Opens a Codex session where a Claude one would open: in the Codex sidebar when Claude Code's "Preferred
+// Location" is "sidebar", unless it already has its own tab, which is then shown. The sidebar is reached
+// through the Codex extension's own link handler, its only way in from outside; VS Code asks once whether
+// to allow that. A tab is the fallback when the link isn't taken.
+const CODEX = 'openai.chatgpt';
+const RELOAD_WINDOW = 'Reload Window';
 async function openCodex(id) {
+  if (windowServer() === 'private') return offerReload();
   const uri = vscode.Uri.from({ scheme: 'openai-codex', authority: 'route', path: `/local/${id}` });
   const open = vscode.window.tabGroups.all.find(g => g.tabs.some(t => t.input && t.input.uri && t.input.uri.toString() === uri.toString()));
+  if (!open && vscode.workspace.getConfiguration('claudeCode').get('preferredLocation') === 'sidebar') {
+    const link = vscode.Uri.from({ scheme: vscode.env.uriScheme, authority: CODEX, path: `/local/${id}` });
+    try { if (await vscode.env.openExternal(link)) return; } catch { /* a tab, then */ }
+  }
   await vscode.commands.executeCommand('vscode.openWith', uri, 'chatgpt.conversationEditor',
     { viewColumn: open ? open.viewColumn : vscode.ViewColumn.Active, preserveFocus: false, preview: false });
+}
+
+// This window's Codex is on a private server, which would answer "no rollout found" for every session
+// here. A reload joins it to the shared one, if the setting that does so is there.
+async function offerReload() {
+  if (!/codex-shared$/.test(vscode.workspace.getConfiguration('chatgpt').get('cliExecutable') || '')) {
+    vscode.window.showWarningMessage('This window\'s Codex runs on its own server, so it can\'t open this session. Set "chatgpt.cliExecutable" to this checkout\'s codex/codex-shared (README, "Codex on one server"), then reload the window.');
+    return;
+  }
+  const pick = await vscode.window.showWarningMessage('This window started its own Codex server, which can\'t open this session. Reload the window to join it to the shared one. A Claude reply in progress in this window is cut off by the reload.', RELOAD_WINDOW);
+  if (pick === RELOAD_WINDOW) await vscode.commands.executeCommand('workbench.action.reloadWindow');
 }
 
 // ---- snapshot for the sessions skill -------------------------------------------
