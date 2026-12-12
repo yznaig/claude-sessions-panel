@@ -271,7 +271,7 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
     const tool = path.join(this.home, 'fake-codex-shared');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(tool, `#!/bin/sh\necho "$*" >> ${this.home}/codex-calls\nexit ${stopWorks ? 0 : 1}\n`, { mode: 0o755 });
-    const rec = { sessionId: id, cwd, name: title, status, waitingFor: '', statusUpdatedAt: this.now, startedAt: this.now, loaded: true, ran: true,
+    const rec = { sessionId: id, cwd, name: title, status, waitingFor: '', statusUpdatedAt: this.now, startedAt: this.now, loaded: true, ran: true, named: true,
       path: path.join(this.home, id + '.codex.jsonl'), pid: process.pid, procStart: procStart(process.pid), tool };
     const write = () => fs.writeFileSync(path.join(dir, id + '.json'), J(rec));
     const event = payload => fs.appendFileSync(rec.path, J({ timestamp: new Date(this.now).toISOString(), ordinal: 1, type: 'event_msg', payload }) + '\n');
@@ -279,6 +279,7 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
     return {
       id, rec,
       set(st, extra = {}) { Object.assign(rec, { status: st, waitingFor: '', statusUpdatedAt: h.now }, extra); write(); },
+      gone() { fs.unlinkSync(path.join(dir, id + '.json')); },
       asked(text) { event({ type: 'task_started', turn_id: 't' }); event({ type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text }] } }); },
       replied(text) { event({ type: 'task_complete', turn_id: 't', last_agent_message: text }); },
       calls() { try { return fs.readFileSync(path.join(h.home, 'codex-calls'), 'utf8').trim().split('\n'); } catch { return []; } },

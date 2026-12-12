@@ -5,9 +5,12 @@
 - **What you see.** A Codex session on the shared server is listed beside the Claude ones with a small **codex** tag: running, needs you, response ready, idle, with the same sounds and badge, time chip, folders, colors, notes and recap line. A click opens it in the Codex editor, in the tab it already has if there is one. In a narrow panel the tag steps aside for the name; the tooltip says it.
 - **Where it comes from.** `codex/codex-shared` now keeps a register, `~/.claude/codex-sessions/<id>.json`, as Claude Code keeps `~/.claude/sessions`. One writer (the user unit `codex-shared-register`, started with the server by whoever uses it) hears every session's status from the server. So a session that started and finished while VS Code was closed is there when it opens, and the hive can read the same files. The panel never asks the server for its list: the runner's thousands of sessions are on the same login, and that takes seconds.
 - **No second list.** `codex.js` gives Codex sessions the shapes the panel already reads (a registry record, a transcript), so `sessions.js` has three lines about Codex: it has no process to stop, its X can still cut off work, and it never carries on a Claude session.
+- **A subagent's question shows on its session.** Codex reports a permission prompt of a subagent on the subagent alone, so its parent would read as running while it waits for you. The register shows it on the parent.
+- **While the register's writer restarts**, a running row stays as it was and no "ready" is drawn from the gap; after two minutes without one it is idle. A writer running older code is replaced by the next thing that uses the server.
+- **`ensure()` no longer replaces a server that answers** unless the server says nothing is working (before: any slow or refused read of one session counted as "server gone" and could have stopped the others' turns).
 - **The X** on a working Codex session asks, then interrupts the turn (`codex-shared --stop`). If that fails the row stays and says so.
 - **Not yet:** search and Alt+Q cover Claude sessions only.
-- Tests: 213 panel (+8), 16 codex-shared (+6).
+- Tests: 217 panel (+12), 22 codex-shared (+12).
 
 ## codex-shared — 2026-12-11
 **VS Code's Codex, the panel and the hive share one Codex server on HIRE's login** (decisions e1211-59, e1211-60; codex-panel plan step 1).

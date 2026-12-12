@@ -11,6 +11,10 @@
 // A Codex session has no process of its own: the server loads it when someone writes in it and lets go
 // of it later, which changes nothing for you, so it is idle either way and never asleep. That is also
 // why the panel has no process to stop: the X interrupts a turn, and auto-close leaves it alone.
+//
+// While the register's writer is away (it restarts by itself), its last word stands, marked `unsure`: a
+// session it called running may have finished or not, so the list draws no "ready" from it. After
+// UNSURE_MS without a writer the server is gone too, and the session is idle.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -19,6 +23,7 @@ const cp = require('child_process');
 const { procStartOf } = require('./procs');
 const { FRESH, keepAsk, readOn } = require('./transcript');
 
+const UNSURE_MS = 2 * 60e3;
 const registerDir = () => path.join(os.homedir(), '.claude', 'codex-sessions');
 // A message another session sent, as the hive hands it over.
 const PEER = /<cross-session-message([^>]*)>([\s\S]*?)(?:<\/cross-session-message>|$)/;
@@ -47,24 +52,40 @@ function scanLine(entry, line) {
 }
 
 class CodexSessions {
-  constructor() { this.recs = new Map(); this.read = new Map(); this.regs(); }
+  constructor() {
+    this.recs = new Map();
+    this.read = new Map();
+    this.goneAt = new Map(); // a writer's "pid start" -> when it was first found gone
+    this.regs();
+    for (const k of this.goneAt.keys()) this.goneAt.set(k, 0); // gone before this panel started
+  }
+
+  writerGone(r) {
+    if (String(procStartOf(r.pid)) === String(r.procStart)) return null;
+    const k = `${r.pid} ${r.procStart}`;
+    if (!this.goneAt.has(k)) this.goneAt.set(k, Date.now());
+    return Date.now() - this.goneAt.get(k);
+  }
 
   regs() {
     const dir = registerDir();
     let files = [];
-    try { files = fs.readdirSync(dir).filter(f => f.endsWith('.json')); } catch { /* not set up */ }
-    this.recs = new Map();
+    // Only a file that is gone takes its session off the list; one that can't be read now keeps its last word.
+    let held = this.recs;
+    try { files = fs.readdirSync(dir).filter(f => f.endsWith('.json')); held = new Map(); } catch (e) { if (e.code === 'ENOENT') held = new Map(); }
     for (const f of files) {
       let r;
-      try { r = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch { continue; }
+      try { r = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); }
+      catch (e) { r = e.code === 'ENOENT' ? null : this.recs.get(f.slice(0, -5)); }
       if (!r || !r.sessionId || !r.status) continue;
-      // Its writer gone, nobody can say it still runs.
-      if (r.status !== 'idle' && String(procStartOf(r.pid)) !== String(r.procStart)) Object.assign(r, { status: 'idle', waitingFor: '' });
-      this.recs.set(r.sessionId, r);
+      const gone = r.status === 'idle' ? null : this.writerGone(r);
+      if (gone !== null) { r.unsure = true; if (gone > UNSURE_MS) Object.assign(r, { status: 'idle', waitingFor: '' }); }
+      held.set(r.sessionId, r);
     }
+    this.recs = held;
     return [...this.recs.values()].map(r => ({
       sessionId: r.sessionId, cwd: r.cwd, name: r.name, status: r.status, waitingFor: r.waitingFor,
-      statusUpdatedAt: r.statusUpdatedAt, startedAt: r.startedAt, kind: 'codex', entrypoint: 'codex', codex: true,
+      statusUpdatedAt: r.statusUpdatedAt, startedAt: r.startedAt, kind: 'codex', entrypoint: 'codex', codex: true, unnamed: !r.named, unsure: !!r.unsure,
     }));
   }
   has(id) { return this.recs.has(id); }

@@ -2861,6 +2861,10 @@ withHarness('the X on a working Codex session asks, then interrupts its turn', a
   eq(h.row('cx').dismissed, false); same(c.calls(), []);
   h.confirm = 'Stop and remove'; await h.send({ type: 'dismiss', id: c.id });
   eq(h.row('cx').dismissed, true); same(c.calls(), ['--stop ' + c.id]);
+  h.takeSounds(); h.step(); c.set('idle'); h.step();
+  eq(h.row('cx').dismissed, true, 'its turn ending is no reply'); same(h.takeSounds(), []); eq(h.badge, 0);
+  c.set('busy'); h.step();
+  eq(h.row('cx').dismissed, false, 'a new turn brings it back');
 });
 
 withHarness('a Codex session that could not be stopped stays listed', async h => {
@@ -2902,4 +2906,41 @@ withHarness('a Codex session gets its ASKED / NOW line from its own file', async
   h.start(); await h.recapsDone(); h.refresh();
   same(h.row('cx').recap, { asked: 'Audit the retry path', now: 'Two gaps found' });
   assert.match(h.recapCalls()[0], /\(message from session desk-9\) also the queue/);
+});
+
+withHarness('while the register\'s writer restarts, a running Codex session stays running and its real end is the one that counts', h => {
+  const c = h.codex('cx', { status: 'busy' });
+  const alive = c.rec.procStart;
+  h.start(); h.takeSounds();
+  c.set('busy', { procStart: '1' }); h.step();
+  eq(h.row('cx').status, 'busy'); same(h.takeSounds(), []);
+  c.set('busy', { procStart: alive }); h.step(); same(h.takeSounds(), []);
+  c.set('idle'); h.step();
+  eq(h.row('cx').attention, 'ready'); same(h.takeSounds(), ['ready']);
+});
+
+withHarness('a Codex session whose register stays without a writer ends up idle, with no ready', h => {
+  const c = h.codex('cx', { status: 'waiting' });
+  h.start(); h.takeSounds();
+  c.set('waiting', { procStart: '1' }); h.step();
+  eq(h.row('cx').attention, 'waiting');
+  h.step(3 * 60e3);
+  eq(h.row('cx').status, 'idle'); eq(h.row('cx').attention, null); same(h.takeSounds(), []);
+});
+
+withHarness('a Codex session out of the register leaves the panel, filed in a folder or not', async h => {
+  const a = h.codex('a'), b = h.codex('b');
+  h.start();
+  h.answers.push('Audits'); await h.send({ type: 'newFolder', id: b.id });
+  a.gone(); b.gone(); h.step();
+  eq(h.row('a'), undefined); eq(h.row('b'), undefined);
+  h.restart();
+  eq(h.row('a'), undefined); eq(h.row('b'), undefined);
+});
+
+withHarness('an unnamed Codex session is not crew because its prompt starts like a crew name', h => {
+  const c = h.codex('cx', { status: 'busy', title: 'kit-lead-104 asked: check the gate' });
+  c.set('busy', { named: false });
+  h.start(); c.set('idle', { named: false }); h.step();
+  eq(h.row('cx').crew, false); eq(h.row('cx').attention, 'ready');
 });

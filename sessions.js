@@ -4,7 +4,7 @@
 //   const list = new SessionList({ store, transcripts, procs, hive, autoColors, scope, now, removedClearMs, autoCloseMs, live, ended }, carried)
 //   list.observe(registry, trail) -> sounds to play ('ready' | 'waiting'), for this window's sessions only;
 //   also stops sessions quiet for autoCloseMs
-//   list.act({ type, id, folder, name, to, stop, areas })   ack | mark | keep | dismiss | restore | move | addFolder | renameFolder | deleteFolder | setAreas
+//   list.act({ type, id, folder, name, to, stop, areas, on })   ack | mark | keep | cut | dismiss | restore | move | addFolder | renameFolder | deleteFolder | setAreas
 //   list.knownAreas() -> the hive's areas, newest first, each with the folder it files into ('' = none)
 //   list.areasOf(folder) -> the hive areas a folder files ([{ workspace, area }])
 //   list.newAreaOffer() -> a hive area first taken since the panel started offering, with no folder and
@@ -280,7 +280,7 @@ class Folders {
       if (e.name !== f.entry.name || e.cwd !== f.entry.cwd || e.since - f.entry.since > FILED_COPY_STALE_MS) { f.entry = e; changed = true; }
     }
     for (const [id, f] of [...this.filed]) {
-      if (liveIds.has(id) || !isClosed(id, f.entry.cwd)) continue;
+      if (liveIds.has(id) || !(f.entry.codex || isClosed(id, f.entry.cwd))) continue;
       this.filed.delete(id); changed = true;
     }
     if (changed) this.save();
@@ -456,6 +456,7 @@ class SessionList {
     this.colors = new Colors(store);
     this.notes = new Notes(store);
     this.carriedOn = new CarriedOn(store);
+    this.cut = new Set();  // Codex sessions whose turn the X is interrupting (act 'cut'), until they are idle
     this.stuck = new Map(); // pid -> when a stop of it did not take
     this.saved = new Saved(store, scope, carried, upgrade, id => this.asleep.has(id) || !!this.parkedJob(id));
     this.folders = new Folders(store);
@@ -469,7 +470,8 @@ class SessionList {
     const starts = this.noRemovedList();
     return (Array.isArray(starts) ? starts : NO_REMOVED_LIST).map(s => String(s).toLowerCase()).filter(Boolean);
   }
-  isCrew(r) { return !!crewStart(this.crewStarts(), [r.name, this.transcripts.displayName(r)]); }
+  // An unnamed Codex session shows its first prompt as its name, which says nothing about its job.
+  isCrew(r) { return !r.unnamed && !!crewStart(this.crewStarts(), [r.name, this.transcripts.displayName(r)]); }
 
   handOver() {
     return { prevStatus: [...this.prevStatus], attention: [...this.attention], greenTurn: [...this.greenTurn], readyTurn: [...this.readyTurn], readyAt: [...this.readyAt], ...this.saved.handOver() };
@@ -525,6 +527,18 @@ class SessionList {
       const prev = this.prevStatus.get(id);
       const t = this.transcripts.readTranscript(r);
       const crew = this.isCrew(r);
+      // Nobody can say what it does now (codex.js): what it was stands, and no reply is read from the change.
+      if (r.unsure) {
+        if (status === 'idle') { this.prevStatus.set(id, status); if (this.attention.get(id) === 'waiting') this.attention.delete(id); }
+        continue;
+      }
+      // You stopped its turn with the X: ending it is no reply, and nothing to bring the row back for.
+      if (this.cut.has(id)) {
+        this.prevStatus.set(id, status);
+        this.attention.delete(id);
+        if (status === 'idle') this.cut.delete(id);
+        continue;
+      }
       // Blue lasts as long as the dialog: answered, cancelled or gone, it goes.
       if (status !== 'waiting' && this.attention.get(id) === 'waiting') this.attention.delete(id);
       if (status === 'idle' && t.closed) {
@@ -590,7 +604,7 @@ class SessionList {
       entry: this.entryOf(r, now),
       keep: !this.removed.has(r.sessionId) && !((r.status || 'idle') === 'idle' && this.transcripts.readTranscript(r).closed),
     }));
-    const isGhost = (id, e) => (now - (e.since || e.startedAt || 0) > GHOST_MS && !this.transcripts.readTranscript({ sessionId: id, cwd: e.cwd }).file);
+    const isGhost = (id, e) => e.codex || (now - (e.since || e.startedAt || 0) > GHOST_MS && !this.transcripts.readTranscript({ sessionId: id, cwd: e.cwd }).file);
     const gone = this.carryOn(regs, now);
     this.closedToRemoved();
     this.saved.rebuild({ live, liveIds: this.liveIds, isRemoved: id => this.removed.has(id) || gone.has(id), isClosed, isGhost, now });
@@ -870,6 +884,7 @@ class SessionList {
       case 'ack': this.attention.delete(a.id); this.asleep.clearReady(a.id); break;
       case 'keep': this.kept.toggle(a.id); break;
       case 'park': this.parked.toggle(a.id); break;
+      case 'cut': if (a.on) this.cut.add(a.id); else this.cut.delete(a.id); break;
       case 'sleep': this.stop(this.reg(a.id)); break;
       case 'color': this.colors.set(a.id, a.color); break;
       case 'note': this.notes.set(a.id, a.text); break;
@@ -930,7 +945,7 @@ class SessionList {
     if (relayedTo) attention = 'relayed';
     attention = (a && this.marked(attention, 'asleep', mark)) || attention;
     return {
-      id: e.id, pid: null, codex: !!e.codex, name: this.transcripts.displayName({ sessionId: e.id, cwd: e.cwd, name: e.name }), cwd: e.cwd,
+      id: e.id, pid: null, name: this.transcripts.displayName({ sessionId: e.id, cwd: e.cwd, name: e.name }), cwd: e.cwd,
       repo: path.basename(e.cwd) || '?', status: a ? 'asleep' : 'offline', attention, dismissed, handle: e.handle || '',
       waitingFor: '', since: e.since, startedAt: e.startedAt || e.since, closed: false, folder: this.folders.of(e.id),
       keep: kept.has(e.id), stopping: false, canStop: !!a, parked: parked.has(e.id),
@@ -988,6 +1003,7 @@ class SessionList {
       if (this.liveIds.has(e.id) || gone.has(e.id) || this.saved.endedHere(e.id, e.cwd, this.liveIds)) continue;
       const dismissed = this.removed.has(e.id);
       if (!dismissed && !this.saved.listed.has(e.id)) continue;
+      if (e.codex) continue; // out of Codex's register: archived, deleted, or only opened to read
       if (dismissed && this.removed.expired(e.id, now, clearMs)) continue;
       if (!shown(e.cwd)) continue;
       if (this.crewFinished(e) || this.spent(e)) continue;
@@ -1016,7 +1032,7 @@ class SessionList {
       if (dismissed && this.removed.expired(id, now, clearMs)) continue;
       const t = this.transcripts.readTranscript(r);
       rows.push({
-        id, pid: r.pid, codex: !!r.codex, name: this.transcripts.displayName(r), cwd: r.cwd || '',
+        id, pid: r.pid, codex: !!r.codex, unnamed: !!r.unnamed, name: this.transcripts.displayName(r), cwd: r.cwd || '',
         repo: path.basename(r.cwd || '') || '?', status, attention, dismissed, handle: r.name || '',
         waitingFor: r.waitingFor || '', endedAsking: r.endedAsking || '', since, startedAt: r.startedAt || since,
         closed: status === 'idle' && t.closed, folder: this.folders.of(id),
@@ -1042,7 +1058,7 @@ class SessionList {
     // shown there, `crewLead` puts kit leads first.
     const cut = this.crewStarts();
     for (const x of rows) {
-      const start = crewStart(cut, [x.handle, x.name]);
+      const start = x.unnamed ? '' : crewStart(cut, [x.handle, x.name]);
       x.crew = !!start;
       x.crewLead = !!start && start.startsWith('kit-lead');
       x.short = start ? crewShort(x.name, crewStart(cut, [x.name]) || start) : x.name;

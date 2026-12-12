@@ -434,8 +434,7 @@ class Provider {
       return null;
     }
     const reg = this.list.reg(id);
-    const row = this.list.rows(true).find(r => r.id === id);
-    if (row && row.codex) { await openCodex(id); return null; }
+    if (reg && reg.codex) { await openCodex(id); return null; }
     if (!reg) return this.wakeIn(id);
     if (reg.kind !== 'bg') return id;
     const job = reg.jobId || String(reg.sessionId).slice(0, 8);
@@ -638,7 +637,9 @@ class Provider {
         STOP_AND_REMOVE, REMOVE_ONLY);
       if (!pick) return;
       stop = pick === STOP_AND_REMOVE;
+      if (stop && codex) this.list.act({ type: 'cut', id, on: true });
       if (stop && codex && !(await this.codex.stop(id))) {
+        this.list.act({ type: 'cut', id, on: false });
         vscode.window.showWarningMessage(`Claude Sessions: couldn't stop "${row.name}", so it stays listed. Open it to stop it there.`);
         return;
       }

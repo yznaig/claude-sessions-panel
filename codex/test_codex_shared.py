@@ -253,9 +253,96 @@ class Shared(unittest.TestCase):
         self.assertEqual(ran[0][-1], '--register')
         with open(self.m.REGISTER_LOCK, 'a') as f:
             fcntl.flock(f, fcntl.LOCK_EX)
+            f.write(self.m.version_stamp())
+            f.flush()
             self.real_start_register()
-            self.m.register()  # ends at once
-        self.assertEqual(len(ran), 1)
+            self.m.register()  # ends
+            self.assertEqual(len(ran), 1)
+            f.truncate(0)
+            f.write('/older/codex-shared 1')
+            f.flush()
+            self.real_start_register()
+        self.assertEqual([ran[1][2], ran[1][3], ran[2][-1]], ['stop', 't-register', '--register'])
+
+    def test_a_subagents_question_shows_on_its_session(self):
+        reg = self.register()
+        for tid, more in (('a', {}), ('b', {'parentThreadId': 'a'}), ('c', {'parentThreadId': 'b'})):
+            self.thread(tid, **more)
+            self.status(reg, tid, 'active')
+        self.status(reg, 'c', 'active', 'waitingOnApproval')
+        self.assertEqual((self.on_disk('a')['status'], self.on_disk('a')['waitingFor']), ('waiting', 'your permission'))
+        self.status(reg, 'c', 'active')
+        self.assertEqual(self.on_disk('a')['status'], 'busy')
+        self.status(reg, 'c', 'active', 'waitingOnApproval')
+        self.status(reg, 'c', 'notLoaded')
+        self.assertEqual(self.status(reg, 'a', 'idle'), ('idle', ''))
+        self.assertEqual((self.on_disk('b'), self.on_disk('c')), (None, None))
+
+    def test_a_refused_read_loses_no_session(self):
+        reg = self.register()
+        self.thread('a')
+        real, tries = self.client.call, []
+
+        def call(m, p):
+            tries.append(p)
+            if len(tries) == 1:
+                raise self.m.Refused('busy')
+            return real(m, p)
+        self.client.call = call
+        self.assertEqual(self.status(reg, 'a', 'active', 'waitingOnApproval'), ('waiting', 'your permission'))
+        self.client.threads = {'a': {'id': 'a', 'status': {'type': self.m.UNREADABLE}}}
+        reg.catch_up(self.client)
+        self.assertEqual(self.on_disk('a')['status'], 'waiting')  # loaded, though nothing more is known
+
+    def test_the_writer_outlives_a_lost_connection_and_ends_without_a_server(self):
+        self.m.GONE_S = 0.5
+        seen = []
+        self.m.time = type('T', (), {'time': staticmethod(self.m.time.time), 'sleep': staticmethod(lambda s: None)})
+
+        class C:
+            def __init__(c, name):
+                seen.append(name)
+                if len(seen) > 3:
+                    raise self.m.Down('gone')
+
+            def sessions(c):
+                return [self.thread('a', 'active')]
+
+            def heard(c):
+                raise BrokenPipeError
+        self.register()
+        self.m.Client = C
+        self.m.register()
+        self.assertGreater(len(seen), 3)
+        self.assertEqual(self.on_disk('a')['status'], 'idle')
+
+    def test_quiet_sessions_leave_after_a_while_on_a_server_that_stays_up(self):
+        reg = self.register()
+        self.thread('a')
+        self.status(reg, 'a', 'active')
+        self.status(reg, 'a', 'notLoaded')
+        reg.put('a', statusUpdatedAt=0)
+        reg.swept = 0
+        reg.take(self.client, {'method': 'account/updated', 'params': {}})
+        self.assertIsNone(self.on_disk('a'))
+
+    def test_a_server_that_answers_is_not_replaced_over_a_failed_read(self):
+        FakeServer(self.m.SOCK, '0.177.0')
+        calls = []
+        self.m.launch = lambda: calls.append(1)
+
+        def broken(c):
+            raise self.m.Down('thread/read: timed out')
+        self.m.Client.sessions = broken
+        self.m.ensure()
+        self.m.Client.sessions = lambda c: [{'status': {'type': self.m.UNREADABLE}}]
+        self.m.ensure()
+        self.assertEqual(calls, [])
+
+    def test_stop_never_starts_a_server(self):
+        self.m.launch = lambda: self.fail('launched')
+        with self.assertRaises(self.m.Down):
+            self.m.stop('a')
 
 
 if __name__ == '__main__':

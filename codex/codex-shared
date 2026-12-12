@@ -54,6 +54,13 @@ class Down(Exception):
     """The shared server can't be reached or gave no answer."""
 
 
+class Refused(Down):
+    """It answered one call with an error; the connection is fine."""
+
+
+UNREADABLE = 'unreadable'  # the status of a session whose record the server wouldn't give
+
+
 def order(version):
     """0.177.3 after 0.177.0-alpha.2.1; a release after its own pre-releases."""
     main, _, pre = version.partition('-')
@@ -150,7 +157,7 @@ class Client:
                 d = json.loads(raw)
                 if d.get('id') == self.n and 'method' not in d:
                     if 'error' in d:
-                        raise Down(f"{method}: {d['error'].get('message')}")
+                        raise Refused(f"{method}: {d['error'].get('message')}")
                     return d['result']
                 self.events.append(d)
         except OSError as e:
@@ -170,7 +177,13 @@ class Client:
 
     def sessions(self):
         ids = self.call('thread/loaded/list', {})['data']
-        return [self.call('thread/read', {'threadId': i, 'includeTurns': False})['thread'] for i in ids]
+        out = []
+        for i in ids:
+            try:
+                out.append(self.call('thread/read', {'threadId': i, 'includeTurns': False})['thread'])
+            except Refused:
+                out.append({'id': i, 'status': {'type': UNREADABLE}})
+        return out
 
 
 def server_version(client):
@@ -213,11 +226,16 @@ def ensure():
         alone = False
     try:
         c = Client(timeout=10)
-        stale = alone and server_version(c) != newest()[0] \
-            and not any(t['status']['type'] == 'active' for t in c.sessions())
-        c.w.s.close()
     except Down:
         stale = True
+    else:
+        # It answers, so it is replaced only when it says that nothing is working on it.
+        try:
+            stale = alone and server_version(c) != newest()[0] \
+                and not any(t['status']['type'] in ('active', UNREADABLE) for t in c.sessions())
+        except Down:
+            stale = False
+        c.w.s.close()
     if stale:
         if not alone:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -234,12 +252,16 @@ def ensure():
 
 
 def start_register():
-    """The register's writer runs whenever the server is in use: whoever needs the server starts it too."""
-    with open(REGISTER_LOCK, 'a') as f:
+    """The register's writer runs whenever the server is in use: whoever needs the server starts it too, and
+    replaces one that runs older code than this."""
+    with open(REGISTER_LOCK, 'a+') as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            return  # running
+            f.seek(0)
+            if f.read() == version_stamp():
+                return
+            subprocess.run(['systemctl', '--user', 'stop', f'{UNIT}-register'], capture_output=True)
     env = {k: os.environ[k] for k in ('CODEX_SHARED_HOME', 'CODEX_SHARED_UNIT', 'CODEX_SHARED_REGISTER',
                                       'XDG_RUNTIME_DIR') if os.environ.get(k)}
     subprocess.run(['systemd-run', '--user', '--quiet', '--collect', f'--unit={UNIT}-register',
@@ -257,7 +279,9 @@ class Register:
             start = f.read().rpartition(')')[2].split()[19]
         # a reader takes a session as running only while this process is there to say otherwise
         self.writer = {'pid': os.getpid(), 'procStart': start, 'tool': os.path.realpath(__file__)}
-        self.recs, self.skip = {}, set()
+        self.recs, self.skip, self.swept = {}, set(), time.time()
+        self.parent = {}  # subagent -> the session that started it
+        self.said = {}    # id, subagents' too -> (working, what it asks of the user)
         for p in glob.glob(REGISTER + '/*.json'):
             try:
                 with open(p) as f:
@@ -285,26 +309,46 @@ class Register:
         """Who it is, from the server's own record. Its status comes with `status`."""
         tid = thread['id']
         source = thread.get('source')
-        if thread.get('ephemeral') or thread.get('parentThreadId') or isinstance(source, dict) and 'subAgent' in source:
+        if thread.get('parentThreadId'):
+            self.parent[tid] = thread['parentThreadId']
+            return
+        if thread.get('ephemeral') or isinstance(source, dict) and 'subAgent' in source:
             self.skip.add(tid)
             return
         name = ' '.join((thread.get('name') or thread.get('preview') or '').split())[:80]
         self.put(tid, cwd=thread.get('cwd') or '', name=name or self.recs.get(tid, {}).get('name', ''),
                  named=bool(thread.get('name')), path=thread.get('path'), startedAt=thread['createdAt'] * 1000)
 
+    def root(self, tid):
+        for _ in range(20):
+            if tid not in self.parent:
+                break
+            tid = self.parent[tid]
+        return tid
+
     def status(self, tid, status):
-        if tid not in self.recs:
-            return
+        """A subagent's question shows on the session you see: Codex reports it on the subagent alone."""
         kind, flags = status['type'], status.get('activeFlags') or []
         if kind == 'notLoaded':
             return self.unload(tid)
         asks = 'your permission' if 'waitingOnApproval' in flags else 'your answer' if 'waitingOnUserInput' in flags else ''
-        now = 'waiting' if asks else 'busy' if kind == 'active' else 'idle'
-        rec = self.recs[tid]
+        self.said[tid] = (kind == 'active', asks)
+        self.show(self.root(tid))
+
+    def show(self, tid):
+        rec = self.recs.get(tid)
+        if not rec or tid not in self.said:
+            return
+        working, asks = self.said[tid]
+        asks = asks or next((a for t, (_, a) in self.said.items() if a and self.root(t) == tid), '')
+        now = 'waiting' if asks else 'busy' if working else 'idle'
         at = rec['statusUpdatedAt'] if rec.get('status') == now else int(time.time() * 1000)
         self.put(tid, status=now, waitingFor=asks, statusUpdatedAt=at, loaded=True, ran=rec.get('ran') or now != 'idle')
 
     def unload(self, tid):
+        self.said.pop(tid, None)
+        if tid in self.parent:
+            return self.show(self.root(tid))
         rec = self.recs.get(tid)
         if not rec:
             return
@@ -316,66 +360,95 @@ class Register:
     def catch_up(self, client):
         """What changed while nobody wrote: the server's sessions as they are, every other one not loaded."""
         threads = client.sessions()
-        for t in threads:
-            new = t['id'] not in self.recs
-            self.see(t)
-            self.status(t['id'], t['status'])
-            if new and t['id'] in self.recs and time.time() - t['updatedAt'] < 1800:
-                self.put(t['id'], ran=True)  # it did its turn just before this started
         here = {t['id'] for t in threads}
+        for tid in (set(self.recs) | set(self.said)) - here:
+            self.unload(tid)
+        threads = [t for t in threads if t['status']['type'] != UNREADABLE]
+        new = {t['id'] for t in threads} - set(self.recs)
+        for t in threads:
+            self.see(t)
+        for t in threads:
+            self.status(t['id'], t['status'])
+            if t['id'] in new and t['id'] in self.recs and time.time() - t['updatedAt'] < 1800:
+                self.put(t['id'], ran=True)  # it did its turn just before this started
+        self.sweep()
+
+    def sweep(self):
+        self.swept = time.time()
         for tid, rec in list(self.recs.items()):
-            if tid not in here:
-                self.unload(tid)
-            if time.time() * 1000 - rec.get('statusUpdatedAt', 0) > KEEP_DAYS * 86400e3 and tid not in here:
+            if not rec.get('loaded') and time.time() * 1000 - rec.get('statusUpdatedAt', 0) > KEEP_DAYS * 86400e3:
                 self.drop(tid)
 
     def take(self, client, event):
+        if time.time() - self.swept > 86400:
+            self.sweep()
         method, p = event.get('method', ''), event.get('params') or {}
         tid = p.get('threadId')
         if method == 'thread/started':
+            tid = p['thread']['id']
             self.see(p['thread'])
-            self.status(p['thread']['id'], p['thread']['status'])
+            if tid not in self.skip:
+                self.status(tid, p['thread']['status'])
         elif not tid or tid in self.skip:
             return
         elif method == 'thread/status/changed':
-            if p['status']['type'] != 'notLoaded' and (tid not in self.recs or not self.recs[tid].get('named')):
+            if p['status']['type'] != 'notLoaded' and tid not in self.parent and not self.recs.get(tid, {}).get('named'):
                 self.look(client, tid)
-            self.status(tid, p['status'])
+            if tid not in self.skip:
+                self.status(tid, p['status'])
         elif method == 'thread/name/updated':
             self.look(client, tid)
         elif method == 'thread/closed':
             self.unload(tid)
         elif method in ('thread/archived', 'thread/deleted'):
+            self.unload(tid)
             self.drop(tid)
 
     def look(self, client, tid):
-        try:
-            self.see(client.call('thread/read', {'threadId': tid, 'includeTurns': False})['thread'])
-        except Down:
-            if tid not in self.recs:
-                self.skip.add(tid)
+        """Reads who it is. A refused read is tried again: missing this event could hide a question for you."""
+        for wait in (0.2, 0.5, 0):
+            try:
+                return self.see(client.call('thread/read', {'threadId': tid, 'includeTurns': False})['thread'])
+            except Refused:
+                time.sleep(wait)
+
+
+def version_stamp():
+    return f'{os.path.realpath(__file__)} {os.stat(__file__).st_mtime_ns}'
 
 
 def register():
     """Writes the register for as long as there is a server; a second one ends at once."""
-    lock = open(REGISTER_LOCK, 'a')
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    lock = open(REGISTER_LOCK, 'a+')
+    for _ in range(10):  # someone may only be checking whether this runs
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
         return
+    lock.truncate(0)
+    lock.write(version_stamp())
+    lock.flush()
     reg, last = Register(), time.time()
     while time.time() - last < GONE_S:
         try:
             c = Client('codex_register')
-            reg.catch_up(c)
-            for event in c.heard():
-                reg.take(c, event)
         except (Down, OSError):
             time.sleep(1)
             continue
-        for tid in list(reg.recs):  # the server closed: nothing is running on it
-            reg.unload(tid)
+        try:
+            reg.catch_up(c)
+            for event in c.heard():
+                reg.take(c, event)
+        except (Down, OSError, struct.error):
+            pass
+        # A lost connection says nothing about the sessions; the next one does.
         last = time.time()
+        time.sleep(0.2)
+    for tid in list(reg.recs):
+        reg.unload(tid)
 
 
 def bridge():
@@ -443,12 +516,10 @@ def send(tid, text):
 
 
 def stop(tid):
-    lock = ensure()
-    c = Client()
+    c = Client()  # never starts or replaces a server: with none, nothing is running to stop
     turns = c.call('thread/turns/list', {'threadId': tid, 'limit': 1, 'sortDirection': 'desc'})['data']
     if turns and turns[0]['status'] == 'inProgress':
         c.call('turn/interrupt', {'threadId': tid, 'turnId': turns[0]['id']})
-    lock.close()
 
 
 def status():
