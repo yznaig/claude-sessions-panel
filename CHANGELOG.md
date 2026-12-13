@@ -1,5 +1,12 @@
 # Changelog
 
+## session-trail 0.38.0 — 2026-12-13
+**A job put off stays listed until it is closed, and a hand-off's map can't go stale quietly** (decisions e1213-33, -34, -40 to -43, -45, -47, -72). The extension is unchanged.
+- **Why.** Measured on 35 hand-offs: the file is 5% of what a successor reads in its first 20 steps; the hunting is the cost. The one loss found was a chain of pointers: kit-lead-101 wrote down four jobs due when the runner resumes, seven later hand-offs said "the block stands", and the jobs fell off.
+- **Promises** (`promises.py`). `hive.py promise "<one job>"` records one and prints its id; every successor's brief lists its chain's open ones, with id and source; a done line closes one by its id and its own proof, which the hive looks up (a commit, file or check newer than the promise, or the decision that dropped it). Four fixed shapes, one id to a line, no free words; a line meant as one that doesn't hold refuses the hand-off. `promise --done` closes one without a hand-off; a finished sub-session's pass to its parent too; `promise --take` picks up a gone session's. HIRE's Desk keeps `desk.py`'s own.
+- **Not read out of prose.** A first version (branch `handoff-promises`, never merged) found promises and done lines in what sessions write; six outside reads each found new wordings that lost a job or took one off wrongly. Each of their cases has a test here.
+- **The map** (`maps.py`). `map: <path>` names a goal's one map. The spawn refuses a closed map or one that names a missing file, and fills its tables' "What it holds" from each file's own description line. The goal's final debrief closes it. Fleet's own map passes.
+
 ## session-trail 0.37.0 and codex/reader — 2026-12-13
 **One question to the other model, in one call** (decision e1211-59; codex-panel plan step 5). The extension is unchanged.
 - **`codex/reader --on codex|claude --cwd <folder>`** takes a brief on stdin and prints a report, in one shape from either agent (answer, findings with their evidence, not checked), so one brief can go to both. Claude Code sessions are told of it in their startup list; a Codex session has it as its `reader` tool.
