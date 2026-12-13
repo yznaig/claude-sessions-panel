@@ -36,6 +36,7 @@ import fcntl
 import glob
 import json
 import os
+import random
 import re
 import shlex
 import socket
@@ -76,6 +77,10 @@ FEATURES = ['-c', 'features.hooks=true', '-c', 'features.code_mode_host=true', '
 
 class Down(Exception):
     """The shared server can't be reached or gave no answer."""
+
+
+class Silent(Down):
+    """It is there and did not answer in time: it may be at work."""
 
 
 class Unguarded(Down):
@@ -128,7 +133,7 @@ class Wire:
             while self.f.readline().strip():
                 pass
         except OSError as e:
-            raise Down(str(e)) from None
+            raise (Silent if isinstance(e, TimeoutError) else Down)(str(e)) from None
         if b' 101 ' not in first:
             raise Down(f'unexpected answer {first!r}')
         self.lock = threading.Lock()
@@ -189,7 +194,7 @@ class Client:
                     return d['result']
                 self.events.append(d)
         except OSError as e:
-            raise Down(f'{method}: {e}') from None
+            raise (Silent if isinstance(e, TimeoutError) else Down)(f'{method}: {e}') from None
         raise Down(f'{method}: the server closed')
 
     def heard(self):
@@ -286,8 +291,11 @@ def same_settings():
 
 
 def launch():
+    """Starts the server, in place of one that nothing works on. Returns True when that one is at work after all."""
     _, binary = newest()
-    settings = guarded(binary)
+    settings = guarded(binary)  # takes seconds, in which a session may have been given work
+    if at_work():
+        return True
     subprocess.run(['systemctl', '--user', 'stop', UNIT], capture_output=True)
     for old in (SOCK, STARTED_AS):
         if os.path.lexists(old):
@@ -334,40 +342,67 @@ def working(c):
     return False
 
 
+def at_work():
+    try:
+        c = Client(timeout=30)
+    except Silent:
+        return True
+    except (Down, OSError):
+        return False
+    try:
+        return working(c)
+    except (Down, OSError):
+        return True  # it answers, so it is replaced only when it says that nothing is working on it
+    finally:
+        c.w.s.close()
+
+
 def fit(unguarded):
     """Whether the server that runs is the one to use: up, and as new and as guarded as it can be, or at work."""
     try:
         c = Client(timeout=30)
+    except Silent as e:
+        raise Down(f'the Codex server does not answer, and may be at work, so it was left alone ({e}). '
+                   f'`systemctl --user stop {UNIT}` ends it') from None
     except (Down, OSError):
         return False
-    try:
-        # It answers, so it is replaced only when it says that nothing is working on it.
-        if (server_version(c) != newest()[0] or not same_settings()) and not working(c):
-            return False
-    except (Down, OSError):
-        pass
+    lacks = None
     try:
         if not unguarded:
             all_trusted(hooks_of(c))
     except Unguarded as e:
-        raise Unguarded(f'the Codex server that is running lacks the guards, and a session on it is working, so it was left '
-                        f'alone ({e}). It is replaced by itself once that is done; `systemctl --user stop {UNIT}` does it now '
-                        'and cuts that work off') from None
+        lacks = e
     finally:
+        version = server_version(c)
         c.w.s.close()
+    if (lacks or version != newest()[0] or not same_settings()) and not at_work():
+        return False
+    if lacks:
+        raise Unguarded(f'the Codex server that is running lacks the guards, and a session on it is working, so it was left '
+                        f'alone ({lacks}). It is replaced by itself once that is done; `systemctl --user stop {UNIT}` does it '
+                        'now and cuts that work off')
     return True
 
 
 def ensure(unguarded=False):
     """The server is up, as new as it can be, and guarded (or not, to look at it or put a session away). Returns a
     lock that keeps others from replacing it; let go of it once what you came for has reached the server."""
-    lock = open(LOCK, 'a')
-    fcntl.flock(lock, fcntl.LOCK_SH)  # waits out someone else's launch
-    if not fit(unguarded):
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if not fit(unguarded):  # nobody else launched it while this one waited
-            launch()
+    lock, late = open(LOCK, 'a'), time.time() + 30
+    while True:
+        fcntl.flock(lock, fcntl.LOCK_SH)  # waits out someone else's launch
+        if fit(unguarded):
+            break
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:  # others look too, or are busy with the old one: whoever is alone launches, the rest look again
+            if time.time() > late:
+                raise Down('the Codex server has to be replaced, and something has been busy with it for 30 s') from None
+            time.sleep(random.uniform(0.05, 0.3))
+            continue
+        if not fit(unguarded) and launch():
+            continue
         fcntl.flock(lock, fcntl.LOCK_SH)
+        break
     start_register()
     return lock
 
@@ -576,85 +611,105 @@ def register():
 
 class Bridge:
     """VS Code's stdin and stdout, joined to the shared server until VS Code closes. VS Code knows one server that never
-    ends, and gives its Codex up until a window reload when that one does. So when the shared server closes, what was
-    cut off is told as ended, and the next server gets VS Code's greeting and opens the sessions it had open."""
-    AGAIN = 4  # servers lost within a minute before it gives up
+    ends, and gives its Codex up until a window reload when that one does. So when the shared server closes, the next
+    one gets VS Code's greeting and opens the sessions it had open, and what was cut off is told as ended."""
+    LOST, WITHIN = 5, 180  # so many servers lost in so many seconds, and it gives up
 
     def __init__(self):
         self.gate = threading.Lock()  # held while VS Code's words go out, and while there is no server to take them
         self.hello = []      # its `initialize` and `initialized`
         self.asked = {}      # its calls without an answer: id -> (method, params)
-        self.opened = {}     # the sessions it hears from: id -> what it opened each with
-        self.turns = {}      # the turn at work in each
+        self.opened = {}     # the sessions it hears from: id -> (how it opened each, with what)
+        self.turns = {}      # the turn at work in each; None when only known to be at work
         self.questions = {}  # the server's calls without its answer: id as VS Code has it -> (session, the server's id)
         self.nth = 0         # servers number their calls alike; an answer meant for one must not reach the next
+        self.alias = {}      # a session begun and not used yet is in no file, so the next server begins it anew, under
+        #                      an id of its own: VS Code's id -> that one, as bytes
         self.join()  # the first time, the caller has another way if this fails
 
     def join(self):
         lock = ensure()
         self.wire = Wire(timeout=60)
+        self.server = os.stat(SOCK).st_ino, os.stat(SOCK).st_ctime
         self.inbox = self.wire.messages()
         lock.close()
 
     def run(self):
-        lost = collections.deque(maxlen=self.AGAIN)
         threading.Thread(target=self.up, daemon=True).start()
-        why = 'it closed again and again'
-        while len(lost) < self.AGAIN or time.time() - lost[0] > 60:
-            self.wire.s.settimeout(None)
+        lost, why, joined = collections.deque(maxlen=self.LOST), 'again and again', True
+        while len(lost) < self.LOST or time.time() - lost[0] > self.WITHIN:
             try:
+                if not joined:
+                    with self.gate:
+                        self.rejoin()
+                    joined = True
+                self.wire.s.settimeout(None)
                 for raw in self.inbox:
                     self.down(raw)
-            except (OSError, struct.error):
-                pass
-            lost.append(time.time())
-            try:
-                with self.gate:
-                    self.cut_off()
-                    self.rejoin()
-            except (Down, OSError, struct.error, subprocess.SubprocessError) as e:
+            except Unguarded as e:
                 why = e
                 break
+            except (Down, OSError, struct.error, subprocess.SubprocessError) as e:
+                why = e if not joined else why
+                time.sleep(0 if joined else 1)
+            joined = False
+            lost.append(time.time())
         print(f'codex-shared: the shared server closed: {why}', file=sys.stderr, flush=True)
         os._exit(1)  # `up` is still reading
 
     def up(self):
-        for line in sys.stdin.buffer:
-            if not line.strip():
-                continue
-            d = json.loads(line)
-            method, i = d.get('method'), d.get('id')
-            with self.gate:
-                if method in ('initialize', 'initialized'):
-                    self.hello.append(line.rstrip(b'\r\n'))
-                if method is None:
-                    if i not in self.questions:
-                        continue  # the answer to a server that is gone
-                    line = json.dumps({**d, 'id': self.questions.pop(i)[1]}).encode()
-                elif i is not None:
-                    self.asked[i] = method, d.get('params') or {}
-                try:
-                    self.wire.send(line.rstrip(b'\r\n'))
-                except OSError:
-                    pass  # `run` hears of it too, and tells VS Code what got no answer
-        os._exit(0)
+        code = 1
+        try:
+            for line in sys.stdin.buffer:
+                if line.strip():
+                    self.from_vs_code(line.rstrip(b'\r\n'))
+            code = 0
+        except Exception as e:
+            print(f'codex-shared: {type(e).__name__}: {e}', file=sys.stderr, flush=True)
+        finally:
+            os._exit(code)  # never a bridge that only looks alive
+
+    def from_vs_code(self, line):
+        d = json.loads(line)
+        method, i = d.get('method'), d.get('id')
+        with self.gate:
+            if method in ('initialize', 'initialized'):
+                self.hello.append(line)
+            if method is None:
+                asked = self.questions.pop(i, None)
+                if not asked:
+                    return  # the answer to a server that is gone
+                line = json.dumps({**d, 'id': asked[1]}).encode()
+            elif i is not None:
+                self.asked[i] = method, d.get('params') or {}
+            for mine, its in self.alias.items():
+                line = line.replace(mine, its)
+            try:
+                self.wire.send(line)
+            except OSError:
+                pass  # `run` hears of it too, and tells VS Code what got no answer
 
     def down(self, raw):
+        for mine, its in self.alias.items():
+            raw = raw.replace(its, mine)
         d = json.loads(raw)
         method, i, params = d.get('method'), d.get('id'), d.get('params') or {}
         tid = params.get('threadId')
         if method is None:
             asked, given = self.asked.pop(i, ('', {}))
             if asked in ('thread/start', 'thread/resume', 'thread/fork') and 'result' in d:
-                self.opened[d['result']['thread']['id']] = given if asked == 'thread/resume' else {}
+                self.opened[d['result']['thread']['id']] = asked, given
+                self.state(d['result'])
             elif asked == 'thread/unsubscribe':
-                self.opened.pop(given.get('threadId'), None)
+                self.forget(given.get('threadId'))
         elif i is not None:
             mine = self.name_for(i)
             self.questions[mine] = tid, i
             raw = {**d, 'id': mine}
         elif method == 'turn/started':
             self.turns[tid] = params['turn']
+            if self.opened.get(tid, ('',))[0] == 'thread/start':
+                self.opened[tid] = 'thread/resume', self.opened[tid][1]  # it has a file now
         elif method == 'turn/completed':
             self.turns.pop(tid, None)
         elif method == 'serverRequest/resolved':
@@ -662,8 +717,21 @@ class Bridge:
             self.questions.pop(mine, None)
             raw = {**d, 'params': {**params, 'requestId': mine}}
         elif method in ('thread/closed', 'thread/archived', 'thread/deleted'):
-            self.opened.pop(tid, None)
+            self.forget(tid)
         self.tell(raw)
+
+    def state(self, result):
+        """Whether a session that was opened is at work, and on which turn when that is told."""
+        thread = result['thread']
+        if (thread.get('status') or {}).get('type') != 'active':
+            return False
+        told = (thread.get('turns') or []) + ((result.get('initialTurnsPage') or {}).get('data') or [])
+        self.turns[thread['id']] = next((t for t in told if t.get('status') == 'inProgress'), None) or self.turns.get(thread['id'])
+        return True
+
+    def forget(self, tid):
+        self.opened.pop(tid, None)
+        self.turns.pop(tid, None)
 
     def name_for(self, i):
         return f'{self.nth}:{i}' if self.nth else i
@@ -672,30 +740,54 @@ class Bridge:
         sys.stdout.buffer.write((raw if isinstance(raw, bytes) else json.dumps(raw).encode()) + b'\n')
         sys.stdout.buffer.flush()
 
-    def cut_off(self):
-        for i, (tid, _) in self.questions.items():
-            self.tell({'method': 'serverRequest/resolved', 'params': {'threadId': tid, 'requestId': i}})
-        for tid, turn in self.turns.items():
-            self.tell({'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {**turn, 'status': 'interrupted'}}})
-            self.tell({'method': 'thread/status/changed', 'params': {'threadId': tid, 'status': {'type': 'idle'}}})
-        for i in self.asked:
-            self.tell({'id': i, 'error': {'code': -32000, 'message': 'The Codex server was restarted. Try again.'}})
-        for what in (self.questions, self.turns, self.asked):
-            what.clear()
-
     def rejoin(self):
+        was = self.server
         self.join()
         self.nth += 1
+        for i, (tid, _) in list(self.questions.items()):  # a server that is still there asks again
+            if tid:
+                self.tell({'method': 'serverRequest/resolved', 'params': {'threadId': tid, 'requestId': i}})
+            self.questions.pop(i, None)
+        if self.server != was:
+            for tid in list(self.turns):
+                self.ended(tid, 'interrupted')
         for line in self.hello:
             self.wire.send(line)
-            if 'id' in json.loads(line):
-                self.own(json.loads(line)['id'])
-        for tid, given in list(self.opened.items()):
-            params = {k: v for k, v in given.items() if k not in ('history', 'initialTurnsPage')}
-            self.wire.send(json.dumps({'id': 'codex-shared', 'method': 'thread/resume',
-                                       'params': {**params, 'threadId': tid, 'excludeTurns': True}}).encode())
-            if 'error' in self.own('codex-shared'):  # one that never had a turn has no file to open
-                self.opened.pop(tid, None)
+            i = json.loads(line).get('id')
+            if i is not None:
+                answer = self.own(i)
+                if self.asked.pop(i, None):  # the one before closed on it
+                    self.tell(answer)
+        for i in list(self.asked):
+            self.tell({'id': i, 'error': {'code': -32000, 'message': (
+                'The Codex server was restarted. Try again.' if self.server != was else
+                'The connection to Codex was lost for a moment. This may have gone through: look before you try again.')}})
+            self.asked.pop(i, None)
+        for tid, (how, given) in list(self.opened.items()):
+            # by its id alone: it comes back with the settings it last had, not with those it was opened with
+            config = {'config': given['config']} if given.get('config') else {}
+            said = self.ask('thread/resume', {'threadId': self.its(tid), 'excludeTurns': True, **config})
+            if 'error' in said and how == 'thread/start':
+                said = self.ask(how, given)
+                if 'result' in said:
+                    self.alias[tid.encode()] = said['result']['thread']['id'].encode()
+            elif 'error' in said:
+                self.forget(tid)  # VS Code opens it again by itself when it is next used
+            elif not self.state({**said['result'], 'thread': {**said['result']['thread'], 'id': tid}}) and tid in self.turns:
+                self.ended(tid, 'completed')  # while nobody heard it
+
+    def ended(self, tid, how):
+        turn = self.turns.pop(tid)
+        if turn:
+            self.tell({'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {**turn, 'status': how}}})
+        self.tell({'method': 'thread/status/changed', 'params': {'threadId': tid, 'status': {'type': 'idle'}}})
+
+    def its(self, tid):
+        return self.alias.get(tid.encode(), tid.encode()).decode()
+
+    def ask(self, method, params):
+        self.wire.send(json.dumps({'id': 'codex-shared', 'method': method, 'params': params}).encode())
+        return self.own('codex-shared')
 
     def own(self, i):
         """The answer to a call of the bridge's own; what comes before it is VS Code's."""

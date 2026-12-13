@@ -291,7 +291,7 @@ class Hooks(unittest.TestCase):
         text = self.start()
         for part in (f'- shared: Use when SHARED. ({self.home}/.claude/skills/shared/SKILL.md)', '- both: The user\'s "own" one (',
                      '- long: first line second: line (', f'- old-way: OLD WAY ({self.repo}/.claude/commands/old-way.md)',
-                     f'- plain ({self.home}/.claude/skills/plain/SKILL.md)'):
+                     f'- plain: No head ({self.home}/.claude/skills/plain/SKILL.md)'):
             self.assertIn(part, text)
         for part in ('SHARED BODY', 'TYPED WORDS', 'OLD\n', 'SYNCED', 'REPO BOTH'):
             self.assertNotIn(part, text)
@@ -310,6 +310,30 @@ class Hooks(unittest.TestCase):
         self.assertIn('- long (', text.split('only when the user names it')[1])
         self.assertNotIn('- both', text)
         self.assertIn('- both (', self.start(cwd=self.home))
+
+    def test_skill_heads_and_names_as_claude_code_reads_them(self):
+        for name, line in (('noted', 'true  # mine'), ('capital', 'True'), ('loose', 'true')):
+            end = '--- ' if name == 'loose' else '---'
+            self.write(f'.claude/skills/{name}/SKILL.md', f'{end}\ndescription: MINE\ndisable-model-invocation: {line}\n{end}\n')
+        self.write('.claude/skills/when/SKILL.md', '---\ndescription: What.\nwhen_to_use: On rain.\npaths: "*.tf"\n---\n')
+        self.write('.claude/commands/front/deploy.md', '---\ndescription: FRONT\n---\n')
+        self.write('.claude/commands/back/deploy.md', '---\ndescription: BACK\n---\n')
+        self.write('.claude/commands/same.md', '---\ndescription: COMMAND\n---\n')
+        self.write('repo/.claude/skills/same/SKILL.md', '---\ndescription: SKILL\n---\n')
+        text = self.start()
+        for part in ('- when: What. On rain. (For work on files like *.tf.)', '- front:deploy: FRONT', '- back:deploy: BACK', '- same: SKILL'):
+            self.assertIn(part, text)
+        for part in ('MINE', 'COMMAND'):
+            self.assertNotIn(part, text)
+
+    def test_skills_that_cannot_be_listed_leave_the_rules(self):
+        self.write('repo/CLAUDE.md', 'REPO TEXT')
+        self.write('.claude/skills/one/SKILL.md', 'x')
+        for broken in ('{"hooks":', '{"skillOverrides": ["one"]}'):
+            self.write('.claude/settings.json', broken)
+            text = self.start()
+            self.assertIn('REPO TEXT', text)
+            self.assertIn('could not be listed', text)
 
     def test_a_skill_that_cannot_be_read_is_said(self):
         self.write('.claude/skills/shut/SKILL.md', 'x')

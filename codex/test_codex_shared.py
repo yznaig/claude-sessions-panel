@@ -27,10 +27,10 @@ def load():
 class FakeServer:
     """Answers each call with {'echo': params}; what it got is in .got."""
 
-    def __init__(self, path, version='1.2.3', also=None, guards=None):
-        """`guards` is what `hooks/list` says each of codex-shared's hooks is; none is named without it."""
+    def __init__(self, path, version='1.2.3', also=None, guards=None, **answers):
+        """`answers` is by method, / as _: a result, an error when it is a string, or None for no answer. `guards` is what `hooks/list` says each of codex-shared's hooks is; none is named without it."""
         self.got, self.version, self.also, self.guards = [], version, also, guards
-        self.joined, self.path = [], path
+        self.joined, self.path, self.answers = [], path, answers
         self.s = socket.socket(socket.AF_UNIX)
         self.s.bind(path)
         self.s.listen()
@@ -97,7 +97,12 @@ class FakeServer:
                     res = {'data': [{'hooks': [{'eventName': e, 'command': HERE + '/claude-hooks', 'trustStatus': self.guards}
                                                for e in ('preToolUse', 'permissionRequest', 'sessionStart', 'subagentStart')
                                                if self.guards]}]}
-                out = json.dumps({'id': d['id'], 'result': res}).encode()
+                if d['method'] == 'thread/loaded/list':
+                    res = {'data': []}
+                res = self.answers.get(d['method'].replace('/', '_'), res)
+                if res is None:
+                    continue
+                out = json.dumps({'id': d['id'], **({'error': {'message': res}} if isinstance(res, str) else {'result': res})}).encode()
                 if self.also:
                     c.sendall(self.frame(json.dumps(self.also).encode()))
                 half = len(out) // 2  # a ping, then the answer in two frames
@@ -191,6 +196,45 @@ class Shared(unittest.TestCase):
         t.join(10)
         self.assertEqual(done, [1])
 
+    def test_a_server_that_does_not_answer_is_left_alone(self):
+        real = self.m.Wire.__init__
+        self.m.Wire.__init__ = lambda w, path=None, timeout=10: real(w, path, 0.3)
+        self.serve(initialize=None)
+        self.m.launch = lambda: self.fail('launched over it')
+        with self.assertRaisesRegex(self.m.Down, 'may be at work'):
+            self.m.ensure()
+
+    def test_work_given_while_a_start_is_prepared_is_not_cut_off(self):
+        FakeServer(self.m.SOCK, '0.177.0', guards='trusted')
+        at = []
+        self.m.Client.sessions = lambda c: [{'id': 'a', 'status': {'type': 'active'}}] if at else []
+        self.m.guarded = lambda binary: at.append(1)
+
+        def run(cmd, **k):
+            self.assertEqual(cmd[1:], ['--version'])
+            return subprocess.run(cmd, **k)
+        self.m.subprocess = type('S', (), {**vars(subprocess), 'run': staticmethod(run)})
+        self.m.ensure().close()
+        self.assertEqual(at, [1])
+
+    def test_an_idle_server_whose_guards_are_off_is_replaced(self):
+        self.assertEqual(self.launches('0.177.3', ['idle'], guards='untrusted'), 1)
+
+    def test_one_busy_with_an_old_server_for_long_is_said(self):
+        import fcntl
+        other = open(self.m.LOCK, 'a')
+        fcntl.flock(other, fcntl.LOCK_SH)
+        FakeServer(self.m.SOCK, '0.177.0', guards='trusted')
+        self.m.Client.sessions = lambda c: []
+        now = [0]
+
+        def clock():
+            now[0] += 20
+            return now[0]
+        self.m.time = type('T', (), {'time': staticmethod(clock), 'sleep': staticmethod(lambda s: None)})
+        with self.assertRaisesRegex(self.m.Down, 'busy with it'):
+            self.m.ensure()
+
     def test_many_at_once_start_one_server(self):
         calls, locks = [], []
 
@@ -230,17 +274,116 @@ class Shared(unittest.TestCase):
         self.addCleanup(lambda: [p.kill(), p.wait(), p.stdin.close(), p.stdout.close(), p.stderr.close()])
         return p
 
-    def test_the_bridge_outlives_its_server(self):
-        srv = FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
+    def talk(self):
         p = self.vs_code()
 
         def say(*msgs):
             for m in msgs:
                 p.stdin.write(json.dumps(m) + '\n')
             p.stdin.flush()
+        return p, say, lambda: json.loads(p.stdout.readline())
 
-        def hear():
-            return json.loads(p.stdout.readline())
+    def serve(self, **answers):
+        return FakeServer(self.m.SOCK, '0.177.3', guards='trusted', **answers)
+
+    HELLO = ({'id': 1, 'method': 'initialize', 'params': {}}, {'method': 'initialized'})
+
+    def test_a_server_lost_while_it_is_joined_is_one_more_lost(self):
+        srv = self.serve()
+        p, say, hear = self.talk()
+        say(*self.HELLO, {'id': 2, 'method': 'thread/resume', 'params': {'threadId': 'a'}})
+        hear(), hear()
+        srv.close()
+        mid = self.serve(thread_resume=None)
+        while not [d for d in mid.got if d.get('method') == 'thread/resume']:
+            self.m.time.sleep(0.01)
+        mid.close()
+        last = self.serve()
+        while not [d for d in last.got if d.get('method') == 'thread/resume']:
+            self.m.time.sleep(0.01)
+        say({'id': 3, 'method': 'x', 'params': {}})
+        self.assertEqual(hear(), {'id': 3, 'result': {'echo': {}}})
+
+    def test_a_turn_that_was_there_before_vs_code_is_told_as_ended(self):
+        turn = {'id': 't', 'items': [], 'status': 'inProgress'}
+        thread = {'id': 'a', 'status': {'type': 'active', 'activeFlags': []}}
+        for answer, says in (({'thread': thread, 'initialTurnsPage': {'data': [turn]}}, ['turn/completed', 'thread/status/changed']),
+                             ({'thread': thread}, ['thread/status/changed'])):
+            srv = self.serve(thread_resume=answer)
+            _, say, hear = self.talk()
+            say(*self.HELLO, {'id': 2, 'method': 'thread/resume', 'params': {'threadId': 'a'}})
+            hear(), hear()
+            srv.close()
+            srv = self.serve()
+            self.assertEqual([hear()['method'] for _ in says], says)
+            srv.close()
+
+    def test_only_the_connection_is_lost(self):
+        active = {'thread': {'id': 'a', 'status': {'type': 'active'}}}
+        for then, says in ((active, []), ({'thread': {'id': 'a', 'status': {'type': 'idle'}}}, ['completed'])):
+            srv = self.serve(thread_resume=active)
+            _, say, hear = self.talk()
+            say(*self.HELLO, {'id': 2, 'method': 'thread/resume', 'params': {'threadId': 'a'}})
+            hear(), hear()
+            srv.say({'method': 'turn/started', 'params': {'threadId': 'a', 'turn': {'id': 't', 'items': [], 'status': 'inProgress'}}})
+            hear()
+            say({'id': 3, 'method': 'never answered', 'params': {}})
+            while not [d for d in srv.got if d.get('id') == 3 and d['method'] == 'never answered']:
+                self.m.time.sleep(0.01)
+            srv.answers['thread_resume'] = then
+            srv.joined[-1].shutdown(socket.SHUT_RDWR)
+            self.assertIn('may have gone through', hear()['error']['message'])
+            for how in says:
+                self.assertEqual(hear()['params']['turn']['status'], how)
+                hear()
+            say({'id': 4, 'method': 'x', 'params': {}})
+            self.assertEqual(hear()['id'], 4)  # and nothing told as interrupted
+            srv.close()
+
+    def test_a_session_begun_and_not_used_is_begun_again(self):
+        srv = self.serve(thread_start={'thread': {'id': 'old-id'}})
+        _, say, hear = self.talk()
+        say(*self.HELLO, {'id': 2, 'method': 'thread/start', 'params': {'cwd': '/w'}})
+        hear(), hear()
+        srv.close()
+        new = self.serve(thread_start={'thread': {'id': 'new-id'}}, thread_resume='no rollout found')
+        say({'id': 3, 'method': 'turn/start', 'params': {'threadId': 'old-id'}})
+        self.assertEqual(hear(), {'id': 3, 'result': {'echo': {'threadId': 'old-id'}}})
+        self.assertIn({'id': 3, 'method': 'turn/start', 'params': {'threadId': 'new-id'}}, new.got)
+        self.assertIn({'id': 'codex-shared', 'method': 'thread/start', 'params': {'cwd': '/w'}}, new.got)
+        new.say({'method': 'turn/started', 'params': {'threadId': 'new-id', 'turn': {'id': 't', 'items': [], 'status': 'inProgress'}}})
+        self.assertEqual(hear()['params']['threadId'], 'old-id')
+        new.close()
+        last = self.serve()
+        self.assertEqual(hear()['params']['threadId'], 'old-id')  # the turn is told as ended, the session opened by its id there
+        hear()
+        say({'id': 4, 'method': 'x', 'params': {}})
+        hear()
+        self.assertEqual([d['params']['threadId'] for d in last.got if d.get('method') == 'thread/resume'], ['new-id'])
+
+    def test_a_greeting_the_server_closed_on_is_answered_by_the_next(self):
+        srv = self.serve()
+        _, say, hear = self.talk()
+        say({'id': 0, 'method': 'x', 'params': {}})
+        hear()  # it is joined
+        srv.answers['initialize'] = None
+        say(self.HELLO[0])
+        while self.HELLO[0] not in srv.got:
+            self.m.time.sleep(0.01)
+        srv.close()
+        self.serve()
+        self.assertIn('userAgent', hear()['result'])
+
+    def test_a_bridge_that_cannot_go_on_ends(self):
+        self.serve()
+        p, _, _ = self.talk()
+        p.stdin.write('not json\n')
+        p.stdin.flush()
+        self.assertEqual(p.wait(10), 1)
+
+    def test_the_bridge_outlives_its_server(self):
+        srv = FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
+        p, say, hear = self.talk()
         hello = {'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'vs'}}}
         say(hello, {'method': 'initialized'}, {'id': 2, 'method': 'thread/resume', 'params': {'threadId': 'a', 'model': 'm', 'history': []}},
             {'id': 3, 'method': 'thread/resume', 'params': {'threadId': 'b'}}, {'id': 4, 'method': 'thread/unsubscribe', 'params': {'threadId': 'b'}})
@@ -265,7 +408,7 @@ class Shared(unittest.TestCase):
         got = [d for d in new.got if d.get('method') != 'hooks/list' and d.get('params', {}).get('clientInfo', {}).get('name') != 'session_hive']
         got = [d for d in got if d != {'method': 'initialized'}]
         self.assertEqual(got, [hello, {'id': 'codex-shared', 'method': 'thread/resume', 'params': {
-            'threadId': 'a', 'model': 'm', 'excludeTurns': True}}, {'id': 6, 'method': 'x', 'params': {}}])
+            'threadId': 'a', 'excludeTurns': True}}, {'id': 6, 'method': 'x', 'params': {}}])
 
         new.say({'id': 0, 'method': 'item/commandExecution/requestApproval', 'params': {'threadId': 'a'}})
         asked = hear()['id']
@@ -280,7 +423,7 @@ class Shared(unittest.TestCase):
     def test_the_bridge_gives_up_on_servers_that_keep_closing(self):
         srv = FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
         p = self.vs_code()
-        for i in range(self.m.Bridge.AGAIN):
+        for i in range(self.m.Bridge.LOST):
             p.stdin.write(json.dumps({'id': i, 'method': 'x', 'params': {}}) + '\n')
             p.stdin.flush()
             while 'result' not in json.loads(p.stdout.readline()):
