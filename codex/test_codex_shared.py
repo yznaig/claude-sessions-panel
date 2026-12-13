@@ -794,6 +794,69 @@ for line in sys.stdin:
         reg.catch_up(self.client)
         self.assertEqual(self.on_disk('a')['status'], 'waiting')
 
+    def read(self, events, on_start=None):
+        """What `read` gives when the server says these once its turn has started."""
+        srv = self.serve(thread_start={'thread': {'id': 'r'}}, turn_start={'turn': {'id': 't', 'status': 'inProgress'}})
+        out = {}
+
+        def go():
+            try:
+                out['said'] = self.m.read('why?', '/', 'm', 'high')
+            except BaseException as e:
+                out['error'] = e
+        self.m.signal = type('S', (), {'SIGTERM': 15, 'signal': staticmethod(lambda *a: None)})
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        while not [d for d in srv.got if d.get('method') == 'turn/start']:
+            self.m.time.sleep(0.01)
+        for e in events:
+            srv.say(e)
+        if not events:
+            srv.close()
+        t.join(10)
+        return out, srv
+
+    def test_a_reader_gives_its_last_words_and_goes(self):
+        def said(tid, text):
+            return {'method': 'item/completed', 'params': {'threadId': tid, 'item': {'type': 'agentMessage', 'text': text}}}
+
+        def ended(**turn):
+            return {'method': 'turn/completed', 'params': {'threadId': 'r', 'turn': {'id': 't', **turn}}}
+        out, srv = self.read([said('r', 'looking'), said('r', 'the report'), said('another', 'x'), ended(status='completed')])
+        self.assertEqual(out, {'said': 'the report'})
+        start = next(d['params'] for d in srv.got if d.get('method') == 'thread/start')
+        self.assertEqual((start['sandbox'], start['approvalPolicy'], start['ephemeral'], start['config']['agents.enabled']),
+                         ('read-only', 'never', True, False))
+        self.assertIn('thread/unsubscribe', [d.get('method') for d in srv.got])
+        srv.close()
+        out, srv = self.read([ended(status='failed', error={'message': 'usage limit'})])
+        self.assertIn('usage limit', str(out['error']))
+        srv.close()
+        self.assertIsInstance(self.read([])[0]['error'], self.m.Down)  # the server went
+
+    def test_a_reader_stopped_while_its_turn_starts_interrupts_it(self):
+        handler = []
+        self.m.signal = type('S', (), {'SIGTERM': 15, 'signal': staticmethod(lambda s, h: handler.append(h))})
+        srv = self.serve(thread_start={'thread': {'id': 'r'}}, turn_start={'turn': {'id': 't', 'status': 'inProgress'}})
+        real = self.m.Client.call
+
+        def call(c, method, params):
+            if method == 'turn/start':
+                handler[-1](15, None)
+            return real(c, method, params)
+        self.m.Client.call = call
+        with self.assertRaises(SystemExit):
+            self.m.read('why?', '/')
+        self.assertIn({'threadId': 'r', 'turnId': 't'}, [d['params'] for d in srv.got if d.get('method') == 'turn/interrupt'])
+
+    def test_a_look_at_the_server_changes_nothing(self):
+        self.m.launch = lambda: self.fail('launched')
+        with self.assertRaises(self.m.Down):
+            self.m.status()
+        self.settings(['-c', 'another checkout started it'])
+        FakeServer(self.m.SOCK, '0.177.0', guards='trusted')
+        self.assertEqual(self.m.status()['version'], '0.177.0')
+
     def test_stop_never_starts_a_server(self):
         self.m.launch = lambda: self.fail('launched')
         with self.assertRaises(self.m.Down):

@@ -6,11 +6,13 @@ sessions live and any of them can type in one.
                                  `app-server` becomes a bridge to the shared one; anything else runs Codex as is
   codex-shared --new [--cwd D] [--name N] [--model M] [--effort E] [--sandbox S] "<prompt>"   start a session,
                                  print its id
+  codex-shared --read [--cwd D] [--model M] [--effort E]   a read-only helper: its prompt on stdin, its last message
+                                 on stdout; it is in no list and leaves no session (what `reader` calls)
   codex-shared --send ID "<text>"     a message to it: queued while it works, a turn at once while it is idle
   codex-shared --stop ID              interrupt its turn and its subagents'; the session stays
   codex-shared --open ID              what it left running, its subagents' too, as JSON: [{tool, what, id}]
   codex-shared --archive ID           put it away: it leaves the panel and the hive, its file stays
-  codex-shared --status               the server's version, its guards and the sessions it holds, as JSON
+  codex-shared --status               the server's version, its guards and the sessions it holds, as JSON; only looks
   codex-shared --register             keep the register below (started with the server, as a user unit)
 
 The server is the transient user unit codex-shared, on the login in CODEX_HOME_DIR and the newest Codex found
@@ -39,6 +41,7 @@ import os
 import random
 import re
 import shlex
+import signal
 import socket
 import struct
 import subprocess
@@ -70,7 +73,7 @@ EVENTS = {'PreToolUse': ('matcher="Bash|Edit|Write",', 'timeout=90,onFailure="bl
 # What the VS Code extension passes to its private server, the hive's tools, and the guards: given here, not in the
 # login's config.toml, because the runner's Codex reads that too.
 FEATURES = ['-c', 'features.hooks=true', '-c', 'features.code_mode_host=true', '-c', 'features.windows_sandbox_service=true',
-            '-c', f'mcp_servers.hive.command={json.dumps(TOOLS)}', '-c', 'mcp_servers.hive.tool_timeout_sec=180',
+            '-c', f'mcp_servers.hive.command={json.dumps(TOOLS)}', '-c', 'mcp_servers.hive.tool_timeout_sec=1800',
             *(x for event, (matcher, more) in EVENTS.items() for x in (
                 '-c', f'hooks.{event}=[{{{matcher}hooks=[{{type="command",command={json.dumps(GUARDS)},{more}}}]}}]'))]
 
@@ -841,6 +844,59 @@ def new(prompt, cwd, model=None, effort=None, sandbox='read-only', name=None):
     return tid
 
 
+# What a reader has no use for and could act through: the sandbox holds its shell and patches alone.
+READER_LACKS = {'mcp_servers.hive.enabled': False, 'agents.enabled': False, **{f'features.{f}': False for f in (
+    'apps', 'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser', 'image_generation')}}
+
+
+def read(prompt, cwd, model=None, effort=None):
+    """One turn of a session that is gone with this process."""
+    turn, told = {}, []  # told to stop
+
+    def stopped(*_):
+        told.append(1)
+        if turn:  # between asking for a turn and hearing its id there is nothing to interrupt by: `turn` is {} then
+            sys.exit('codex-shared: stopped')
+    lock = ensure()
+    c = Client()
+    tid = c.call('thread/start', {'cwd': os.path.abspath(cwd), 'sandbox': 'read-only', 'approvalPolicy': 'never',
+                                  'ephemeral': True, 'config': READER_LACKS,
+                                  **({'model': model} if model else {})})['thread']['id']
+    said = ''
+    signal.signal(signal.SIGTERM, stopped)
+    try:
+        turn = c.call('turn/start', {'threadId': tid, 'input': [{'type': 'text', 'text': prompt}],
+                                     **({'effort': effort} if effort else {})})['turn']
+        lock.close()  # it works now, so nobody replaces the server under it
+        if told:
+            stopped()
+        for event in c.heard():
+            about = event.get('params') or {}
+            if about.get('threadId') != tid:
+                continue
+            if event['method'] == 'item/completed' and about['item'].get('type') == 'agentMessage':
+                said = about['item']['text']
+            elif event['method'] == 'turn/completed':
+                turn = about['turn']
+                break
+        else:
+            raise Down('the server closed before the reader was done')
+    except OSError as e:
+        raise Down(f'the server closed before the reader was done: {e}') from None
+    finally:
+        try:
+            if turn.get('status') == 'inProgress':  # on a connection of its own: this one may have stopped mid-message
+                Client(timeout=5).call('turn/interrupt', {'threadId': tid, 'turnId': turn['id']})
+            else:
+                c.w.s.settimeout(5)
+                c.call('thread/unsubscribe', {'threadId': tid})  # the server lets go of it
+        except (Down, OSError, ValueError):
+            pass
+    if turn['status'] != 'completed':
+        raise Down(f"the reader was {turn['status']}: {(turn.get('error') or {}).get('message') or 'no word why'}")
+    return said
+
+
 def send(tid, text):
     lock = ensure()
     env = dict(os.environ, CODEX_HOME=CODEX_HOME_DIR)
@@ -897,24 +953,25 @@ def archive(tid):
 
 
 def status():
-    lock = ensure(unguarded=True)
     c = Client()
-    out = {'version': server_version(c), 'newest': newest()[0],
+    return {'version': server_version(c), 'newest': newest()[0],
            'guards': trust(hooks_of(c)),
            'sessions': [{'id': t['id'], 'status': t['status'], 'cwd': t.get('cwd'), 'name': t.get('name'),
                          'preview': (t.get('preview') or '')[:80]} for t in c.sessions()]}
-    lock.close()
-    return out
 
 
 def main(args):
-    if args[:1] == ['--new']:
+    if args[:1] in (['--new'], ['--read']):
         import argparse
-        p = argparse.ArgumentParser(prog='codex-shared --new')
+        p = argparse.ArgumentParser(prog='codex-shared ' + args[0])
         p.add_argument('--cwd', default='.')
-        p.add_argument('--name')
         p.add_argument('--model')
         p.add_argument('--effort')
+        if args[0] == '--read':
+            a = p.parse_args(args[1:])
+            print(read(sys.stdin.read(), a.cwd, a.model, a.effort))
+            return
+        p.add_argument('--name')
         p.add_argument('--sandbox', default='read-only', choices=['read-only', 'workspace-write'])
         p.add_argument('prompt')
         a = p.parse_args(args[1:])

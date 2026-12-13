@@ -76,6 +76,7 @@ Focusing a session calls the Claude Code extension's own `claude-vscode.editor.o
 | `codex/codex-shared` | One Codex server for every Codex session on the machine, and how VS Code joins it. Run from the checkout, not packaged. |
 | `codex/claude-hooks` | Claude Code's guards and rules for the sessions on that server. |
 | `codex/hive-tools` | The session hive as tools for those sessions. |
+| `codex/reader` | A read-only helper on Claude Code or Codex, in one call. |
 
 ### Tests
 
@@ -102,7 +103,9 @@ Sessions on that server are rows in the panel, with a `>_` on the dot where a Cl
 
 The panel reads them from `~/.claude/codex-sessions/<id>.json`, which the unit `codex-shared-register` writes for as long as the server runs, with VS Code open or not. A session you only opened to read leaves the list when Codex closes it; one that did a turn stays until it is archived, deleted, or quiet for 30 days.
 
-A Codex session on that server is also in the [session hive](#sessions-that-know-about-each-other-session-hive): Claude Code sessions list it, message it and start one (`hive.py spawn --on codex`) by name, and it has the hive as tools (`peers`, `send`, `debrief`, `spawn`, `close`, `decide`, `note`, `log`) from `codex/hive-tools`. Codex asks you before each `spawn`. The tools come with the shared server only; Codex run any other way on that login does not see them. A change to them reaches a server that is already running once no session on it is working; `systemctl --user stop codex-shared` does it at once and cuts off what works.
+A Codex session on that server is also in the [session hive](#sessions-that-know-about-each-other-session-hive): Claude Code sessions list it, message it and start one (`hive.py spawn --on codex`) by name, and it has the hive as tools (`peers`, `send`, `debrief`, `spawn`, `close`, `decide`, `note`, `log`) from `codex/hive-tools`. Codex asks you before each `spawn`. The tools come with the shared server only; Codex run any other way on that login does not see them. A change to them reaches each session opened after it.
+
+**One question to the other model** takes no session: `codex/reader --on codex|claude --cwd <folder>` reads a brief on stdin and prints the report, in one shape from either agent, so a brief can go to both. It can read and nothing else, is in no list, leaves no session behind and ends when its caller does. Claude Code sessions are told of it when they start; a Codex session has it as its `reader` tool.
 
 **Your Claude Code guards and rules hold in Codex too.** The server runs `codex/claude-hooks` before every shell command and patch. It reads Claude Code's own settings files, live, and runs the `PreToolUse` hooks and the `ask` and `deny` permission rules it finds there; at the start of a session it hands over `CLAUDE.md`, what it imports and the rules folder. There is no second copy to keep in step, and the project's files count only in a folder you trusted in Claude Code.
 - A command that Claude Code would ask you about is refused in Codex, whose hooks can't ask; the session is told to bring it to you.

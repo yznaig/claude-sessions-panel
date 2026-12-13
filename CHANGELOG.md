@@ -1,5 +1,13 @@
 # Changelog
 
+## session-trail 0.37.0 and codex/reader — 2026-12-13
+**One question to the other model, in one call** (decision e1211-59; codex-panel plan step 5). The extension is unchanged.
+- **`codex/reader --on codex|claude --cwd <folder>`** takes a brief on stdin and prints a report, in one shape from either agent (answer, findings with their evidence, not checked), so one brief can go to both. Claude Code sessions are told of it in their startup list; a Codex session has it as its `reader` tool.
+- **It reads and nothing else.** On Codex: a throwaway session on the shared server under the user's guards and rules, a read-only sandbox, no hive tools, helpers, apps or browser (`agents.enabled` is the switch that counts; `features.multi_agent` leaves Astra its own). On Claude Code: `claude -p` with Read, Glob and Grep, no hooks. It is in no list and ends with its caller, a killed one too.
+- **`hive-tools`** runs a reader beside the other calls, which still run one at a time (two sends at once would deliver held mail twice), and ends one that Codex cancels.
+- **`codex-shared --status` only looks.** Run from another checkout it would have replaced the server, since its settings name its own paths.
+- **Review:** the first use of the reader. A Claude one found the `--status` fault while answering a test question; a Codex one reviewed this change in 140 s: 10 findings, 8 of them fixed, two only a matter of wording.
+
 ## codex-shared — 2026-12-13, later
 **Codex sessions have the user's skills, and VS Code outlives the Codex server** (decision e1211-59; codex-panel plan step 4). The extension and the mod are unchanged.
 - **Skills.** `claude-hooks` lists them at a session's start, read live from Claude Code's folders and settings (`skillOverrides`, `disable-model-invocation`). Codex's own ways were looked at and not used: links in `~/.agents/skills` would reach the runner's Codex, `skills/extraRoots/set` is one list for every folder, and neither knows which skills are off or only the user's to start.

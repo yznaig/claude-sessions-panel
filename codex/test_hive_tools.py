@@ -20,8 +20,9 @@ class Tools(unittest.TestCase):
         with open(f'{self.home}/.claude/codex-sessions/{ME}.json', 'w') as f:
             json.dump({'sessionId': ME, 'cwd': '/work', 'name': 'astra-aa', 'named': True, 'path': None, 'pid': 1,
                        'status': 'idle', 'statusUpdatedAt': time.time() * 1000}, f)
+        self.env = {'PATH': self.home + '/.local/bin:' + os.environ['PATH'], 'HOME': self.home, 'HIVE_TOOLS_PLAIN': '1'}
         self.p = subprocess.Popen([sys.executable, '-I', SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                  env={'PATH': os.environ['PATH'], 'HOME': self.home, 'HIVE_TOOLS_PLAIN': '1'})
+                                  env=self.env)
         self.addCleanup(lambda: (self.p.stdin.close(), self.p.stdout.close(), self.p.wait()))
 
     def ask(self, method, **params):
@@ -54,6 +55,88 @@ class Tools(unittest.TestCase):
         self.assertTrue(ok, said)
         self.assertRegex(said, r'e\d{4}-\d+')
         self.assertFalse(self.call('decide', workspace='/work', area='app', decision='ship', words='yes')[1])
+
+    def reader(self):
+        """A `claude` that says what it was given, or waits."""
+        os.makedirs(self.home + '/.local/bin', exist_ok=True)
+        with open(self.home + '/.local/bin/claude', 'w') as f:
+            f.write(f"""#!{sys.executable} -I
+import json, os, sys, time
+brief = sys.stdin.read()
+if 'WAIT' in brief:
+    open({self.home!r} + '/waiting', 'w').write(str(os.getpid()))
+    time.sleep(60)
+if 'FAIL' in brief:
+    sys.exit('no login')
+print(json.dumps([os.getcwd(), sys.argv[1:], brief[-40:], sorted(k for k in os.environ if k.startswith('CLAUDE'))]))
+""")
+        os.chmod(self.home + '/.local/bin/claude', 0o755)
+
+    def test_a_reader_answers_and_can_only_read(self):
+        self.reader()
+        said, ok = self.call('reader', brief='why is it slow?', folder=self.home)
+        self.assertTrue(ok, said)
+        cwd, args, brief, env = json.loads(said.splitlines()[0])
+        self.assertEqual((os.path.realpath(cwd), env), (os.path.realpath(self.home), []))
+        self.assertEqual(args[args.index('--tools') + 1], 'Read,Glob,Grep')
+        self.assertTrue(brief.endswith('The brief:\n\nwhy is it slow?'))
+        said, ok = self.call('reader', brief='FAIL', folder=self.home)
+        self.assertFalse(ok)
+        self.assertIn('no login', said)
+        self.assertIn('no folder', self.call('reader', brief='x', folder='/not/there')[0])
+
+    def test_a_reader_holds_up_nothing_and_ends_when_cancelled(self):
+        self.reader()
+
+        def say(**m):
+            self.p.stdin.write(json.dumps({'jsonrpc': '2.0', **m}) + '\n')
+            self.p.stdin.flush()
+        say(id=7, method='tools/call', params={'name': 'reader', 'arguments': {'brief': 'WAIT', 'folder': self.home},
+                                               '_meta': {'sessionId': ME}})
+        pid = self.waiting()
+        self.assertTrue(self.call('peers')[1])
+        say(method='notifications/cancelled', params={'requestId': 7})
+        r = json.loads(self.p.stdout.readline())
+        self.assertEqual((r['id'], r['result']['isError']), (7, True))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        say(id=7, method='tools/call', params={'name': 'reader', 'arguments': {'brief': 'x', 'folder': self.home},
+                                               '_meta': {'sessionId': ME}})
+        self.assertFalse(json.loads(self.p.stdout.readline())['result']['isError'])  # an id used again is another call
+
+    def test_a_reader_ends_with_whoever_called_it(self):
+        self.reader()
+        ask = json.dumps({'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call', 'params': {
+            'name': 'reader', 'arguments': {'brief': 'WAIT', 'folder': self.home}, '_meta': {'sessionId': ME}}}) + '\n'
+        for how in ('kill', 'close', 'close at once'):
+            p = subprocess.Popen([sys.executable, '-I', SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True,
+                                 env=self.env)
+            p.stdin.write(ask)
+            p.stdin.flush()
+            pid = self.waiting() if how != 'close at once' else 0
+            p.kill() if how == 'kill' else p.stdin.close()
+            p.wait(10)
+            p.stdin.close()
+            for _ in range(100):
+                try:
+                    os.kill(pid or self.waiting(0), 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(how)
+
+    def waiting(self, tries=500):
+        """The pid of the helper that waits, once it does."""
+        for _ in range(tries + 1):
+            if os.path.exists(self.home + '/waiting'):
+                with open(self.home + '/waiting') as f:
+                    pid = f.read()
+                if pid:
+                    os.unlink(self.home + '/waiting')
+                    return int(pid)
+            time.sleep(0.02)
+        raise ProcessLookupError
 
     def test_what_cannot_be_done_says_why(self):
         self.assertIn('which session', self.call('peers', meta={})[0])

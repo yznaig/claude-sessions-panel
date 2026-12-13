@@ -1,0 +1,93 @@
+#!/usr/bin/env -S python3 -I
+"""A read-only helper on the other agent, in one call: a brief on stdin, its report on stdout.
+
+  reader --on codex|claude [--cwd DIR] [--model M] [--effort E] [--minutes N] < brief
+
+Either agent gets the same brief and answers in the same shape (SHAPE), so one brief can go to both and be compared.
+It is the caller's helper, not a session: it is in no list, can't be messaged, and leaves no session behind.
+  codex    a throwaway session on the shared server (codex-shared --read): the user's rules and guards, a read-only
+           sandbox, no hive tools, no helpers, apps or browser of its own
+  claude   `claude -p` with Read, Glob and Grep alone and no hooks, so nothing is run or started; it loads the
+           folder's CLAUDE.md as any session there does
+It ends with whoever called it, however that went. Exit 0 with the report; else 1 and why on stderr."""
+import argparse
+import ctypes
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+SHARED = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'codex-shared')
+SHAPE = """You are a read-only reader for another coding session. Change nothing and start nothing: read what the brief \
+below needs, and answer it. Your last message is the whole report, in this shape:
+
+## Answer
+One to three sentences.
+
+## Findings
+Numbered, most important first. Each is one claim, then its evidence: `path:line`, or the line quoted.
+
+## Not checked
+What you could not settle and what would settle it, or "Nothing".
+
+The brief:
+
+"""
+
+
+def command(on, cwd, model, effort):
+    if on == 'codex':
+        return [sys.executable, '-I', SHARED, '--read', '--cwd', cwd, '--effort', effort, *(['--model', model] if model else [])]
+    claude = shutil.which('claude') or os.path.expanduser('~/.local/bin/claude')
+    return [claude, '-p', '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read,Glob,Grep', '--permission-mode', 'dontAsk',
+            '--strict-mcp-config', '--settings', '{"disableAllHooks":true}', '--no-session-persistence', '--model', model or 'opus', '--effort', effort]
+
+
+LIBC = ctypes.CDLL(None)
+
+
+def end_with_parent():
+    """SIGTERM for this process when the one that started it dies, also by a SIGKILL that it can't pass on."""
+    LIBC.prctl(1, signal.SIGTERM)
+
+
+def main():
+    p = argparse.ArgumentParser(prog='reader')
+    p.add_argument('--on', required=True, choices=['codex', 'claude'])
+    p.add_argument('--cwd', default='.')
+    p.add_argument('--model')
+    p.add_argument('--effort', default='high', choices=['medium', 'high', 'xhigh'])
+    p.add_argument('--minutes', type=float, default=25)
+    a = p.parse_args()
+    brief, cwd, began = sys.stdin.read().strip(), os.path.abspath(a.cwd), time.time()
+    if not brief:
+        sys.exit('reader: no brief on stdin')
+    if not os.path.isdir(cwd):
+        sys.exit(f'reader: no folder {cwd}')
+    # a Claude Code session's own variables would make the helper take itself for that session
+    env = {k: v for k, v in os.environ.items() if k == 'CLAUDE_CONFIG_DIR' or not k.startswith(('CLAUDE_', 'CLAUDECODE'))}
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit('reader: stopped'))
+    r = subprocess.Popen(command(a.on, cwd, a.model, a.effort), cwd=cwd, env=env, stdin=subprocess.PIPE,
+                         preexec_fn=end_with_parent,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = r.communicate(SHAPE + brief, timeout=a.minutes * 60)
+    except subprocess.TimeoutExpired:
+        sys.exit(f'reader: {a.on} had no report after {a.minutes:g} minutes')
+    finally:
+        if r.poll() is None:
+            r.terminate()
+            try:
+                r.wait(10)
+            except subprocess.TimeoutExpired:
+                r.kill()
+    if r.returncode or not out.strip():
+        sys.exit(f'reader: {a.on} gave no report: {(err.strip() or out.strip() or "no word why")[-600:]}')
+    print(out.strip())
+    print(f'({a.on}{" " + a.model if a.model else ""}, {a.effort}, {time.time() - began:.0f} s)', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()
