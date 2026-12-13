@@ -1,5 +1,5 @@
 """Checks for hive.py, run against a throwaway HOME: python3 -m unittest discover -s mod/skills/session-hive/scripts"""
-import json, os, re, subprocess, sys, tempfile, time, unittest, unittest.mock
+import json, os, re, subprocess, sys, tempfile, time, unittest, unittest.mock, zlib
 
 HIVE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hive.py')
 
@@ -8,6 +8,11 @@ def proc_start(pid):
     with open(f'/proc/{pid}/stat') as f:
         stat = f.read()
     return stat[stat.rindex(')') + 2:].split()[19]
+
+
+def signed(r):
+    """A record as the promises ledger keeps it, with the sum of its words."""
+    return {**r, 'sum': f'{zlib.crc32(json.dumps(r).encode()):08x}'}
 
 
 class Hive(unittest.TestCase):
@@ -4510,10 +4515,40 @@ class CrewPileup(unittest.TestCase):
         self.live_crew('runner-builder-c1-7', lines=self.logged_out())
         with open(os.path.join(self.home, '.claude', 'session-hive', 'promises.ndjson'), 'w') as f:
             for n, by in ((1, 'runner-builder-c1-8'), (2, 'runner-builder-c1-7')):
-                f.write(json.dumps({'at': time.time() - 99, 'dir': 'promised', 'id': f'p-00000{n}', 'from': by, 'fromId': 'x', 'text': 'a job'}) + '\n')
+                f.write(json.dumps(signed({'at': time.time() - 99, 'dir': 'promised', 'id': f'p-00000{n}', 'from': by, 'fromId': 'x', 'text': 'a job'})) + '\n')
         for name in ('runner-builder-c1-8', 'runner-builder-c1-7'):
             self.run_hive('close', '--name', name, '--moved-to', 'runner-builder-c1-9')
         self.assertEqual(re.findall(r'^- (p-\w+)', self.run_hive('promises', self_id='runner-builder-c1-9-sid'), re.M), ['p-000001', 'p-000002'])
+        p = self.run_hive('promise', 'one more', self_id='runner-builder-c1-7-sid', ok=False, full=True)      # read 9, 9
+        if p.returncode != 1 or 'the hive closed this session' not in p.stderr:
+            self.assertIn('no live session matches', p.stderr, 'its process is gone already')
+
+    def test_moved_to_finds_the_one_session_that_holds_the_work_or_refuses(self):
+        """Read 9, 8."""
+        dead = lambda n: self.live_crew(f'runner-builder-c1-{n}', lines=self.logged_out())
+        close = lambda n, to, **kw: self.run_hive('close', '--name', f'runner-builder-c1-{n}', '--moved-to', to, **kw)
+        theirs = lambda sid: re.findall(r': (job \d)$', self.run_hive('promises', self_id=sid), re.M)
+        for n in range(1, 5):
+            self.run_hive('promise', f'job {n}', self_id=dead(n))
+        sid = self.live_crew('runner-builder-c1-9')
+        self.register(self.procs['runner-builder-c1-9'].pid, sid, 'renamed-since', '/work/repo')
+        close(1, 'runner-builder-c1-9')
+        self.assertEqual(theirs(sid), ['job 1'], 'by the name the hive started it under')
+        self.assertEqual(self.closed()[-1]['movedTo'], 'renamed-since')
+        self.live_crew('twin')
+        self.kids.pop()
+        self.procs['other'] = self.procs['twin']
+        other = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        self.register(other.pid, 'bbbb0002-twin', 'twin', '/work/repo')
+        self.assertIn('could be twin (', close(2, 'twin', ok=False, full=True).stderr)
+        close(2, 'bbbb0002')
+        self.assertEqual(theirs('bbbb0002-twin'), ['job 2'], 'two have the name, so its id says which')
+        self.kid('runner-builder-gone', sessionId='gone-sid-0')
+        self.assertIn('names no live session', close(3, 'runner-builder-gone', ok=False, full=True).stderr, 'nobody would be shown them')
+        self.add_log({'at': 5, 'dir': 'woke', 'to': 'runner-builder-gone', 'toId': 'gone-sid-0', 'job': 'bbbb0002'})
+        close(3, 'runner-builder-gone')
+        self.assertEqual(theirs('bbbb0002-twin'), ['job 2', 'job 3'], 'woken since, under another name')
 
 
 class HandOffChain(unittest.TestCase):
@@ -4565,7 +4600,19 @@ class HandOffChain(unittest.TestCase):
 
     def write(self, *records):
         with open(self.ledger, 'a') as f:
-            f.writelines(json.dumps({'at': time.time() - 9000, **r}) + '\n' for r in records)
+            f.writelines(json.dumps(signed({'at': time.time() - 9000, **r})) + '\n' for r in records)
+
+    def lines(self):
+        with open(self.ledger) as f:
+            return f.readlines()
+
+    def records(self):
+        with open(self.ledger) as f:
+            return [{k: v for k, v in json.loads(ln).items() if k != 'sum'} for ln in f]
+
+    def rewrite(self, rows):
+        with open(self.ledger, 'w') as f:
+            f.writelines(json.dumps(signed(r)) + '\n' for r in rows)
 
     def owe(self, text, by='lead-1', ago=9000, **fields):
         """A promise an earlier session recorded, as `hive.py promise` writes it, and (a lead's) as the hand-offs since
@@ -4662,7 +4709,7 @@ class HandOffChain(unittest.TestCase):
         with open(self.ledger) as got:
             kept = [r for r in map(json.loads, got) if r['dir'] == 'kept']
         self.assertEqual([r['id'] for r in kept], [a, b, c, d, e])
-        self.assertEqual(kept[0]['proof'], f'commit {commit}')
+        self.assertRegex(kept[0]['proof'], rf'^commit {commit} [0-9a-f]{{16}}$')
         self.assertEqual(self.owed(f'Done: {a} commit {commit[:9]}'), [f], 'said again, it says nothing new')
 
     def test_a_done_line_that_does_not_hold_refuses_the_hand_off_and_closes_nothing(self):
@@ -4918,12 +4965,10 @@ class HandOffChain(unittest.TestCase):
         self.me = self.register(os.getpid(), 'me-0001', 'renamed', '/work/repo')
         self.assertEqual(self.theirs('abcd1234-and-more', 'next'), [a])
         self.spawn('work-aa', '--successor', '--state', self.state(), who='abcd1234-and-more')
-        self.assertEqual(len(open(self.ledger).read().split('"handed"')), 3)
-        with open(self.ledger) as f:      # the stand-in for `claude --bg` gives every session one id
-            text = f.read()
-        head, last = text.rsplit('"toId": "abcd1234"', 1)
-        with open(self.ledger, 'w') as f:
-            f.write(head + '"toId": "dddd0004"' + last)
+        self.assertEqual(len([r for r in self.records() if r['dir'] == 'handed']), 2)
+        rows = self.records()
+        rows[-1]['toId'] = 'dddd0004'      # the stand-in for `claude --bg` gives every session one id
+        self.rewrite(rows)
         self.assertEqual(self.theirs('dddd0004-new', 'work-aa'), [a], 'it holds its own, whoever had its name before')
         self.assertEqual(self.theirs('dddd0005-other', 'work-aa'), [a], 'and a doubt lists one too many')
 
@@ -4939,8 +4984,7 @@ class HandOffChain(unittest.TestCase):
         """Read 8, 3 and 6: between the launch and the record of who started."""
         a = self.promise('regrade CAT-5').strip()
         self.hand_off()
-        with open(self.ledger) as f:
-            lines = f.readlines()
+        lines = self.lines()
         self.assertIn('"dir": "handed"', lines[-1])
         with open(self.ledger, 'w') as f:
             f.writelines(lines[:-1])
@@ -4969,8 +5013,8 @@ class HandOffChain(unittest.TestCase):
         a = self.promise('regrade CAT-5').strip()
         self.hand_off()
         script = ('import sys; sys.path.insert(0, %r); import hive; '
-                  'hive.pass_on({"sessionId": "me-0001", "name": "work-aa", "cwd": "/work/repo"}, None, "work-bb", '
-                  'rec={"name": "lead", "sessionId": "lead-1"}, moved=True)' % os.path.dirname(HIVE))
+                  'hive.pass_on({"sessionId": "me-0001", "name": "work-aa", "cwd": "/work/repo"}, None, '
+                  'rec={"name": "lead", "sessionId": "lead-1"}, moved=("work-bb", "peer-0002"))' % os.path.dirname(HIVE))
         subprocess.run([sys.executable, '-c', script], env=dict(os.environ, HOME=self.home), check=True, timeout=60)
         self.assertEqual(self.theirs('peer-0002'), [a])
 
@@ -5102,7 +5146,7 @@ class HandOffChain(unittest.TestCase):
         self.assertIn(f'- {b} ', brief)
         self.assertRegex(brief, r'Could not be read, so look before you rely on this list: line 3 of \S+promises\.ndjson')
         self.assertIn('Could not be read: lines 3 of', self.run_hive('promises', ok=False, full=True).stderr)
-        n = len(open(self.ledger).readlines())
+        n = len(self.lines())
         for r in ({'dir': 'promised', 'id': 'p-000001', 'text': 'nobody said it'}, {'dir': 'passed', 'id': a}, {'dir': 'kept', 'id': a},
                   {'dir': 'kept', 'id': a, 'proof': []}, {'dir': 'passed', 'id': 'p-ffffff', 'to': 'x'}, {'dir': 'gone', 'id': a}, {'dir': 'handed', 'from': 'x'},
                   {'dir': 'kept', 'id': a, 'proof': '?'}, {'at': 10 ** 400, 'dir': 'kept', 'id': a, 'proof': 'e1-1'}, {'at': 1e100, 'dir': 'kept', 'id': a, 'proof': 'e1-1'}):
@@ -5118,6 +5162,249 @@ class HandOffChain(unittest.TestCase):
         self.assertEqual([p for p in pids if p not in brief], [])
         self.assertRegex(brief, r'more, whole in `hive.py promises`: from lead-1, \d\d-\d\d: p-')
         self.assertLess(len(brief), 60_000)
+
+    # --- read 9 (read-3.md, 12-13): a test each, by its number ---
+
+    def up(self, sid, name=None, cwd='/work/repo'):
+        """One more live session."""
+        p = subprocess.Popen(['sleep', '120'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.register(p.pid, sid, name, cwd)
+        return p.pid
+
+    def errand(self, parent, parent_id, **fields):
+        """work-aa is an errand of this parent."""
+        self.chain('Where things stand.', successor=False, kind='errand', parent=parent, parentId=parent_id, **fields)
+
+    def test_9_1_who_started_and_what_it_gets_is_one_write(self):
+        sys.path.insert(0, os.path.dirname(HIVE))
+        self.addCleanup(sys.path.remove, os.path.dirname(HIVE))
+        import promises
+        giver, adds = promises.Session('A', 'aaaa0001'), []
+        os.makedirs(os.path.dirname(self.ledger), exist_ok=True)
+        with promises.opened(self.ledger) as ledger:
+            ledger.add([{'at': 5, 'dir': 'handing', 'from': 'A', 'fromId': 'aaaa0001', 'to': 'B', 'token': 'tok'}])
+            p, _ = ledger.record('recorded while B was starting', giver, {'from': 'A', 'fromId': 'aaaa0001'}, [])
+            add = ledger.add
+            ledger.add = lambda rows: (adds.append(rows), add(rows))
+            ledger.started(giver, {'from': 'A', 'fromId': 'aaaa0001'}, 'B', 'bbbb0002', 'tok')
+            self.assertEqual([[r['dir'] for r in rows] for rows in adds], [['passed', 'handed']])
+            self.assertEqual(ledger.owed(promises.Session('renamed', 'bbbb0002')), [ledger.found[p.id]])
+
+    def test_9_2_a_line_with_any_other_space_in_it_is_no_blank_line(self):
+        self.chain('Where things stand.')
+        a = self.owe('regrade it')
+        line = f'Done: {a} checked {self.hhmm()} by CAT-5'
+        for c in '\xa0\u2028\x0b\x0c\x1c\x85\u3000':
+            for body in (f'> Example only:\n{c}\n{line}', f'> Example only:\n \t{c}\n\n{line}', f'{line}\n{c}\nbut not yet'):
+                self.assertIn('close no promise', self.hand_off(body, ok=False), (hex(ord(c)), body))
+        self.assertEqual(self.owed(f'> A header.\n \t \n{line}'), [], 'spaces and tabs are')
+
+    def test_9_3_and_12_one_web_address_is_one_proof_however_it_is_spelled(self):
+        self.chain('Where things stand.')
+        a, b, at = self.owe('one job'), self.owe('another'), self.hhmm()
+        for one in ('https://example.org/a/../5', 'HTTPS://EXAMPLE.ORG/5'.replace('HTTPS', 'https'), 'http://example.org/5', 'https://example.org./%35', 'https://example.org:/5/',
+                    'https://example.org//5', 'https://example.org/5?', 'https://example.org/5#', 'https://example.org/&#53;', 'https://example.org:0443/5;',
+                    '`https://example.org/5`'):
+            self.assertIn('that proof closed another promise', self.hand_off(
+                f'Done: {a} checked {at} by https://example.org/5\nDone: {b} checked {at} by {one}', ok=False), one)
+            self.assertIn('cites that check', self.hand_off(
+                f'Done: {self.owe(f"see (check {at[6:]} by {one}).")} checked {at} by https://example.org/5', ok=False), one)
+        for one in ('https://example.org/5<!--example-only-->', 'https://me@example.org/5', 'https://example.org/5\u200b', 'https://ex\xe4mple.org/5', 'https://example.org\\5'):
+            self.assertIn('is no web address the hive reads', self.hand_off(f'Done: {a} checked {at} by {one}', ok=False), one)
+        for one, two in (('CAT-5', 'CAT-05'), ('#47', '#047'), ('D598', 'D0598')):
+            self.assertIn('that proof closed another promise', self.hand_off(f'Done: {a} checked {at} by {one}\nDone: {b} checked {at} by {two}', ok=False))
+        self.owed(f'Done: {a} checked {at} by https://example.org/5?run=1#a\nDone: {b} checked {at} by https://example.org/5?run=1#b')
+        self.assertEqual(sorted(self.answer['promisesClosed']), [a, b], 'two places on a page are two')
+        for command in ('http --version', 'httpstat'):      # it crashed on these
+            self.assertNotIn(self.owe(command[:4] + ' works'), self.owed(f'Done: p-{0xabc000 + self.ids:06x} checked {at} by `{command}`'))
+
+    def test_9_4_a_parent_with_no_name_gets_what_its_errand_owes(self):
+        self.up('bbbbbbbb-full')
+        self.errand('?', 'bbbbbbbb-full')
+        a = self.promise('regrade CAT-5').strip()
+        self.assertIn('bbbbbbbb', self.run_hive('debrief'))
+        self.run_hive('done')
+        b = self.promise('regrade CAT-6').strip()
+        self.run_hive('sent', '--to', 'bbbbbbbb', stdin='Debrief from sub-session work-aa: done')
+        self.assertEqual(self.theirs('bbbbbbbb-full'), [a, b])
+        self.spawn('after', '--successor', '--state', self.state(), who='bbbbbbbb-full')
+        self.assertIn(a, self.spawns()[-1]['argv'][4])
+
+    def test_9_5_what_an_errand_owes_goes_by_its_parents_id_never_by_a_name_used_again(self):
+        self.write({'dir': 'handed', 'from': 'B', 'fromId': 'bbbb0002-B', 'to': 'C', 'toId': 'cccc0003', 'token': 'tok'})
+        self.errand('B', 'bbbb0002-B')
+        self.up('dddd0004-D', 'B')
+        self.up('cccc0003-C', 'C')
+        a = self.promise('regrade CAT-5').strip()
+        self.run_hive('done')
+        self.assertEqual(self.theirs('cccc0003-C'), [a])
+        self.assertEqual([r.get('toId') for r in self.records() if r['dir'] == 'passed'], ['bbbb0002-B', 'cccc0003'])
+        b = self.promise('regrade CAT-6').strip()
+        self.run_hive('sent', '--to', 'B', stdin='Debrief from sub-session work-aa: done')
+        self.assertEqual((self.theirs('cccc0003-C'), self.theirs('dddd0004-D')), ([a, b], [a, b]), 'D got the debrief; C is who it was for')
+
+    def test_9_5_a_parent_woken_since_and_the_one_it_handed_on_to_both_get_it(self):
+        self.write({'dir': 'handed', 'from': 'B', 'fromId': 'eeee0005-B', 'to': 'C', 'toId': 'cccc0003', 'token': 'tok'})
+        self.event(dir='woke', toId='bbbb0002-B', job='eeee0005', to='B')
+        self.errand('B', 'bbbb0002-B')
+        a = self.promise('regrade CAT-5').strip()
+        self.run_hive('done')
+        self.assertEqual((self.theirs('eeee0005-B', 'x'), self.theirs('cccc0003-C', 'y')), ([a], [a]))
+
+    def test_9_5_what_goes_to_a_session_reopened_since_reaches_the_one_it_handed_on_to(self):
+        """The user opened the asleep parent in a tab (a new id, no wake written), and that one handed its work on."""
+        self.up('eeee0005-B', 'B')
+        self.transcript('eeee0005-B', '/work/repo', [{'type': 'derived-from', 'sessions': [{'id': 'bbbb0002-B', 'via': 'fork'}]}])
+        self.spawn('C', '--successor', '--state', self.state(), who='eeee0005-B')
+        self.errand('B', 'bbbb0002-B')
+        a = self.promise('regrade CAT-5').strip()
+        self.run_hive('done')
+        self.assertEqual(self.theirs('abcd1234-C', 'C'), [a])
+
+    def test_9_5_an_errand_whose_parent_is_gone_for_good_says_so(self):
+        self.errand('B', 'bbbb0002-B')
+        a = self.promise('regrade CAT-5').strip()
+        p = self.run_hive('done', full=True)
+        self.assertIn('B, which what work-aa still owes goes to, is gone', p.stderr)
+        self.assertIn(a, self.run_hive('promises', '--all'))
+
+    def test_9_5_of_two_live_sessions_with_one_name_the_parent_gets_it(self):
+        self.up('bbbb0002-B', 'twin')
+        self.up('dddd0004-D', 'twin')
+        self.errand('twin', 'bbbb0002-B')
+        a = self.promise('regrade CAT-5').strip()
+        self.run_hive('sent', '--to', 'twin', stdin='Debrief from sub-session work-aa: done')
+        self.assertIn(a, self.theirs('bbbb0002-B'))
+
+    def test_9_6_a_successor_nobody_wrote_down_says_itself_who_it_is(self):
+        """The spawner died between the launch and its records; the successor was renamed since."""
+        a = self.promise('regrade CAT-5').strip()
+        self.hand_off()
+        opening = self.spawns()[-1]['argv'][4]
+        os.remove(os.path.join(self.home, '.claude', 'session-hive', 'children.json'))
+        lines = self.lines()
+        self.assertIn('"dir": "handed"', lines[-1])
+        with open(self.ledger, 'w') as f:
+            f.writelines(lines[:-1])
+        b = self.promise('recorded after the crash').strip()
+        self.transcript('abcd1234-and-more', '/work/repo', [{'type': 'mode'}, {'type': 'user', 'origin': {'kind': 'human'}, 'message': {'content': opening}}])
+        self.assertEqual(self.theirs('abcd1234-and-more', 'renamed'), [a, b])
+        self.assertEqual([r['toId'] for r in self.records() if r['dir'] == 'handed'], ['abcd1234-and-more'], 'written down now, once')
+        c = self.promise('and one more').strip()
+        self.assertEqual(self.theirs('abcd1234-and-more'), [a, b, c])
+        self.spawn('third', '--successor', '--state', self.state(), who='abcd1234-and-more')
+        self.assertIn(c, self.spawns()[-1]['argv'][4])
+        self.transcript('ffff0006-x', '/work/repo', [{'type': 'user', 'message': {'content': f'Why does this brief say so?\n\n{opening}'}}])
+        self.assertEqual(self.theirs('ffff0006-x', 'reader'), [], 'one that only quotes it is nobody')
+
+    def test_9_7_a_session_woken_by_anyone_is_the_one_it_was(self):
+        """auto-resume writes a wake only to its own file, in a sentence (37 of the 146 real ones, 12-13)."""
+        a = self.promise('regrade CAT-5').strip()
+        for n, (was, said, now) in enumerate((('me-0001', 'bbbb0002', 'bbbb0002-x'), ('bbbb0002-x', 'continued in the background as job cccc0003', 'cccc0003-x'),
+                                              ('cccc0003-x', 'continued in the background as job dddd0004 (from /work/repo: not trusted)', 'dddd0004-x'))):
+            with open(os.path.join(self.home, '.claude', 'session-hive', 'wakes.ndjson'), 'a') as f:
+                f.write(json.dumps({'at': 5 + n, 'name': 'x', 'sessionId': was, 'by': 'auto-resume', 'said': said}) + '\n')
+            self.assertEqual(self.theirs(now, f'renamed-{n}'), [a], said)
+        self.transcript('eeee0005-x', '/work/repo', [{'type': 'derived-from', 'sessions': [{'id': 'dddd0004-x', 'via': 'fork'}]}])
+        self.assertEqual(self.theirs('eeee0005-x', 'opened-in-a-tab'), [a], 'and one the user resumed, with no wake at all')
+
+    def test_9_7_an_errand_auto_resume_woke_still_leaves_its_promises_with_its_parent(self):
+        self.errand('work-bb', 'peer-0002', bgId='aaaa0001', sessionId=None)
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'wakes.ndjson'), 'w') as f:
+            f.write(json.dumps({'at': 5, 'name': 'x', 'sessionId': 'aaaa0001-x', 'by': 'auto-resume', 'said': 'continued in the background as job bbbb0002'}) + '\n')
+        self.up('bbbb0002-x', 'work-aa-2')
+        a = self.promise('regrade CAT-5', self_id='bbbb0002-x').strip()
+        self.run_hive('done', self_id='bbbb0002-x')
+        self.assertEqual(self.theirs('peer-0002'), [a])
+
+    def test_9_9_a_command_left_running_by_a_closed_session_records_nothing(self):
+        old = self.owe('an older one', by='killed-1')
+        me = self.me
+        self.event(dir='closed', to='work-aa', toId='me-0001', proc=[me['pid'], me['procStart']], **{'from': 'work-bb', 'fromId': 'peer-0002'})
+        for args in (('regrade CAT-5',), ('--take', old)):
+            p = self.promise(*args, ok=False, full=True)
+            self.assertEqual((p.returncode, p.stdout), (1, ''))
+            self.assertIn('the hive closed this session', p.stderr)
+        self.assertEqual(len(self.records()), 1)
+        self.event(dir='closed', to='work-aa', toId='me-0001', proc=[1, 'another'], **{'from': 'work-bb', 'fromId': 'peer-0002'})
+        self.promise('opened again since, it records')
+
+    def test_9_10_a_proof_stays_spent_whatever_became_of_the_line_of_its_promise(self):
+        self.chain('Where things stand.')
+        a, b, checked = self.owe('one job'), self.owe('another'), f'checked {self.hhmm()} by CAT-5'
+        self.promise('--done', f'Done: {a} {checked}')
+        lines = self.lines()
+        with open(self.ledger, 'w') as f:
+            f.writelines('{"at": \n' if '"promised"' in ln and a in ln else ln for ln in lines)
+        self.assertIn('that proof closed another promise', self.promise('--done', f'Done: {b} {checked}', ok=False, full=True).stderr)
+
+    def test_9_11_a_time_that_came_twice_is_one_time(self):
+        zone = os.environ.get('TZ')
+        sys.path.insert(0, os.path.dirname(HIVE))
+        self.addCleanup(sys.path.remove, os.path.dirname(HIVE))
+        import promises
+
+        def back():
+            os.environ.pop('TZ') if zone is None else os.environ.update(TZ=zone)
+            time.tzset()
+        self.addCleanup(back)
+        os.environ['TZ'] = 'America/New_York'
+        time.tzset()
+        p = promises.Promise('p-abcdef', 'a job', time.mktime((2026, 10, 31, 12, 0, 0, 0, 0, -1)), 'x')
+        prove = lambda at: promises._proof('Done', f'checked 11-01 {at} by CAT-5', p, '/', [], [])[0]
+        with unittest.mock.patch('time.time', return_value=time.mktime((2026, 11, 1, 6, 0, 0, 0, 0, -1))):
+            got = [(prove(other), prove('01:30'))[1] for other in ('00:30', '02:30', '03:30', '01:10')]
+        self.assertEqual(len(set(got)), 1, got)
+        self.assertTrue(got[0])
+
+    def test_9_13_the_hand_off_itself_is_no_proof_by_any_name(self):
+        self.chain('Where things stand.')
+        a, state = self.owe('regrade it'), os.path.join(self.home, 'state.md')
+        for n, held in enumerate((state, self.ledger, self.files[0])):
+            with open(state, 'a'):
+                pass
+            os.link(held, os.path.join(self.home, f'other-{n}.md'))
+            os.utime(held)
+            self.assertIn('proves nothing', self.hand_off(f'Done: {a} file ~/other-{n}.md', ok=False), held)
+
+    def test_9_14_a_line_changed_in_any_field_is_said(self):
+        role = {'workspace': '/work/repo', 'area': 'runner', 'role': 'reviewer'}
+        self.run_hive('role', '--workspace', '/work/repo', '--area', 'runner', '--role', 'reviewer')
+        a = self.owe('regrade CAT-5', by='old', roles=[role])
+        self.assertEqual(self.left(), [a])
+        whole = self.lines()[0]
+        for was, now in (('"role": "reviewer"', '"role": null'), ('"roles": [', '"rolls": ['), ('CAT-5', 'CAT-6'), ('"from": "old"', '"from": "odd"'), ('"promised"', '"passed"')):
+            self.assertIn(was, whole)
+            with open(self.ledger, 'w') as f:
+                f.write(whole.replace(was, now))
+            p = self.run_hive('promises', ok=False, full=True)
+            self.assertIn('Could not be read: lines 1 of', p.stderr, now)
+
+    def test_one_commit_rewritten_is_one_proof(self):
+        """A rebase, a cherry-pick or an amend gives a commit another hash and a new time, not new work."""
+        repo = self.repo()
+        self.me = self.register(os.getpid(), 'me-0001', 'work-aa', repo)
+        self.chain('Where things stand.')
+        git = lambda *a: subprocess.run(['git', '-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', *a], check=True, capture_output=True, text=True).stdout.strip()
+        self.commit(repo, ago=20000, word='old')
+        git('commit', '-q', '--amend', '--allow-empty', '--no-edit')
+        a, b = self.owe('one job'), self.owe('another')
+        self.assertIn('is older than the promise', self.hand_off(f"Done: {a} commit {git('rev-parse', 'HEAD')[:9]}", ok=False), 'the old work, moved')
+        first = self.commit(repo, ago=60, word='new')
+        git('commit', '-q', '--amend', '--allow-empty', '--no-edit')
+        second = git('rev-parse', 'HEAD')
+        self.assertNotEqual(first, second)
+        self.assertIn('that proof closed another', self.hand_off(f'Done: {a} commit {first}\nDone: {b} commit {second}', ok=False))
+        self.assertIn('cites that commit', self.hand_off(f"Done: {self.owe(f'look at {first[:9]}')} commit {second}", ok=False))
+        self.assertIn(b, self.owed(f'Done: {a} commit {first}'))
+        self.assertIn('that proof closed another', self.hand_off(f'Done: {b} commit {second}', ok=False))
+
+    def test_a_list_is_measured_in_bytes(self):
+        self.chain('Where things stand.')
+        for _ in range(60):
+            self.owe('a' + '\U0001f600' * 599)
+        self.assertLess(len(self.hand_off().encode()), 40_000)
 
     def test_promises_recorded_at_once_all_stay(self):
         env = dict(os.environ, HOME=self.home)
