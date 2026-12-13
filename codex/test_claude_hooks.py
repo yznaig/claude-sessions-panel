@@ -274,6 +274,51 @@ class Hooks(unittest.TestCase):
         self.assertNotIn('KERNEL', text)
         self.assertIn('DEEP TEXT', text)
 
+    def test_skills(self):
+        self.write('.claude.json', json.dumps({'projects': {self.repo: {'hasTrustDialogAccepted': True}}}))
+        self.write('real/shared/SKILL.md', '---\nname: shared\ndescription: Use when SHARED.\n---\nSHARED BODY')
+        os.makedirs(self.home + '/.claude/skills')
+        os.symlink(self.home + '/real/shared', self.home + '/.claude/skills/shared')
+        self.write('.claude/skills/both/SKILL.md', '---\ndescription: "The user\'s \\"own\\" one"\n---\n')
+        self.write('.claude/skills/typed/SKILL.md', '---\nname: typed\ndescription: TYPED WORDS\n'
+                                                    'disable-model-invocation: true\n---\n')
+        self.write('.claude/skills/plain/SKILL.md', '# No head\nits first words')
+        self.write('.claude/skills/.trash/old/SKILL.md', '---\ndescription: OLD\n---\n')
+        self.write('.claude/skills/synced/id/docx/SKILL.md', '---\ndescription: SYNCED\n---\n')
+        self.write('repo/.claude/skills/both/SKILL.md', '---\ndescription: REPO BOTH\n---\n')
+        self.write('repo/.claude/skills/long/SKILL.md', '---\ndescription: >-\n  first line\n  second: line\nname: long\n---\n')
+        self.write('repo/.claude/commands/old-way.md', '---\ndescription: OLD WAY\n---\n')
+        text = self.start()
+        for part in (f'- shared: Use when SHARED. ({self.home}/.claude/skills/shared/SKILL.md)', '- both: The user\'s "own" one (',
+                     '- long: first line second: line (', f'- old-way: OLD WAY ({self.repo}/.claude/commands/old-way.md)',
+                     f'- plain ({self.home}/.claude/skills/plain/SKILL.md)'):
+            self.assertIn(part, text)
+        for part in ('SHARED BODY', 'TYPED WORDS', 'OLD\n', 'SYNCED', 'REPO BOTH'):
+            self.assertNotIn(part, text)
+        self.assertIn(f'- typed ({self.home}/.claude/skills/typed/SKILL.md)', text.split('only when the user names it')[1])
+
+        self.assertNotIn('OLD WAY', self.start(cwd=self.home))  # another repo's are not this session's
+        self.settings('.claude/settings.json')
+        with open(self.home + '/.claude/settings.json') as f:
+            was = json.load(f)
+        self.write('.claude/settings.json', json.dumps({**was, 'skillOverrides': {
+            'shared': 'off', 'both': 'name-only', 'typed': 'on', 'long': 'user-invocable-only'}}))
+        self.write('repo/.claude/settings.local.json', json.dumps({'skillOverrides': {'both': 'off', 'shared': 'on'}}))
+        text = self.start()
+        self.assertIn('- shared: Use when', text)  # the project's word over the user's
+        self.assertNotIn('- both', text)
+        self.assertIn('- long (', text.split('only when the user names it')[1])
+        self.assertNotIn('- both', text)
+        self.assertIn('- both (', self.start(cwd=self.home))
+
+    def test_a_skill_that_cannot_be_read_is_said(self):
+        self.write('.claude/skills/shut/SKILL.md', 'x')
+        self.write('.claude/skills/fine/SKILL.md', '---\ndescription: FINE\n---\n')
+        os.chmod(self.home + '/.claude/skills/shut/SKILL.md', 0)
+        text = self.start()
+        self.assertIn('FINE', text)
+        self.assertRegex(text, '- shut: \\(It could not be read')
+
     def test_rules_that_cannot_be_read_are_said(self):
         self.write('repo/CLAUDE.md', 'REPO TEXT')
         self.write('repo/.claude/rules/a.md', '---\npaths: ["apps/**", src/*.{ts,tsx}]\n---\nx')

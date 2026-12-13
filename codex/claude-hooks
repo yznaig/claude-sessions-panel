@@ -5,7 +5,7 @@ Claude Code's own files stay the only source. Nothing is copied or generated; ea
   PreToolUse                    runs the hooks that Claude Code's settings wire for that tool and applies their `ask`
                                 and `deny` permission rules
   PermissionRequest             runs those hooks; only a refusal is passed on
-  SessionStart, SubagentStart   hands over CLAUDE.md, what it imports and the rules folder
+  SessionStart, SubagentStart   hands over CLAUDE.md, what it imports and the rules folder, and lists the skills
 
   claude-hooks                  one hook call, its JSON on stdin (the event is in it)
   claude-hooks --list DIR       what would run for a session in DIR, as JSON
@@ -470,14 +470,67 @@ INTRO = (
     "commands and edits check yours too; a refusal is the user's rule, not an obstacle.")
 
 
+def head_of(text):
+    """What a skill file says of itself, {key: text}: the few forms of YAML that such a head is written in."""
+    m = re.match(r'---\n(.*?)\n---(\n|$)', text, re.S)
+    out = {}
+    for key, said in re.findall(r'(?ms)^([\w-]+):(.*?)(?=^\S|\Z)', m[1] if m else ''):
+        said = ' '.join(re.sub(r'^\s*[>|][+-]?\s*\n', '', said).split())
+        if said[:1] == said[-1:] == '"':
+            said = re.sub(r'\\(.)', r'\1', said[1:-1])
+        elif said[:1] == said[-1:] == "'":
+            said = said[1:-1].replace("''", "'")
+        out[key] = said
+    return out
+
+
+def skills(cwd):
+    """([line], [line]): the skills Claude Code would have there, those to use unasked and those only the user starts.
+    The user's own come before a project's of the same name. Plugins' and claude.ai's are left out."""
+    tops = [HOME, *(d for d in trusted(main_checkout(cwd)) if d != HOME)]
+    said = {}
+    for s in settings(project(cwd)):
+        said.update(s.get('skillOverrides') or {})
+    seen, unasked, asked = set(), [], []
+    for path in [p for d in tops for kind in ('skills/*/SKILL.md', 'commands/**/*.md')
+                 for p in sorted(glob.glob(f'{d}/.claude/{kind}', recursive=True))]:
+        name = os.path.basename(os.path.dirname(path) if path.endswith('/SKILL.md') else path[:-3])
+        if name in seen:
+            continue
+        seen.add(name)
+        try:
+            with open(path, encoding='utf-8', errors='replace') as f:
+                head = head_of(f.read())
+        except OSError as e:
+            head = {'description': f'(It could not be read: {e}. Tell the user.)'}
+        how = said.get(name, 'on')
+        if how == 'off':
+            continue
+        typed = how == 'user-invocable-only' or head.get('disable-model-invocation') == 'true'
+        about = '' if typed or how == 'name-only' else head.get('description', '')
+        (asked if typed else unasked).append(f'- {name}{about and ": " + about} ({path})')
+    return unasked, asked
+
+
+SKILLS = (
+    "## The user's skills\n\nThe same ones Claude Code has here: a skill is a file of steps for one kind of task. When a task "
+    'matches one, or the user names one (`/name`, `$name` or in words), read its whole file before you start and follow '
+    'it; the files it mentions are in its own folder.')
+
+
 def rules(cwd):
     whole, scoped = rule_files(cwd)
-    if not whole and not scoped:
+    unasked, asked = skills(cwd)
+    if not (whole or scoped or unasked or asked):
         return ''
     out = [INTRO] + [f'## Contents of {p}\n\n{text.strip()}' for p, text in whole]
     if scoped:
         out.append('## Rules that hold for some files only\n\nRead the rule file before you change a file it covers.\n'
                    + '\n'.join(f'- {p}: {", ".join(pats)}' for p, pats in scoped))
+    if unasked or asked:
+        out += [SKILLS] + ['\n'.join(unasked)] * bool(unasked)
+    if asked:
+        out.append('Use these only when the user names it, never on your own:\n' + '\n'.join(asked))
     text = '\n\n'.join(out)
     return f'<user-rules id="{hashlib.sha256(text.encode()).hexdigest()[:16]}">\n{text}\n</user-rules>'
 
@@ -520,7 +573,8 @@ def listed(cwd):
     return {'project': root,
             'hooks': {e: {t: [h['command'] for h in hooks_for(found, e, t)] for t in ('Bash', 'Edit')}
                       for e in ('PreToolUse', 'PermissionRequest')},
-            'rules': [p for p, _ in whole], 'rules_for_some_files': [p for p, _ in scoped]}
+            'rules': [p for p, _ in whole], 'rules_for_some_files': [p for p, _ in scoped],
+            'skills': dict(zip(('unasked', 'only_when_named'), skills(cwd)))}
 
 
 def main(args):
