@@ -63,6 +63,7 @@ class Tools(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('no session is called nobody-1', said)
         self.assertIn('owes no debrief', self.call('debrief', text='done')[0])
+        self.assertIn('Not closed', self.call('close', name='nobody-1')[0])
 
 
 if __name__ == '__main__':

@@ -5,8 +5,7 @@ Each tool is one hive.py command run as the session that called it; what it may 
 hive.py's. Who calls is Codex's word (the call's `_meta`), never the model's. A subagent's call counts as its
 session's.
 
-`spawn` is marked destructive, so Codex asks the user before each one: a Codex session is read-only and what it
-starts may not be. Every command runs in a systemd scope of its own, because `claude --bg` may leave a daemon
+`spawn` is marked destructive, so Codex asks the user before each one: what it starts works on its own. Every command runs in a systemd scope of its own, because `claude --bg` may leave a daemon
 behind, which would die with the Codex server whose child this is."""
 import json
 import os
@@ -56,6 +55,9 @@ TOOLS = {
               ['name', 'kind', 'brief'], ASKS_FIRST,
               lambda a: (['spawn', '--name', a['name'], '--kind', a['kind'], '--on', a.get('on') or 'claude']
                          + [x for k in ('model', 'effort') if a.get(k) for x in ('--' + k, a[k])], a['brief'])),
+    'close': ('Close a sub-session of yours that sent its final debrief and is idle. Refused, with the reason, for any '
+              'other. Tell the user in one line.',
+              {'name': text("the sub-session's name")}, ['name'], WRITES, lambda a: (['close', '--name', a['name']], '')),
     'decide': ('Record a decision the user just made here, in their words. Returns its id, to cite wherever the '
                'decision is written down. Never for something they did not name.',
                {'workspace': text('the folder it concerns'), 'area': text('the area it concerns'),

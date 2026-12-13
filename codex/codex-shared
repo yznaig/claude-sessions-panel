@@ -8,16 +8,21 @@ sessions live and any of them can type in one.
                                  print its id
   codex-shared --send ID "<text>"     a message to it: queued while it works, a turn at once while it is idle
   codex-shared --stop ID              interrupt its turn and its subagents'; the session stays
+  codex-shared --open ID              what it left running, its subagents' too, as JSON: [{tool, what, id}]
   codex-shared --archive ID           put it away: it leaves the panel and the hive, its file stays
-  codex-shared --status               the server's version and the sessions it holds, as JSON
+  codex-shared --status               the server's version, its guards and the sessions it holds, as JSON
   codex-shared --register             keep the register below (started with the server, as a user unit)
 
 The server is the transient user unit codex-shared, on the login in CODEX_HOME_DIR and the newest Codex found
 (the VS Code extension's, or one unpacked in ~/.local/share/codex/<version>). Whoever needs it starts it. A server
 older than the newest Codex, or started with other settings, is replaced when nothing is connected to it and no
-session is working. Its sessions have the session hive as tools (hive-tools, beside this file); Codex run any other
-way on the same login does not. When it can't
-start, VS Code gets its own private server on the same login, as before this existed.
+session is working. Its sessions have the session hive as tools (hive-tools, beside this file) and Claude Code's
+guards and rules (claude-hooks, beside it too); Codex run any other way on the same login does not. When it can't
+start, VS Code gets its own private server on the same login, with the same tools and guards.
+
+Codex skips a hook it wasn't told to trust, without a word, and trusts one by its fingerprint. So before a server
+starts, a throwaway one in an empty home says what the fingerprints are, and a server whose guards don't all read
+`trusted` is not used: no Codex is better than one without them.
 
 The register is ~/.claude/codex-sessions/<id>.json, one file per session, what ~/.claude/sessions is for Claude
 Code's: the panel and the hive read it and never ask the server (whose full list takes seconds: the runner's
@@ -31,10 +36,12 @@ import glob
 import json
 import os
 import re
+import shlex
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -52,10 +59,18 @@ GONE_S = 60  # the register's writer ends when the server has been away this lon
 PLACES = (HOME + '/.vscode-server/extensions/openai.chatgpt-*/bin/linux-x86_64/codex',
           HOME + '/.local/share/codex/[0-9]*/bin/codex')
 TOOLS = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'hive-tools')
-# What the VS Code extension passes to its private server, and the hive's tools: given here, not in the login's
-# config.toml, because the runner's Codex reads that too.
+GUARDS = shlex.quote(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'claude-hooks'))  # a shell runs it
+# When Codex runs GUARDS, and what it does when that fails; additionalContextLimit 0 hands the rules over whole
+EVENTS = {'PreToolUse': ('matcher="Bash|Edit|Write",', 'timeout=90,onFailure="block"'),
+          'PermissionRequest': ('', 'timeout=30'),
+          'SessionStart': ('', 'timeout=30,additionalContextLimit=0'),
+          'SubagentStart': ('', 'timeout=30,additionalContextLimit=0')}
+# What the VS Code extension passes to its private server, the hive's tools, and the guards: given here, not in the
+# login's config.toml, because the runner's Codex reads that too.
 FEATURES = ['-c', 'features.code_mode_host=true', '-c', 'features.windows_sandbox_service=true',
-            '-c', f'mcp_servers.hive.command={json.dumps(TOOLS)}', '-c', 'mcp_servers.hive.tool_timeout_sec=180']
+            '-c', f'mcp_servers.hive.command={json.dumps(TOOLS)}', '-c', 'mcp_servers.hive.tool_timeout_sec=180',
+            *(x for event, (matcher, more) in EVENTS.items() for x in (
+                '-c', f'hooks.{event}=[{{{matcher}hooks=[{{type="command",command={json.dumps(GUARDS)},{more}}}]}}]'))]
 
 
 class Down(Exception):
@@ -199,6 +214,62 @@ def server_version(client):
     return m.group(1) if m else ''
 
 
+def our_hooks(answer):
+    """What `hooks/list` says of the guards, each event once."""
+    found = {}
+    for hook in (h for folder in answer.get('data', []) for h in folder['hooks'] if h.get('command') == GUARDS):
+        found[hook['eventName'].lower()] = hook
+    return {event: found.get(event.lower()) for event in EVENTS}
+
+
+def trust(hooks):
+    """Each event's trust as Codex says it; anything but `trusted` is a guard that Codex skips."""
+    return {event: 'missing' if not h else 'off' if not h.get('enabled', True) else h['trustStatus']
+            for event, h in hooks.items()}
+
+
+def all_trusted(hooks):
+    bad = {event: said for event, said in trust(hooks).items() if said != 'trusted'}
+    if bad:
+        raise Down(f'the guards are not all on: {bad}')
+
+
+def throwaway(binary, settings):
+    """The guards as a server with these settings sees them: one on its own pipes, in an empty home, ended at once."""
+    with tempfile.TemporaryDirectory(prefix='codex-shared-') as home:
+        p = subprocess.Popen([binary, *settings, 'app-server'], env={**os.environ, 'CODEX_HOME': home}, cwd=home,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        late = threading.Timer(30, p.kill)
+        late.start()
+        try:
+            for m in ({'id': 1, 'method': 'initialize', 'params': {
+                    'clientInfo': {'name': 'codex_shared', 'title': 'codex_shared', 'version': '1'},
+                    'capabilities': {'experimentalApi': True}}},
+                    {'method': 'initialized'}, {'id': 2, 'method': 'hooks/list', 'params': {'cwds': [home]}}):
+                p.stdin.write(json.dumps(m) + '\n')
+            p.stdin.flush()
+            for line in p.stdout:
+                d = json.loads(line)
+                if d.get('id') == 2 and 'method' not in d:
+                    return our_hooks(d.get('result') or {})
+        except (OSError, ValueError) as e:
+            raise Down(f'Codex did not list its hooks: {e}') from None
+        finally:
+            late.cancel()
+            p.kill()
+            p.communicate()
+    raise Down('Codex did not list its hooks')
+
+
+def guarded(binary):
+    """The settings a server starts with: FEATURES and the trust its guards need, tried out first."""
+    state = ','.join(f'{json.dumps(h["key"])}={{trusted_hash={json.dumps(h["currentHash"])}}}'
+                     for h in throwaway(binary, FEATURES).values() if h)
+    settings = [*FEATURES, '-c', f'hooks.state={{{state}}}']
+    all_trusted(throwaway(binary, settings))
+    return settings
+
+
 def same_settings():
     try:
         with open(STARTED_AS) as f:
@@ -209,6 +280,7 @@ def same_settings():
 
 def launch():
     _, binary = newest()
+    settings = guarded(binary)
     subprocess.run(['systemctl', '--user', 'stop', UNIT], capture_output=True)
     if os.path.exists(SOCK):
         os.unlink(SOCK)
@@ -218,7 +290,7 @@ def launch():
                         '-p', 'Restart=on-failure', '-p', f'WorkingDirectory={HOME}',
                         *[f'--setenv={k}={v}' for k, v in env.items()],
                         # a login shell: its PATH, whoever starts the server
-                        'bash', '-lc', 'exec "$@"', 'bash', binary, *FEATURES, 'app-server', '--listen',
+                        'bash', '-lc', 'exec "$@"', 'bash', binary, *settings, 'app-server', '--listen',
                         f'unix://{SOCK}'], capture_output=True, text=True)
     if r.returncode:
         raise Down(r.stderr.strip())
@@ -227,10 +299,16 @@ def launch():
     for _ in range(120):
         try:
             Wire(timeout=5).s.close()
-            return
+            break
         except Down:
             time.sleep(0.25)
-    raise Down('the server did not come up in 30 s')
+    else:
+        raise Down('the server did not come up in 30 s')
+    try:
+        all_trusted(our_hooks(Client(timeout=30).call('hooks/list', {'cwds': [HOME]})))
+    except Down:
+        subprocess.run(['systemctl', '--user', 'stop', UNIT], capture_output=True)
+        raise
 
 
 def ensure():
@@ -499,19 +577,22 @@ def is_private_server(args):
 
 
 def as_codex(args):
+    binary, settings = newest()[1], []
     if is_private_server(args):
         try:
             bridge()
         except (Down, OSError, subprocess.SubprocessError) as e:
             print(f'codex-shared: {e}; starting a private server', file=sys.stderr)
+        settings = guarded(binary)
     os.environ['CODEX_HOME'] = CODEX_HOME_DIR
-    binary = newest()[1]
-    os.execv(binary, [binary, *args])
+    os.execv(binary, [binary, *settings, *args])
 
 
 def new(prompt, cwd, model=None, effort=None, sandbox='read-only', name=None):
     lock = ensure()
     c = Client()
+    if sandbox != 'read-only':  # a server from before the guards, kept because something is open on it
+        all_trusted(our_hooks(c.call('hooks/list', {'cwds': [HOME]})))
     opts = {'cwd': os.path.abspath(cwd), 'sandbox': sandbox, 'approvalPolicy': 'on-request'}
     if model:
         opts['model'] = model
@@ -537,13 +618,34 @@ def send(tid, text):
     return r.stdout.strip()
 
 
+def family(tid, sessions):
+    """The session and every subagent under it: they carry on when only its own turn ends."""
+    out = [tid]
+    for t in out:
+        out += [s['id'] for s in sessions if s.get('parentThreadId') == t and s['id'] not in out]
+    return out
+
+
+def still_open(tid):
+    """Commands left running and subagents at work. With no server there are none, and none is started to ask."""
+    if not os.path.exists(SOCK):
+        return []
+    c = Client()
+    sessions = {s['id']: s for s in c.sessions()}
+    out = []
+    for t in family(tid, sessions.values()):
+        if t not in sessions:
+            continue  # not loaded: it runs nothing
+        if t != tid and sessions[t]['status']['type'] == 'active':
+            out.append({'tool': 'subagent', 'what': sessions[t].get('name') or sessions[t].get('preview') or 'at work', 'id': t})
+        out += [{'tool': 'command', 'what': p['command'], 'id': p['processId']}
+                for p in c.call('thread/backgroundTerminals/list', {'threadId': t})['data']]
+    return out
+
+
 def stop(tid):
     c = Client()  # never starts or replaces a server: with none, nothing is running to stop
-    parent = {t['id']: t.get('parentThreadId') for t in c.sessions()}
-    family = [tid]  # its subagents carry on when only its own turn is stopped
-    for t in family:
-        family += [k for k, p in parent.items() if p == t and k not in family]
-    for t in family:
+    for t in family(tid, c.sessions()):
         turns = c.call('thread/turns/list', {'threadId': t, 'limit': 1, 'sortDirection': 'desc'})['data']
         if turns and turns[0]['status'] == 'inProgress':
             c.call('turn/interrupt', {'threadId': t, 'turnId': turns[0]['id']})
@@ -559,6 +661,7 @@ def status():
     lock = ensure()
     c = Client()
     out = {'version': server_version(c), 'newest': newest()[0],
+           'guards': trust(our_hooks(c.call('hooks/list', {'cwds': [HOME]}))),
            'sessions': [{'id': t['id'], 'status': t['status'], 'cwd': t.get('cwd'), 'name': t.get('name'),
                          'preview': (t.get('preview') or '')[:80]} for t in c.sessions()]}
     lock.close()
@@ -581,6 +684,8 @@ def main(args):
         print(send(args[1], args[2]))
     elif args[:1] == ['--stop'] and len(args) == 2:
         stop(args[1])
+    elif args[:1] == ['--open'] and len(args) == 2:
+        print(json.dumps(still_open(args[1])))
     elif args[:1] == ['--archive'] and len(args) == 2:
         archive(args[1])
     elif args[:1] == ['--register']:

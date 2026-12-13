@@ -176,10 +176,87 @@ class Shared(unittest.TestCase):
                                     'execv': staticmethod(lambda b, a: ran.append((b, a)))})
         err, sys.stderr = sys.stderr, open(os.devnull, 'w')
         self.addCleanup(lambda: (sys.stderr.close(), setattr(sys, 'stderr', err)))
+        self.addCleanup(lambda: os.environ.pop('CODEX_HOME', None))
+        self.codex_with_hooks()
         self.m.as_codex(['app-server', '--analytics-default-enabled'])
-        self.assertEqual(ran[0][1][1:], ['app-server', '--analytics-default-enabled'])
+        self.assertEqual(ran[0][1][1:-4], self.m.FEATURES)  # its tools and guards, and the guards' trust
+        self.assertTrue(ran[0][1][-3].startswith('hooks.state='))
+        self.assertEqual(ran[0][1][-2:], ['app-server', '--analytics-default-enabled'])
         self.assertTrue(ran[0][0].endswith('0.177.3/codex'))
-        os.environ.pop('CODEX_HOME', None)
+        self.m.as_codex(['exec', 'hi'])
+        self.assertEqual(ran[1][1][1:], ['exec', 'hi'])
+        self.codex_with_hooks(untrusting='SessionStart')
+        with self.assertRaises(self.m.Down):
+            self.m.as_codex(['app-server'])
+        self.assertEqual(len(ran), 2)
+
+    # ---- the guards ----
+    def codex_with_hooks(self, untrusting='', without='', off=''):
+        """A Codex that lists the hooks its settings name, trusted when they also give the right fingerprint."""
+        path = f'{self.dir.name}/0.177.3/codex'
+        with open(path, 'w') as f:
+            f.write(f"""#!{sys.executable} -I
+import json, os, re, sys
+if sys.argv[1] == '--version':
+    sys.exit(print('codex-cli 0.177.3'))
+said = ' '.join(sys.argv)
+hooks = []
+for event, command in re.findall(r'hooks\\.(\\w+)=\\[.*?command="([^"]*)"', said):
+    name = event[0].lower() + event[1:]
+    ok = f'"k:{{event}}"={{{{trusted_hash="h:{{event}}"}}}}' in said and event != {untrusting!r}
+    if event != {without!r}:
+        hooks.append({{'key': 'k:' + event, 'eventName': name, 'command': command, 'currentHash': 'h:' + event,
+                       'enabled': event != {off!r}, 'trustStatus': 'trusted' if ok else 'untrusted'}})
+hooks.append({{'key': 'x', 'eventName': 'preToolUse', 'command': 'another', 'trustStatus': 'untrusted'}})
+with open({self.dir.name!r} + '/homes', 'a') as f:
+    f.write(os.environ['CODEX_HOME'] + '\\n')
+for line in sys.stdin:
+    m = json.loads(line)
+    if 'id' in m:
+        print(json.dumps({{'method': 'noise', 'id': 2}}))
+        print(json.dumps({{'id': m['id'], 'result': {{'data': [{{'hooks': hooks}}]}} if m['id'] == 2 else {{}}}}), flush=True)
+""")
+        return path
+
+    def test_a_server_gets_its_guards_trusted(self):
+        binary = self.codex_with_hooks()
+        self.assertEqual(set(self.m.trust(self.m.throwaway(binary, self.m.FEATURES)).values()), {'untrusted'})
+        settings = self.m.guarded(binary)
+        self.assertEqual(set(self.m.trust(self.m.throwaway(binary, settings)).values()), {'trusted'})
+        with open(self.dir.name + '/homes') as f:  # never the login's
+            self.assertFalse([h for h in f.read().split() if h == self.dir.name or os.path.exists(h)])
+
+    def test_a_guard_that_is_not_on_stops_the_start(self):
+        self.m.subprocess = type('S', (), {**vars(subprocess), 'run': staticmethod(
+            lambda cmd, **k: subprocess.run(cmd, **k) if cmd[1:] == ['--version'] else self.fail(cmd))})
+        for broken in ({'untrusting': 'PreToolUse'}, {'without': 'PreToolUse'}, {'off': 'SubagentStart'}):
+            self.codex_with_hooks(**broken)
+            with self.assertRaisesRegex(self.m.Down, list(broken.values())[0]):
+                self.m.launch()  # the server that runs is not stopped for one that can't start
+
+    def test_a_started_server_whose_guards_are_off_is_stopped(self):
+        self.codex_with_hooks()
+        FakeServer(self.m.SOCK, '0.177.3')  # answers hooks/list with no hooks
+        ran = []
+
+        def run(cmd, **k):
+            if cmd[1:] == ['--version']:
+                return subprocess.run(cmd, **k)
+            ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        self.m.subprocess = type('S', (), {**vars(subprocess), 'run': staticmethod(run)})
+        self.m.os = type('os', (), {**{k: getattr(os, k) for k in dir(os) if not k.startswith('__')},
+                                    'unlink': staticmethod(lambda p: None)})
+        with self.assertRaisesRegex(self.m.Down, 'guards are not all on'):
+            self.m.launch()
+        self.assertEqual([c[:3] for c in ran], [['systemctl', '--user', 'stop'], ['systemd-run', '--user', '--quiet'],
+                                                ['systemctl', '--user', 'stop']])
+
+    def test_a_session_that_may_write_needs_the_guards(self):
+        FakeServer(self.m.SOCK, '0.177.3')
+        self.m.ensure = lambda: open(os.devnull)
+        with self.assertRaisesRegex(self.m.Down, 'guards are not all on'):
+            self.m.new('hi', '/', sandbox='workspace-write')
 
     # ---- the register ----
     def register(self):
@@ -372,6 +449,24 @@ class Shared(unittest.TestCase):
         self.m.Client = C
         self.m.stop('a')
         self.assertEqual(calls, ['a', 'c'])
+
+    def test_what_a_session_left_running(self):
+        left = {'a': ['sleep 9'], 'b': ['npm test'], 'other': ['make']}
+
+        class C:
+            def sessions(c):
+                return [{'id': 'a', 'status': {'type': 'active'}}, {'id': 'b', 'parentThreadId': 'a', 'name': 'look',
+                                                                    'status': {'type': 'active'}},
+                        {'id': 'c', 'parentThreadId': 'b', 'status': {'type': 'idle'}}, {'id': 'other'}]
+
+            def call(c, m, p):
+                return {'data': [{'command': x, 'processId': '7'} for x in left.get(p['threadId'], [])]}
+        self.m.Client = C
+        self.assertEqual(self.m.still_open('a'), [])  # no server, nothing runs
+        open(self.m.SOCK, 'w').close()
+        self.assertEqual([(t['tool'], t['what']) for t in self.m.still_open('a')],
+                         [('command', 'sleep 9'), ('subagent', 'look'), ('command', 'npm test')])
+        self.assertEqual(self.m.still_open('gone'), [])
 
     def test_a_subagents_question_shows_when_its_session_cannot_be_read(self):
         reg = self.register()

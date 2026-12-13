@@ -3,6 +3,7 @@
   records(proc_start)     registry records (kind 'codex'), read fresh from the register codex/codex-shared keeps
   describe(path)          what a session is on: hive.describe's shape, from a Codex session file
   typed(path)             [(timestamp, text)] of what was typed in it: other sessions' messages left out
+  open_tasks(id)         what it left running, in the shape of hive.open_tasks, from the Codex server
   send(id, text), start(cwd, name, prompt, …), archive(id)    through codex-shared; each returns why it failed
 
 A Codex session has no process: the server loads it when someone writes in it. So it is never asleep or gone, only
@@ -87,10 +88,19 @@ def send(session_id, text, seconds=45):
 
 
 def start(cwd, name, prompt, model=None, effort=None):
-    """(its id, None) or (None, why). Read-only: Codex has none of the user's guards yet."""
+    """(its id, None) or (None, why). It may write in its folder, under the user's guards: codex-shared refuses to
+    start it on a server that doesn't have them."""
     flags = [x for k, v in (('--model', model), ('--effort', effort)) if v for x in (k, v)]
-    said, why = _run(['--new', '--cwd', cwd, '--name', name, *flags, '--', prompt], 120)
+    said, why = _run(['--new', '--sandbox', 'workspace-write', '--cwd', cwd, '--name', name, *flags, '--', prompt], 120)
     return (said.splitlines()[-1], None) if said else (None, why or 'codex-shared gave no session id')
+
+
+def open_tasks(session_id):
+    said, why = _run(['--open', session_id], 60)
+    try:
+        return json.loads(said) if not why else [{'tool': 'unknown', 'what': f'Codex did not say what runs: {why}', 'id': '-'}]
+    except ValueError:
+        return [{'tool': 'unknown', 'what': f'Codex did not say what runs: {said[:80]}', 'id': '-'}]
 
 
 def archive(session_id):

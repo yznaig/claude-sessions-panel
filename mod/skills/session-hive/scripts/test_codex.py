@@ -17,10 +17,12 @@ class Codex(unittest.TestCase):
         test_hive.Hive.setUp(self)
         self.sent = os.path.join(self.home, 'codex.ndjson')
         self.refuses = os.path.join(self.home, 'codex-refuses')
+        self.open = os.path.join(self.home, 'codex-open')   # what the server says still runs; a test writes it
         self.tool = os.path.join(self.home, 'codex-shared')
         with open(self.tool, 'w') as f:
             f.write('#!/usr/bin/env python3\nimport json, os, sys\n'
                     f'if os.path.exists({self.refuses!r}): sys.exit("codex-shared: the server is gone")\n'
+                    f'if sys.argv[1] == "--open": sys.exit(print(open({self.open!r}).read()) if os.path.exists({self.open!r}) else print("[]"))\n'
                     f'open({self.sent!r}, "a").write(json.dumps(sys.argv[1:]) + "\\n")\n'
                     f'if sys.argv[1] == "--new": print({CHILD!r})\n')
         os.chmod(self.tool, 0o755)
@@ -248,7 +250,8 @@ class Codex(unittest.TestCase):
         self.assertEqual((v['action'], v['on'], v['id']), ('started', 'codex', CHILD))
         self.assertNotIn('jobDir', v)
         new = self.calls()[0]
-        self.assertEqual(new[:7], ['--new', '--cwd', os.getcwd(), '--name', 'leak-hunt', '--model', 'gpt-x'])
+        self.assertEqual(new[:9], ['--new', '--sandbox', 'workspace-write', '--cwd', os.getcwd(), '--name', 'leak-hunt',
+                                   '--model', 'gpt-x'])
         self.assertIn('You are **leak-hunt**, an errand sub-session on Codex that work-aa started', new[-1])
         self.assertIn('`debrief` tool', new[-1])
         self.assertNotIn('SendMessage', new[-1])
@@ -259,6 +262,40 @@ class Codex(unittest.TestCase):
         self.run_hive('debrief', '--send', stdin='worker.py:12 never closes its pool.', self_id=CHILD)
         self.assertIn('Debrief from sub-session leak-hunt: worker.py:12 never closes', self.run_hive('held', '--take'))
         self.assertIn('Closed leak-hunt', self.run_hive('close', '--name', 'leak-hunt'))
+        self.assertEqual(self.calls()[-1], ['--archive', CHILD])
+
+    def test_a_codex_session_with_work_left_running_is_not_done(self):
+        self.spawn('--kind', 'errand', '--name', 'leak-hunt', '--on', 'codex')
+        self.codex(CHILD, 'leak-hunt')
+
+        def left(text):
+            with open(self.open, 'w') as f:
+                f.write(text)
+
+        def debrief():
+            return self.run_hive('debrief', '--send', stdin='all fixed', self_id=CHILD, full=True, ok=False)
+        left(json.dumps([{'tool': 'command', 'what': 'npm test', 'id': '36912'}]))
+        p = debrief()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('command: npm test (task 36912)', p.stderr)
+        self.assertNotIn('TaskStop', p.stderr)
+        self.assertNotIn('all fixed', self.run_hive('held', '--take'))
+        left('the server is gone')
+        self.assertIn('Codex did not say what runs', debrief().stderr)
+        left('[]')
+        self.assertEqual(debrief().returncode, 0)
+        left(json.dumps([{'tool': 'subagent', 'what': 'one more look', 'id': 'x'}]))
+        self.assertIn('still has one more look open', self.run_hive('close', '--name', 'leak-hunt', full=True, ok=False).stderr)
+        left('[]')
+        self.assertIn('Closed leak-hunt', self.run_hive('close', '--name', 'leak-hunt'))
+
+    def test_codex_closes_what_it_started(self):
+        self.spawn('--kind', 'errand', '--name', 'leak-hunt', '--on', 'codex', self_id=CODEX)
+        self.codex(CHILD, 'leak-hunt')
+        self.run_hive('debrief', '--send', stdin='done', self_id=CHILD)
+        other = self.run_hive('close', '--name', 'leak-hunt', full=True, ok=False)   # work-aa: not its parent
+        self.assertIn('is not a sub-session of work-aa', other.stderr)
+        self.assertIn('Closed leak-hunt', self.run_hive('close', '--name', 'leak-hunt', self_id=CODEX))
         self.assertEqual(self.calls()[-1], ['--archive', CHILD])
 
     def test_a_codex_sub_session_starts_none_of_its_own(self):

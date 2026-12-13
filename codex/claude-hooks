@@ -1,0 +1,412 @@
+#!/usr/bin/env -S python3 -I
+"""Claude Code's guards and rules, for Codex: the one hook command codex-shared gives the shared Codex server.
+
+Claude Code's own files stay the only source. Nothing is copied or generated; each call reads them as they are now:
+  PreToolUse                    runs the hooks that Claude Code's settings wire for that tool and applies their `ask`
+                                and `deny` permission rules
+  PermissionRequest             runs those hooks; only a refusal is passed on
+  SessionStart, SubagentStart   hands over CLAUDE.md, what it imports and the rules folder
+
+  claude-hooks                  one hook call, its JSON on stdin (the event is in it)
+  claude-hooks --list DIR       what would run for a session in DIR, as JSON
+  --settings FILE               first argument, for a test: read this settings file instead of the real ones
+
+What differs between the two, all of it here:
+  - Codex lets the command run when a hook answers `ask`, so an ask is refused, with what to tell the user.
+  - It refuses by exit 2 with the reason on stderr: a line printed by a login profile would break a JSON answer, and
+    Codex runs a command whose hook answered badly.
+  - Codex edits with one `apply_patch` of many files: each becomes the Write, Edit or `rm` that Claude would have used.
+  - Claude Code's session hive refuses, once, an edit of a file another session is editing. Its hook is a module that
+    only Claude Code loads, so the check is made from here.
+  - Codex can type into a shell it left running and no hook sees that, so starting a bare shell is refused.
+  - The project is the repo's main checkout, or the nearest folder above it with Claude settings, so a worktree gets
+    its repo's hooks and rules. Only a folder the user trusted in Claude Code gives any.
+A failure in here refuses the command (exit 2) for PreToolUse, as guards do in Claude Code."""
+import concurrent.futures
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+HOME = os.path.expanduser('~')
+SECONDS = 60  # for a hook whose settings entry names no timeout; codex-shared gives this whole script longer
+EDITS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
+SETTINGS = None  # --settings
+HIVE = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'mod', 'skills', 'session-hive', 'scripts', 'hive.py')
+
+
+# ---- where the settings and rules are
+
+def main_checkout(cwd):
+    """`cwd`, seen in its repo's main checkout when it is in a linked worktree."""
+    def git(*a):
+        try:
+            p = subprocess.run(['git', '-C', cwd, 'rev-parse', '--path-format=absolute', *a], capture_output=True,
+                               text=True, timeout=10)
+        except OSError:
+            return ''
+        return p.stdout.strip() if p.returncode == 0 else ''
+    common, top = git('--git-common-dir'), git('--show-toplevel')
+    if not top or os.path.basename(common) != '.git':
+        return cwd
+    return os.path.normpath(os.path.join(os.path.dirname(common), os.path.relpath(os.path.realpath(cwd), top)))
+
+
+def above(folder):
+    """The folder and its parents, nearest first, down to but not including the home folder or /."""
+    while folder not in (HOME, '/', ''):
+        yield folder
+        folder = os.path.dirname(folder)
+
+
+def trusted(here):
+    """The folders above `here`, nearest first, that the user told Claude Code to trust, themselves or by a parent.
+    Another's CLAUDE.md can pull in private files, and its settings run commands."""
+    try:
+        with open(HOME + '/.claude.json', encoding='utf-8') as f:
+            known = json.load(f).get('projects') or {}
+    except FileNotFoundError:
+        known = {}
+    yes = [d for d, about in known.items() if about.get('hasTrustDialogAccepted')]
+    return [d for d in above(here) if any(d == y or d.startswith(y + '/') for y in yes)]
+
+
+def project(cwd):
+    here = main_checkout(cwd)
+    for d in trusted(here):
+        if any(os.path.isfile(f'{d}/.claude/{f}') for f in ('settings.json', 'settings.local.json')):
+            return d
+    return here
+
+
+def settings(root):
+    """The settings files that hold there. One that doesn't parse is an error: its guards would be missing."""
+    files = [HOME + '/.claude/settings.json']
+    if root in trusted(root):
+        files += [root + '/.claude/settings.json', root + '/.claude/settings.local.json']
+    out = []
+    for f in [SETTINGS] if SETTINGS else files:
+        if os.path.isfile(f):
+            with open(f, encoding='utf-8') as fh:
+                out.append(json.load(fh))
+    return out
+
+
+def hooks_for(found, event, tool):
+    out = []
+    for s in found:
+        for group in (s.get('hooks') or {}).get(event) or []:
+            matcher = group.get('matcher') or '*'
+            if matcher == '*' or re.fullmatch(matcher, tool):
+                out += [h for h in group.get('hooks') or [] if h.get('type') == 'command' and h not in out]
+    return out
+
+
+# ---- permission rules
+
+def glob_re(pat, star='.*'):
+    """`star` is what a single * stands for; ** is always anything."""
+    return ''.join('.*' if p == '**' else star if p == '*' else re.escape(p) for p in re.split(r'(\*\*|\*)', pat))
+
+
+def command_rule(pat, cmd):
+    if pat.endswith((':*', ' *')):
+        return bool(re.fullmatch(glob_re(pat[:-2]) + r'(\s.*)?', cmd, re.S))
+    return bool(re.fullmatch(glob_re(pat), cmd, re.S))
+
+
+def path_rule(pat, path, root):
+    if pat.startswith('//'):
+        pat = pat[1:]
+    elif pat.startswith('~/'):
+        pat = HOME + pat[1:]
+    elif pat.startswith('/'):
+        pat = root + pat
+    else:
+        pat = '**/' + pat.removeprefix('./')
+    return bool(re.fullmatch(glob_re(pat, '[^/]*'), path))
+
+
+OPS = re.compile(r'[;&|()\n]+')
+LEAD = {'time', 'nice', 'env', 'exec', 'command', 'nohup', 'then', 'do', 'else', '{', '!', 'if', 'while', 'until'}
+
+
+def pieces(cmd):
+    """(words, the operator before them) for each simple command, without what stands in front of its name."""
+    cmd = re.sub(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?\n\s*\2(?=\s|$)", r'\3', cmd, flags=re.S)  # heredoc bodies
+    cmd = re.sub(r'(?m)^\s*#.*$', '', cmd).replace('\\\n', ' ')
+    lex = shlex.shlex(cmd, posix=True, punctuation_chars='();<>|&\n')
+    lex.whitespace, lex.whitespace_split, lex.commenters = ' \t\r', True, ''
+    try:
+        toks = list(lex)
+    except ValueError:  # a quote left open: read it roughly
+        toks = [w for p in re.split(r'(&&|\|\||[;\n|&()])', cmd) for w in ([p] if OPS.fullmatch(p) else p.split())]
+    before, cur = '', []
+    for t in toks + ['\n']:
+        if not OPS.fullmatch(t):
+            cur.append(t)
+            continue
+        while cur and (re.match(r'[A-Za-z_]\w*=', cur[0]) or cur[0] in LEAD):
+            cur.pop(0)
+        if cur:
+            yield cur, before
+        before, cur = t, []
+
+
+def rule_verdicts(found, tool, given, root):
+    """[(deny or ask, why)] from the settings' permission rules."""
+    cmd = given.get('command', '').strip()
+    commands = [cmd] + [' '.join(w) for w, _ in pieces(cmd)]
+    out = []
+    for kind in ('deny', 'ask'):
+        for s in found:
+            for rule in (s.get('permissions') or {}).get(kind) or []:
+                m = re.fullmatch(r'(\w+)(?:\((.*)\))?', rule, re.S)
+                name, pat = m.groups() if m else ('', None)
+                if name == 'Bash' and tool == 'Bash':
+                    hit = pat is None or any(command_rule(pat, c) for c in commands)
+                elif name in EDITS and tool in EDITS:
+                    hit = pat is None or path_rule(pat, given['file_path'], root)
+                else:
+                    hit = False
+                if hit:
+                    out.append((kind, f'the permission rule {rule} covers it'))
+    return out
+
+
+# ---- one tool call
+
+def claude_calls(tool, given, cwd):
+    """The call as the calls Claude would have made: [(tool, its input)]."""
+    if tool != 'apply_patch':
+        return [(tool, given)]
+    calls, now = [], None
+    for line in given['command'].splitlines():
+        m = re.match(r'\*\*\* (?:(Add|Update|Delete) File|(Move) to): (.+)', line)
+        if m:
+            kind, path = m[1] or m[2], os.path.normpath(os.path.join(cwd, m[3].strip()))
+            if kind == 'Delete':
+                now = ('Bash', {'command': 'rm ' + shlex.quote(path)})
+            elif kind == 'Add':
+                now = ('Write', {'file_path': path, 'content': ''})
+            else:
+                now = ('Edit', {'file_path': path, 'old_string': '', 'new_string': ''})
+            calls.append(now)
+        elif now and now[0] == 'Write' and line.startswith('+'):
+            now[1]['content'] += line[1:] + '\n'
+        elif now and now[0] == 'Edit' and line[:1] in (' ', '+', '-'):
+            for key, marks in (('old_string', ' -'), ('new_string', ' +')):
+                if line[0] in marks:
+                    now[1][key] += line[1:] + '\n'
+    if not calls:
+        raise ValueError('a patch that names no file')
+    return calls
+
+
+def bare_shell(cmd):
+    """A shell started to be typed into: the last thing the command starts, reading nothing from a pipe or file."""
+    ran = list(pieces(cmd))
+    if not ran:
+        return False
+    words, before = ran[-1]
+    return not before.strip().endswith('|') and os.path.basename(words[0]) in ('sh', 'bash', 'zsh', 'dash', 'fish') \
+        and all(re.fullmatch(r'-[il]+|--login|--norc|--noprofile', w) for w in words[1:]) and '<' not in cmd
+
+
+def run(hook, payload, root):
+    """(decision, reason, context) of one hook, as Claude Code reads its answer."""
+    block = hook.get('onFailure') == 'block'
+    name = ' '.join(re.findall(r'[\w.-]+\.(?:py|sh|js|mjs)', hook['command'])[-1:]) or hook['command'][:60]
+
+    def failed(why):
+        return 'deny' if block else '', f'{name} is broken, so this was blocked without being checked: {why}', ''
+    try:
+        p = subprocess.run(['bash', '-c', hook['command']], input=json.dumps(payload), capture_output=True, text=True,
+                           timeout=hook.get('timeout') or SECONDS, env={**os.environ, 'CLAUDE_PROJECT_DIR': root},
+                           cwd=payload['cwd'] if os.path.isdir(payload['cwd']) else HOME)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return failed(e)
+    if p.returncode == 2:
+        return 'deny', p.stderr.strip() or f'{name} refused it', ''
+    out = p.stdout.strip()
+    if p.returncode:
+        return failed(f'exit {p.returncode}, {(p.stderr.strip() or out)[-300:]}')
+    try:
+        said = json.loads(out) if out else {}
+        spec = said.get('hookSpecificOutput') or {}
+    except (ValueError, AttributeError):
+        return failed(f'it answered {out[:200]!r}')
+    if payload['hook_event_name'] == 'PermissionRequest':
+        decision = spec.get('decision') or {}
+        return decision.get('behavior') or '', decision.get('message') or '', ''
+    return (spec.get('permissionDecision') or ('deny' if said.get('decision') == 'block' else ''),
+            spec.get('permissionDecisionReason') or said.get('reason') or '', spec.get('additionalContext') or '')
+
+
+def claimed(path, session):
+    """Why another session should be looked at before this file is edited, or ''. Not a guard: a failure lets it by."""
+    try:
+        p = subprocess.run([sys.executable, '-I', HIVE, '--self', session, 'claim', '--path', path], timeout=10,
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        said = json.loads(p.stdout)
+        return said.get('message') or '' if said.get('action') == 'refuse' else ''
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return ''
+
+
+ASK = ("This needs the user's okay, and Codex can't ask for it here, so it did not run. Don't look for another way "
+       'around it: tell the user what you want to run and why, and let them run it or have a Claude Code session do it.')
+
+
+def judge(data):
+    """(refusals, contexts) for the call Codex is about to make."""
+    event, cwd = data['hook_event_name'], data['cwd']
+    root = project(cwd)
+    found = settings(root)
+    jobs, verdicts = [], []
+    calls = claude_calls(data['tool_name'], data['tool_input'], cwd)
+    for tool, given in calls:
+        payload = {**data, 'tool_name': tool, 'tool_input': given}
+        jobs += [(h, payload) for h in hooks_for(found, event, tool)]
+        if event == 'PreToolUse':
+            verdicts += rule_verdicts(found, tool, given, root)
+            if tool == 'Bash' and bare_shell(given['command']):
+                verdicts.append(('deny', 'What is typed into a running shell is not checked by the guards. Run each '
+                                         'command as its own call.'))
+    with concurrent.futures.ThreadPoolExecutor(16) as pool:
+        ran = list(pool.map(lambda j: run(*j, root), jobs))
+    verdicts += [(d, r) for d, r, _ in ran]
+    refusals = [r or 'a guard refused it' for d, r in verdicts if d == 'deny']
+    asks = list(dict.fromkeys(r for d, r in verdicts if d == 'ask'))
+    if asks:
+        refusals.append('\n'.join(asks + [ASK]))
+    if not refusals and event == 'PreToolUse':  # a file is claimed only by an edit that goes ahead
+        refusals = [why for tool, given in calls if tool in EDITS
+                    for why in [claimed(given['file_path'], data.get('session_id') or '')] if why]
+    return list(dict.fromkeys(refusals)), list(dict.fromkeys(c for _, _, c in ran if c))
+
+
+# ---- the rules
+
+IMPORT = re.compile(r'(?:^|(?<=\s))@([\w.~/][\w./~-]*)', re.M)
+
+
+def imports(text, folder):
+    plain = re.sub(r'`[^`\n]*`', '', re.sub(r'(?ms)^```.*?^```', '', text))
+    for m in IMPORT.finditer(plain):
+        path = os.path.normpath(os.path.join(folder, os.path.expanduser(m[1])))
+        if os.path.isfile(path):
+            yield path
+
+
+def rule_files(cwd):
+    """([(file, text)] that always hold, [(file, its paths)] that hold for some files), as Claude Code loads them."""
+    tops = [HOME + '/.claude/CLAUDE.md', *sorted(glob.glob(HOME + '/.claude/rules/**/*.md', recursive=True))]
+    for d in reversed(trusted(main_checkout(cwd))):
+        tops += [f'{d}/CLAUDE.md', f'{d}/.claude/CLAUDE.md',
+                 *sorted(glob.glob(f'{d}/.claude/rules/**/*.md', recursive=True)), f'{d}/CLAUDE.local.md']
+    whole, scoped = {}, {}
+
+    def take(path, depth=0):
+        if path in whole or path in scoped or not os.path.isfile(path):
+            return
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        head = re.match(r'---\n(.*?)\n---\n', text, re.S)
+        if head and re.search(r'(?m)^paths:', head[1]):
+            scoped[path] = re.findall(r'(?m)^\s*-\s*["\']?([^"\'\n]+)', head[1])
+            return
+        whole[path] = text
+        if depth < 5:
+            for p in imports(text, os.path.dirname(path)):
+                take(p, depth + 1)
+    for t in tops:
+        take(t)
+    return list(whole.items()), list(scoped.items())
+
+
+INTRO = (
+    "The user's standing rules for this machine and this repo, read from the files Claude Code reads. They bind you the "
+    'same way. They were written with Claude Code in mind: where one names a Claude tool or feature, use your own nearest '
+    'equivalent; where you have none, say so rather than skip the rule. The guards that check Claude Code\'s shell '
+    "commands and edits check yours too; a refusal is the user's rule, not an obstacle.")
+
+
+def rules(cwd):
+    whole, scoped = rule_files(cwd)
+    if not whole and not scoped:
+        return ''
+    out = [INTRO] + [f'## Contents of {p}\n\n{text.strip()}' for p, text in whole]
+    if scoped:
+        out.append('## Rules that hold for some files only\n\nRead the rule file before you change a file it covers.\n'
+                   + '\n'.join(f'- {p}: {", ".join(pats)}' for p, pats in scoped))
+    text = '\n\n'.join(out)
+    return f'<user-rules id="{hashlib.sha256(text.encode()).hexdigest()[:16]}">\n{text}\n</user-rules>'
+
+
+def has_them(data, text):
+    """A session taken up again, or a subagent given its parent's history, may hold these very rules already."""
+    if data.get('source') in ('startup', 'clear', 'compact') or not data.get('transcript_path'):
+        return False
+    mark = text.split('"')[1]
+    try:
+        with open(data['transcript_path'], encoding='utf-8', errors='replace') as f:
+            return any(mark in line for line in f)
+    except OSError:
+        return False
+
+
+# ---- in and out
+
+def answer(event, **fields):
+    print(json.dumps({'hookSpecificOutput': {'hookEventName': event, **fields}}))
+
+
+def listed(cwd):
+    root = project(cwd)
+    found = settings(root)
+    whole, scoped = rule_files(cwd)
+    return {'project': root,
+            'hooks': {e: {t: [h['command'] for h in hooks_for(found, e, t)] for t in ('Bash', 'Edit')}
+                      for e in ('PreToolUse', 'PermissionRequest')},
+            'rules': [p for p, _ in whole], 'rules_for_some_files': [p for p, _ in scoped]}
+
+
+def main(args):
+    global SETTINGS
+    if args[:1] == ['--settings']:
+        SETTINGS, args = args[1], args[2:]
+    if args[:1] == ['--list']:
+        print(json.dumps(listed(os.path.abspath(args[1])), indent=1))
+        return 0
+    event = 'PreToolUse'
+    try:
+        data = json.load(sys.stdin)
+        event = data['hook_event_name']
+        if event in ('SessionStart', 'SubagentStart'):
+            text = rules(data['cwd'])
+            if text and not has_them(data, text):
+                answer(event, additionalContext=text)
+            return 0
+        refusals, contexts = judge(data)
+    except Exception as e:
+        print(f'claude-hooks is broken, so this was blocked without being checked: {type(e).__name__}: {e}. Tell the '
+              f"user; don't route around it. ({os.path.realpath(__file__)})", file=sys.stderr)
+        return 2 if event == 'PreToolUse' else 1
+    if event == 'PermissionRequest':
+        if refusals:
+            answer(event, decision={'behavior': 'deny', 'message': '\n'.join(refusals)})
+    elif refusals:
+        print('\n'.join(refusals), file=sys.stderr)
+        return 2
+    elif contexts:
+        answer(event, additionalContext='\n'.join(contexts))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
