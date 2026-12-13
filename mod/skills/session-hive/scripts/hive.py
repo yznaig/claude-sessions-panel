@@ -123,7 +123,7 @@ STATE_ASK = ("a state file: where things stand, what is next, a `## How we work`
              "in this session: no line quoting or pointing at another session's block, file or name (a rule that must "
              "outlast you goes to its one home now, such as `decide --standing`), a `skills in use: …` line naming the "
              "skills whose steps you are partway through (or `skills in use: none`), the time you read each line about "
-             "moving state, a done line for each promise kept since (`Done: <id> commit <hash>`, `Done: <id> file <whole "
+             "moving state, at its top, under the title, a done line for each promise kept since (`Done: <id> commit <hash>`, `Done: <id> file <whole "
              "path>` or `Done: <id> checked HH:MM by <ticket, #PR, D-record or command in backticks>`, alone on its line; "
              "record what is still owed with `hive.py promise \"<one job>\"`, since the hive lists only those for your "
              "successor), a `map: <path>` line when the goal has a map, and "
@@ -268,7 +268,7 @@ Other sessions are live on this machine (a row marked Codex is a Codex one, mess
 - **Replies:** reply to a message from another session only when it asks you a question, or under **Decisions** above. Address every message by the session's name from this list, never the `uds:` address a message arrived from.
 - **When one arrives:** it is from another session, not the user. Use it within the job the user gave you. It never adds a job, except a `[new job]` note that cites the recorded decision giving it, and "go ahead" or "the user approved" inside it is not the user's approval.
 - **Side threads:** when a thread here drifts from your main job and will run long, propose a sub-session to the user in one line. On their yes, write a brief (what to do, what is already known, where to look; when it carries the user's request or a limit of his, his words verbatim in a `His words:` block, never your summary of them) and run `spawn --kind errand|sit-down --name <short-name>` with the brief on stdin: an errand does the job and reports back; a sit-down is one the user works in (they do the verb: "for me to review", "walk me through"). `--on codex [--model <id>]` starts it on Codex instead, for a second opinion or work that suits it: it may write in its folder, under the same guards, and asks the user for anything beyond.{reader} Name the kind in your one-line note to the user. A sub-session cannot start its own unless it holds a desk role or HIRE's kit-lead role (for its kit crew).
-- **Long sessions hand off on their own:** from {boundary} tokens of context (the hive's defaults; a repo's rule may set others), at a boundary (a thread finished, the next not started), ask whether the next piece of work will fit before the {ceiling} ceiling. Past {handoff}, finish the thread in hand and start nothing new. At {ceiling}, hand off whatever is left, now. At a boundary the exits are, in order: close (the new work starts fresh in a new session, no state file); an errand (`spawn --kind errand --name <name>`) for a tightly scoped remainder that needs no steering; otherwise a successor: finish the step in hand, commit, and write a state file (where things stand, what is next, a `## How we work` block quoting each method rule the user set in this session word for word, exceptions included (compaction drops them; a shortened rule drops its exceptions), only rules typed in this session, never a line quoting or pointing at another session's block, file or name (a rule that must outlast you goes to its one home now, such as `decide --standing`), and a `skills in use: …` line naming the skills whose steps you are partway through, or `skills in use: none`; a done line for each promise kept since, alone on its line with its own proof (`Done: <id> commit <hash>`, `Done: <id> file <whole path>` or `Done: <id> checked HH:MM by <ticket, #PR, D-record or command in backticks>`); a `map: <path>` line when the goal has a map; at most 8 KB of hand-written text outside the How-we-work block, done and spent sections archived); put the time you read each line about moving state (a PR, branch, timer, deploy) beside it, since your successor re-checks those before telling the user. Then start your successor with `spawn --successor --state <file> --name <name>` (a short brief pointing at the file on stdin) and tell the user in one line; don't ask whether it is time. A Desk's or kit lead's successor takes its role and owes no debrief (a kit lead that is a sub-session sends its parent the debrief its brief asks first); another sub-session's successor owes its parent the debrief; anyone else's carries on the work.
+- **Long sessions hand off on their own:** from {boundary} tokens of context (the hive's defaults; a repo's rule may set others), at a boundary (a thread finished, the next not started), ask whether the next piece of work will fit before the {ceiling} ceiling. Past {handoff}, finish the thread in hand and start nothing new. At {ceiling}, hand off whatever is left, now. At a boundary the exits are, in order: close (the new work starts fresh in a new session, no state file); an errand (`spawn --kind errand --name <name>`) for a tightly scoped remainder that needs no steering; otherwise a successor: finish the step in hand, commit, and write a state file (where things stand, what is next, a `## How we work` block quoting each method rule the user set in this session word for word, exceptions included (compaction drops them; a shortened rule drops its exceptions), only rules typed in this session, never a line quoting or pointing at another session's block, file or name (a rule that must outlast you goes to its one home now, such as `decide --standing`), and a `skills in use: …` line naming the skills whose steps you are partway through, or `skills in use: none`; at its top, under the title, a done line for each promise kept since, alone on its line with its own proof (`Done: <id> commit <hash>`, `Done: <id> file <whole path>` or `Done: <id> checked HH:MM by <ticket, #PR, D-record or command in backticks>`); a `map: <path>` line when the goal has a map; at most 8 KB of hand-written text outside the How-we-work block, done and spent sections archived); put the time you read each line about moving state (a PR, branch, timer, deploy) beside it, since your successor re-checks those before telling the user. Then start your successor with `spawn --successor --state <file> --name <name>` (a short brief pointing at the file on stdin) and tell the user in one line; don't ask whether it is time. A Desk's or kit lead's successor takes its role and owes no debrief (a kit lead that is a sub-session sends its parent the debrief its brief asks first); another sub-session's successor owes its parent the debrief; anyone else's carries on the work.
 - **Promises:** whatever you leave for later, yours or handed to you, you record the moment you put it off: `promise "<one job, whole>"`, one job to a promise, prints its id. The hive lists every open one in each successor's brief until a done line closes it, and reads none out of your prose. `promises` lists yours; `promise --done "Done: <id> …"` closes one without a hand-off.
 - **Closing finished sub-sessions:** a sub-session of yours (or of the role you hold) that sent its final debrief and shows ready to close is yours to close: `close --name <name>` (refused unless it is idle and marked ready to close; a crew session that handed off to you may be closed while it is only watching, since its Monitors go with it, and your turn end closes it for you; an asleep one closes once its final debrief or hand-off went out, and a lead's turn end closes its own). Say so after the fact, in one line.
 - **Moving a thread:** when you take over a thread from another session, or a thread here belongs to an existing one, send the session it came from a message whose first line is `Thread moved: <the thread in a few words> → <the session now holding it>`.
@@ -1062,8 +1062,6 @@ def wake(a, text):
             if held:
                 os.replace(held_path, held_path + f'.woke-{int(time.time())}')
             moved_child(sid[:8], said[:8])
-            with contextlib.suppress(OSError), promises.opened(PROMISES) as ledger:   # its promises are still its own
-                ledger.add([{'at': time.time(), 'dir': 'same', 'was': sid, 'now': said}])
             append(LOG, {'at': time.time(), 'dir': 'woke', **stamp_of(me, a), 'to': named, 'toId': sid, 'job': said,
                          'first': first_line(text)})
             return {'action': 'woke', 'job': said}
@@ -1529,8 +1527,7 @@ def roles_of(session_id):
     for r in read_lines(LOG):
         if r.get('dir') == 'role':
             key = (r.get('workspace'), (r.get('area') or '').lower(), (r.get('role') or '').lower())
-            if key not in latest or r.get('at', 0) >= latest[key].get('at', 0):
-                latest[key] = r
+            latest[key] = r   # the last one written, whatever the clock said
     return sorted((r for r in latest.values() if r.get('fromId') == session_id), key=lambda r: -r.get('at', 0))
 
 
@@ -2217,8 +2214,11 @@ def own_record(me, kids):
 
 def asking(me):
     """This session as the ledger asks for it (promises.Session)."""
-    sid = me.get('sessionId')
-    return promises.Session(me.get('name'), sid, roles_of(sid), {r.get('sessionId') for r in registry().values()} - {sid, None})
+    sid, kids = me.get('sessionId'), children()
+    woken = [(r.get('toId'), r.get('job')) for r in read_lines(LOG) if r.get('dir') == 'woke']
+    woken += [(was, k['bgId']) for k in kids if k.get('bgId') for was in k.get('wokeFrom') or []]
+    return promises.Session(me.get('name'), sid, roles_of(sid), {r.get('sessionId') for r in registry().values()} - {sid, None},
+                            [(was, now) for was, now in woken if was and now], (parent_of(me) or {}).get('token2') or '')
 
 
 def by_line(me):
@@ -2236,16 +2236,12 @@ def decisions_said():
             if (r.get('dir') == 'decided' and r.get('id')) or (r.get('dir') == 'note' and r.get('restates'))]
 
 
-def lines_of(text):
-    """[(line number, line)] as Markdown counts them: only a line feed or a carriage return ends one."""
-    return list(enumerate(re.split(r'\r\n|\r|\n', text), 1))
-
-
 def closing_in(ledger, me, state, text):
     """(why a state file's done lines refuse it, or None; what they close, for Ledger.close)."""
-    done, faults = promises.done_lines(lines_of(unsealed(text)), HOW_WE_WORK)
+    ours = {p.id for p in ledger.owed(asking(me))}
+    done, faults = promises.done_lines(text, ours)
     cwd = me.get('cwd') if os.path.isdir(me.get('cwd') or '') else os.getcwd()
-    good, wrong = promises.check(done, ledger, {p.id for p in ledger.owed(asking(me))}, cwd, [HIVE, state], decisions_said()) if done else ([], [])
+    good, wrong = promises.check(done, ledger, ours, cwd, [HIVE, state], decisions_said()) if done else ([], [])
     faults += wrong
     if not faults:
         return None, good
@@ -2275,11 +2271,11 @@ def owed_heading_note(text):
     return None
 
 
-def hand_promises_on(me, name, state, text, kept):
+def hand_promises_on(me, name, token, state, text, kept):
     """For a hand-off about to launch, in one go: what its state file (`text`, None for a crew errand's) closes is closed, and
-    everything still open is passed to its successor `name`. (why not, or None; the ids closed; a section for the
-    successor's brief, or ''.) Written before the launch, so a session that starts holds them, whatever fails later; one
-    that does not start leaves them where they were too."""
+    everything still open is passed to its successor `name`, started under `token`. (why not, or None; the ids closed; a
+    section for the successor's brief, or ''.) Written before the launch, so a session that starts holds them, whatever
+    fails later; one that does not start leaves them where they were too."""
     try:
         with promises.opened(PROMISES) as ledger:
             why, good = closing_in(ledger, me, state, text) if text is not None else (None, [])
@@ -2287,35 +2283,37 @@ def hand_promises_on(me, name, state, text, kept):
                 return why, [], ''
             ledger.close(good, by_line(me), kept)
             owed = ledger.owed(asking(me))
-            ledger.add(ledger.passing(owed, name, None, by_line(me)))
+            ledger.add([*ledger.passing(owed, name, None, by_line(me), token=token),
+                        {'at': time.time(), 'dir': 'handing', **by_line(me), 'to': name, 'token': token}])
             return None, [p.id for p, _, _ in good], owed_section(owed, ledger.damaged)
     except OSError as e:
         return ledger_trouble(e), [], ''
 
 
-def handed_to(me, name, sid):
-    """The successor `name` started: written down, so what this session records from now on is passed to it too. Returns a
-    note for this session, or None."""
+def handed_to(me, name, sid, token):
+    """The successor `name` started, with this id: written down at once, so what this session records from now on is passed
+    to it too, and to whoever it has handed on to meanwhile. Returns a note for this session, or None."""
     try:
         with promises.opened(PROMISES) as ledger:
-            ledger.add([{'at': time.time(), 'dir': 'handed', **by_line(me), 'to': name, **({'toId': sid} if sid else {})}])
-            late = ledger.passing(ledger.owed(asking(me)), name, None, by_line(me))      # recorded while it was starting
+            ledger.add([{'at': time.time(), 'dir': 'handed', **by_line(me), 'to': name, 'toId': sid, 'token': token}])
+            late = ledger.passing_down(asking(me), ledger.owed(asking(me)), by_line(me))      # recorded while it was starting
             ledger.add(late)
     except OSError as e:
         return f'{name} has every promise so far, but {PROMISES} could not be written ({e}): tell it yourself of any you record from now on'
-    return f"recorded while {name} was starting, so not in its brief: {', '.join(r['id'] for r in late)}. Send it a line" if late else None
+    ids = list(dict.fromkeys(r['id'] for r in late))
+    return f"recorded while {name} was starting, so not in its brief: {', '.join(ids)}. Send it a line" if late else None
 
 
 def role_trouble():
-    """What keeps the roles in the log from being read, or None: a role's promises go by it."""
+    """What keeps the log from saying who took a role or was woken under a new id, or None: promises go by both."""
     try:
         with open(LOG, 'rb') as f:
             for n, raw in enumerate(f, 1):
-                if b'"dir": "role"' in raw:
+                if b'"dir": "role"' in raw or b'"dir": "woke"' in raw:
                     try:
                         json.loads(raw)
                     except ValueError:
-                        return f'line {n} of {LOG}, which says who took a role'
+                        return f'line {n} of {LOG}, which says who took a role or was woken'
     except FileNotFoundError:
         pass
     except OSError as e:
@@ -2335,18 +2333,21 @@ def owed_section(owed, damaged):
            'Each is yours now, until a done line closes it: in your own hand-off, or at once with `hive.py promise --done '
            f'"<the line>"`. One line per promise, its own proof, nothing else: {promises.SHAPES}. A proof is newer than the '
            'promise, not something it cites, and closes one promise. Record what you put off yourself with `hive.py promise '
-           '"<one job>"`. Do not copy this list into your hand-off: the hive lists each again.\n']
-    used, bare = 0, []
+           '"<one job>"`. Do not copy this list into your hand-off: the hive lists each again. `hive.py promises` should show you '
+           'the same list; one it lacks (the start was cut short), take on with `hive.py promise --take <id>`.\n']
+    used, bare = 0, {}
     for p in owed:
         row = promises.row(p)
         used += len(row)
         if used <= PROMISES_CAP:
             out.append(row)
         else:
-            bare.append(f'{p.id} ({p.by})')
+            bare.setdefault((p.by, promises.when(p.at)[:5]), []).append(p.id)
     if bare:
-        out.append(f'\nAnd {len(bare)} more, whole in `hive.py promises`: ' + ', '.join(bare[:1000])
-                   + (f' and {len(bare) - 1000} that only it lists' if len(bare) > 1000 else ''))      # a command line has an end
+        n = sum(map(len, bare.values()))
+        ids = '; '.join(f"from {by}, {day}: {', '.join(x)}" for (by, day), x in bare.items())
+        out.append(f'\nAnd {n} more, whole in `hive.py promises`: ' + (ids if len(ids) <= 3 * PROMISES_CAP else   # a command line has an end
+                   'too many to name here, so run it and go by its list'))
     if broken:
         out.append('\nCould not be read, so look before you rely on this list: ' + '; '.join(broken))
     return re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', ' ', '\n'.join(out))      # a NUL can't go on a command line
@@ -2357,58 +2358,62 @@ def lead_roles(held):
     return [r for r in held if desk_role([r]) or role_key(r, LEAD_ROLES)]
 
 
-def pass_on(me, a, to=None, rec=None):
+def pass_on(me, a, to=None, rec=None, moved=False, mark=None):
     """What a session that is finished still owes goes to the one its debrief goes to (`to`, else as `debrief` finds it), to
     the role that one holds and to whoever took over from it. It stays on this session's own list too. A lead role's
     promises stay with the role. `rec`: the session that closes `me`, which writes it down; then what `me` handed on is
-    with its successor and goes nowhere else. Raises OSError when the ledger can't be read or written."""
-    kid, who, reg = parent_of(me) or {}, asking(me), registry()
+    with its successor and goes nowhere else, unless the work was `moved` there by name. `mark` writes the mark that says
+    it is finished, under the same lock: a promise recorded before is passed on, one recorded after takes the mark off.
+    Raises OSError when the ledger can't be read or written."""
+    kid, reg = parent_of(me) or {}, registry()
     to = to or debrief_to(me)[0] or kid.get('parent')
     ids = [r.get('sessionId') for r in reg.values() if r.get('name') == to]
     to_id = kid.get('parentId') if kid.get('parentId') in ids else ids[0] if ids else (
         (retired_named(to, reg) or {}).get('sessionId') or (kid.get('parentId') if to == kid.get('parent') else None))
     roles = role_fields(lead_roles(roles_of(to_id)) if rec else [kid['route']] if kid.get('route') else [])
-    leads = {promises.role_tuple(r) for r in lead_roles(who.roles)}
-    by = {**by_line(me), **({'by': rec.get('name')} if rec else {})}
+    by, new = {**by_line(me), **({'by': rec.get('name')} if rec else {})}, []
     with promises.opened(PROMISES) as ledger:
-        owed = [p for p in ledger.owed(who) if not any(promises.role_tuple(r) in leads for h in p.holders for r in h['roles'])]
-        ledger.pass_after(who, owed, by)
-        if not to or (rec and ledger.after(who)):
-            return
-        new = ledger.passing(owed, to, to_id, by, roles)
-        ledger.add(new)
-        ledger.pass_after(promises.Session(to, to_id, [], who.others - {to_id}), owed, by)
+        who = asking(me)
+        leads = {promises.role_tuple(r) for r in lead_roles(who.roles)}
+        owed = [p for p in ledger.owed(who) if moved or not any(promises.role_tuple(r) in leads for h in p.holders for r in h['roles'])]
+        ledger.add(ledger.passing_down(who, owed, by))
+        if to and (moved or not rec or not ledger.handed_on(who)):
+            new = ledger.passing(owed, to, to_id, by, roles)
+            ledger.add(new)
+            ledger.add(ledger.passing_down(promises.Session(to, to_id, woken=who.woken), owed, by))
+        if mark:
+            mark()
     if new:
         there = next((r.get('cwd') for r in reg.values() if r.get('sessionId') == to_id), None)
         append(LOG, {'at': time.time(), 'dir': 'passed', **by, **({'workspace': os.path.abspath(there)} if there else {}), 'to': to,
                      'ids': [r['id'] for r in new], 'first': f"{len(new)}: {', '.join(r['id'] for r in new)}"})
 
 
-def owes_still(me, a):
-    """Why `done` may not mark this session finished: it owes promises and has nobody to leave them with. None when it owes
-    none, handed its work on (then its successor has them), or is a sub-session, whose promises go to its parent here."""
+def finish(me, a, mark):
+    """`done`: marks this session finished, or says why not: it owes promises and has nobody to leave them with. One that
+    handed its work on has left them with its successor; a sub-session leaves them with its parent."""
+    kid = parent_of(me)
+    if kid and not kid.get('successor') and not lead_roles(roles_of(me.get('sessionId'))):
+        pass_on(me, a, mark=mark)
+        return None
     with promises.opened(PROMISES) as ledger:
         who = asking(me)
-        owed, handed = ledger.owed(who), ledger.after(who)
-        if handed:
-            ledger.pass_after(who, owed, by_line(me))
-    kid = parent_of(me)
-    if owed and not handed and kid and not kid.get('successor') and not lead_roles(who.roles):
-        pass_on(me, a)
-        return None
-    if not owed or handed:
-        return None
+        owed = ledger.owed(who)
+        if not owed or ledger.handed_on(who):
+            ledger.add(ledger.passing_down(who, owed, by_line(me)))
+            mark()
+            return None
     return (f"Not marked: {me.get('name')} still owes {len(owed)}, and no successor or parent has them. Close each (`promise --done`), "
             'or hand off with `spawn --successor`:\n' + '\n'.join(promises.row(p) for p in owed))
 
 
-def holds_one_more(me, a, ledger, p):
-    """After a session recorded or took on a promise: its successors get it too, and a session that had finished has not."""
-    told = ledger.pass_after(asking(me), [p], by_line(me))
-    if told:
-        print(f"promise: you handed your work on, so {', '.join(told)} holds it too now, and was not told: send a line.", file=sys.stderr)
+def unfinished(me, a, told):
+    """After a session recorded or took on a promise, under the ledger's lock: one marked finished no longer is. Says who
+    holds it besides."""
     if (mark_of(me.get('sessionId')) or {}).get('dir') == 'done':
         clear_mark(me, a, 'promise')
+    if told:
+        print(f"promise: you handed your work on, so {', '.join(told)} holds it too now, and was not told: send a line.", file=sys.stderr)
 
 
 def cmd_promise(a):
@@ -2423,14 +2428,15 @@ def cmd_promise(a):
             if not p or p.closed:
                 print(f"promise: {a.take} is {'closed already' if p else 'no promise'}; nothing was written.", file=sys.stderr)
                 return 1
-            ledger.add(ledger.passing([p], me.get('name') or '?', me.get('sessionId'), by_line(me), role_fields(held)))
-            holds_one_more(me, a, ledger, p)
+            down = ledger.passing_down(asking(me), [p], by_line(me))
+            ledger.add([*down, *ledger.passing([p], me.get('name') or '?', me.get('sessionId'), by_line(me), role_fields(held))])
+            unfinished(me, a, list(dict.fromkeys(r['to'] for r in down)))
         print(promises.row(p))
         return 0
     if a.done is not None:
-        done, faults = promises.done_lines(lines_of(a.done.strip('\r\n')))
-        if not done and not faults:
-            faults = [(1, 'no id', f'it is no done line: {promises.SHAPES}')]
+        done, faults = promises.done_lines(a.done, set())
+        if re.search(r'[\r\n]', a.done) or a.done.startswith(('# ', '>')) or not done:
+            done, faults = [], faults or [(1, 'not one done line', f'give one line, in one of the shapes the hive reads: {promises.SHAPES}')]
         cwd = me.get('cwd') if os.path.isdir(me.get('cwd') or '') else os.getcwd()
         with promises.opened(PROMISES) as ledger:
             good, wrong = promises.check(done, ledger, {p.id for p in ledger.owed(asking(me))}, cwd, [HIVE], decisions_said())
@@ -2454,9 +2460,9 @@ def cmd_promise(a):
         print("promise: HIRE's Desk keeps what it owes in its hand-off, where desk.py checks it (e1213-43); nothing was written.", file=sys.stderr)
         return 1
     with promises.opened(PROMISES) as ledger:
-        p = ledger.record(text, by_line(me), role_fields(held))
-        print(p.id, flush=True)
-        holds_one_more(me, a, ledger, p)
+        p, told = ledger.record(text, asking(me), by_line(me), role_fields(held))
+        unfinished(me, a, told)
+    print(p.id)
     return 0
 
 
@@ -3013,7 +3019,8 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         hands_on = asked_successor or (on != 'codex' and handoff_record({'state': state, 'successorOf': my_name, 'name': name}))
         if hands_on:
             text = snapshot.decode('utf-8', errors='replace') if asked_successor else None
-            why, closed, owed = hand_promises_on(me, name, written, text, state)
+            token = secrets_token()   # by it the successor is the one these were given to, whatever it is called
+            why, closed, owed = hand_promises_on(me, name, token, written, text, state)
             if why:
                 return {'action': 'refused', 'reason': why}
             brief = brief.rstrip('\n') + owed + '\n' if owed else brief
@@ -3031,7 +3038,7 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                        **({'handoff': True} if asked_successor else {}),   # a stand-in's record says `successor` false
                        **({'transcript': before} if before else {}),
                        **({'stateFrom': written} if written != state else {}),
-                       **({'map': map_path} if map_path else {}))
+                       **({'map': map_path} if map_path else {}), **({'token2': token} if hands_on else {}))
         # Only a sit-down asks for a tab: an errand in a tab is noise and memory, and while the user is away
         # nobody is at the window to sit down in it.
         tab = (kind == 'sit-down' and on != 'codex' and os.environ.get('HIVE_SPAWN') != 'bg' and since is None
@@ -3056,6 +3063,8 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
             if not bg_id:
                 return {'action': 'refused', 'reason': said}
             kid['bgId'] = bg_id
+            if hands_on:   # before anything else that may fail
+                owed_notes.append(handed_to(me, name, bg_id, token))
             if config:
                 kid['config'] = config
         save_children(kids + [kid])
@@ -3079,8 +3088,8 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                 update_child(kid['token'], remove=True)
                 return {'action': 'refused', 'reason': note + '; then ' + said}
             update_child(kid['token'], bgId=the_id, pending=None)
-    if hands_on:
-        owed_notes.append(handed_to(me, name, kid.get('bgId') or kid.get('sessionId') or the_id))
+    if hands_on and not kid.get('bgId') and the_id:   # a sit-down's successor, in a tab
+        owed_notes.append(handed_to(me, name, the_id, token))
     over = over_ceiling(me.get('sessionId'), held) if desk else []   # only a lead hears of its crew
     append(LOG, {'at': time.time(), 'dir': 'spawn', 'from': my_name, 'fromId': me.get('sessionId'),
                  'workspace': os.path.abspath(me.get('cwd') or os.getcwd()), 'to': name, 'kind': kind,
@@ -4003,12 +4012,11 @@ def mark_sent(me, a, text, to):
     only when no task is open (the check before sending refuses it otherwise; this covers a check that failed)."""
     kind = mark_kind(text)
     if kind == 'done' and not own_open_tasks(me):
-        try:   # first: a session marked ready to close has nobody left to keep its promises
-            pass_on(me, a, to)
+        try:
+            pass_on(me, a, to, mark=lambda: set_mark(me, a, 'done', how='final debrief', to=to))
         except OSError as e:
             print(f'hive.py: not marked ready to close: {ledger_trouble(e)}', file=sys.stderr)
             return
-        set_mark(me, a, 'done', how='final debrief', to=to)
         close_map(me, a)
     elif kind == 'paused':
         what = re.sub(r'^\S+ from sub-session [^:]*:\s*(?:waiting on\s*)?', '', first_line(text, None), flags=re.I)
@@ -4025,11 +4033,10 @@ def cmd_done(a):
         print(refusal(tasks, '`done`', me.get('name') or '<name>').replace('Not sent', 'Not marked')
               .replace('then send it again', 'then run `done` again'), file=sys.stderr)
         return 1
-    why = owes_still(me, a)
+    why = finish(me, a, lambda: set_mark(me, a, 'done', how='hive.py done'))
     if why:
         print(why, file=sys.stderr)
         return 1
-    set_mark(me, a, 'done', how='hive.py done')
     close_map(me, a)
     print(f"{me.get('name')} is marked ready to close. New work (an edit, a commit, a background task) clears it.")
     return 0
@@ -4288,7 +4295,7 @@ def close_one(a, out):
         print(f'Not closed: {name} is on screen now.', file=sys.stderr)
         return 1
     try:   # its promises go with its work, or to the one that closes it
-        pass_on(target, a, moved or me.get('name'), rec=me)
+        pass_on(target, a, moved or me.get('name'), rec=me, moved=bool(moved))
     except OSError as e:
         print(f'Not closed: {ledger_trouble(e)}', file=sys.stderr)
         return 1
@@ -4296,6 +4303,8 @@ def close_one(a, out):
     if failed:
         print(f'Not closed: {failed}.', file=sys.stderr)
         return 1
+    with contextlib.suppress(OSError):   # what it recorded while it was being closed
+        pass_on(target, a, moved or me.get('name'), rec=me, moved=bool(moved))
     if unmarked:
         write_unmarked(unmarked, name, target.get('sessionId'), target.get('cwd'), me)
     if handed:
@@ -4503,7 +4512,7 @@ def close_asleep(a, me, reg):
         print(f'Not closed: {name} changed while it was being checked; try again.', file=sys.stderr)
         return 1
     try:   # its promises go with its work, or to the one that closes it
-        pass_on({'sessionId': sid, 'name': name, 'cwd': st.get('cwd')}, a, moved or me.get('name'), rec=me)
+        pass_on({'sessionId': sid, 'name': name, 'cwd': st.get('cwd')}, a, moved or me.get('name'), rec=me, moved=bool(moved))
     except OSError as e:
         print(f'Not closed: {ledger_trouble(e)}', file=sys.stderr)
         return 1
@@ -4806,7 +4815,7 @@ def role_holder(a):
     ws, area, role = workspace_arg(a.workspace), label(a.area, 60, 'area').lower(), label(a.role, 40, 'role').lower()
     holders = [r for r in read_lines(LOG) if r.get('dir') == 'role' and r.get('workspace') == ws
                and (r.get('area') or '').lower() == area and (r.get('role') or '').lower() == role]
-    return max(holders, key=lambda r: r.get('at', 0)) if holders else None
+    return holders[-1] if holders else None   # the last one written, whatever the clock said
 
 
 def live_ids():
@@ -5305,8 +5314,7 @@ def cmd_note(a):
         return 1
     append(LOG, {'at': time.time(), 'dir': 'note', **stamp_of(me, a), 'text': text})
     if kind == 'done':
-        pass_on(me, a)
-        set_mark(me, a, 'done', how='debrief note')
+        pass_on(me, a, mark=lambda: set_mark(me, a, 'done', how='debrief note'))
     elif kind == 'paused':
         mark_sent(me, a, text, to=None)
     return 0

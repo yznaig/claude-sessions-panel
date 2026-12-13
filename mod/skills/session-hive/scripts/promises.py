@@ -10,19 +10,20 @@ wordings that lost a job or took one off wrongly. So nothing is read out of pros
   Done: p-3fa2c1 checked [12-13 ]14:05 by CAT-5            (a ticket, #PR, D-record, web address or `command`)
   Dropped: p-3fa2c1 by e1213-34                            (a decision recorded as "drop: p-3fa2c1 …")
 
-That is the whole grammar: one id to a line, one proof, no other word. A line in a hand-off that opens with Done or the
-like, names an id and is in no such shape is a fault, and the hive refuses the hand-off rather than guess. So is one whose
-proof does not hold: the commit or file must be there and newer than the promise, not one the promise cites itself, and
-close no other promise. The hive can't tell whether a proof shows the job was done, only that it is real and its own.
+That is the whole grammar: one id to a line, one proof, no other word. And they count in one place: the top of the
+hand-off, under its title and the `>` lines of its header. Nothing can stand before them there that quotes or hides them,
+so the hive need not judge what is an example (two outside reads showed it can't). A line further down that is meant as a
+done line for a promise of this chain, and one up there that doesn't hold, is a fault, and the hive refuses the hand-off
+rather than guess. A proof holds when its commit or file is there and newer than the promise, is not one the promise cites
+itself, and closed no other promise. The hive can't tell whether it shows the job was done, only that it is real and its own.
 
 The ledger is a file of records, only ever added to, and one lock covers reading it, checking against it and writing:
   promised, kept, dropped     a promise made and closed
   passed                      someone more holds a promise: a successor, a parent, whoever took it on. It takes it from
                               nobody, so only `kept` and `dropped` end one
-  handed                      a session handed its work on to another: what it records from then on is passed there too
-  same                        a session woken under a new id
-So who answers for a promise stands in the ledger itself, and no other file has to be whole for it to be found. A line
-that can't be read is counted and said.
+  handing, handed             a session is about to start a successor, under a token of its own; it started, with this id.
+                              What the session records from then on is passed there too
+So who answers for a promise stands in the ledger itself. A line of it that can't be read is counted and said.
 """
 import contextlib
 import fcntl
@@ -33,6 +34,7 @@ import re
 import secrets
 import subprocess
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 
 TEXT_CAP = 600        # characters of a promise's words, refused past it and never cut (my default): one job is a line
@@ -40,7 +42,7 @@ ID = r'p-[0-9a-f]{6}'
 ANY_ID = re.compile(rf'(?<![\w-]){ID}(?![\w-])')
 WHOLE_PATH = r'(?:`(?P<{0}q>(?:~/|/)[^`]+)`|(?P<{0}p>(?:~/|/)[^\s`]+))'
 
-SHAPE = re.compile(rf' {{0,3}}(?P<item>[-*+] +)?(?P<word>Done|Dropped): (?P<t>`?)(?P<id>{ID})(?P=t),? +(?P<proof>\S.*?)\.?[ \t]*')
+SHAPE = re.compile(rf'(?:[-*+] +)?(?P<word>Done|Dropped): (?P<t>`?)(?P<id>{ID})(?P=t),? +(?P<proof>\S.*?)\.?[ \t]*')
 COMMIT = re.compile(r'commit (?P<t>`?)(?P<hash>[0-9a-f]{7,40})(?P=t)(?: in ' + WHOLE_PATH.format('c') + ')?')
 FILE = re.compile('file ' + WHOLE_PATH.format('f'))
 CHECKED = re.compile(r'checked (?:(?P<day>[0-9]{2}-[0-9]{2}) )?(?P<at>[0-9]{2}:[0-9]{2}) by '
@@ -51,10 +53,11 @@ IDISH = re.compile(r'\bp-[0-9a-f]{5,8}\b', re.I)
 # a line meant as a done line, in the shape or not: it opens with the word, then a colon or the id itself
 MEANT = re.compile(r'^[\W\d_]{0,40}(?:done|dropped|kept|landed|closed|answered|settled)\b(?:\s*\([^()]*\))?'
                    r'[\W_]{0,10}?(?::|(?=\bp-[0-9a-f]{5,8}\b))', re.I)
-NEW_BLOCK = re.compile(r'\s*(?:[-*+>|#]|\d{1,3}[.)]\s|```|~~~|<!--|(?:Done|Dropped|[Mm]ap|[Ss]kills in use): )')
 SHAPES = ('`Done: <id> commit <hash>` (with ` in <whole path>` for another repo than this session\'s), `Done: <id> file '
           '<whole path>`, `Done: <id> checked HH:MM by <a ticket, #PR, D-record, web address or command in backticks>`, or '
           '`Dropped: <id> by <decision id>`, with nothing else on the line')
+HELD_PROOF = re.compile(r'commit [0-9a-f]{40,64}|file \d+:\d+ \d+|checked \d+ by \S.*')      # as the ledger keeps one
+YEAR_2100 = 4102444800
 
 FENCE = re.compile(r'^(?:[\s>]|[-*+]\s|\d{1,3}[.)]\s)*(```+|~~~+)([^`]*)$')      # in a quote or a list item too
 
@@ -67,17 +70,21 @@ class Promise:
     text: str
     at: float
     by: str              # the session that recorded it
-    holders: list = field(default_factory=list)      # [{'name', 'id', 'roles': [role records]}]: each answers for it
+    holders: list = field(default_factory=list)      # [{'name', 'id', 'token', 'roles': [role records]}]: each answers for it
+    where: str = ''      # the folder it was recorded in
     closed: dict = None      # the `kept` or `dropped` record that ended it
 
 
 @dataclass
 class Session:
-    """Who asks: its name, its id, the roles it holds and the ids of the other live sessions."""
+    """Who asks: its name, its id, the roles it holds, the ids of the other live sessions, every id a session was woken
+    under ([(the one before, the new one)]), and the token it was started with where its own record says."""
     name: str
     id: str
     roles: list = field(default_factory=list)
     others: set = field(default_factory=set)
+    woken: list = field(default_factory=list)
+    token: str = ''
 
 
 def same_id(a, b):
@@ -98,7 +105,7 @@ class Ledger:
         self._read()
 
     def _read(self):
-        self.found, self.damaged, self.used, self.handed, self.woken, self.raw = {}, [], set(), [], [], b''
+        self.found, self.damaged, self.used, self.handed, self.raw = {}, [], set(), [], b''
         with contextlib.suppress(FileNotFoundError):
             with open(self.path, 'rb') as f:
                 self.raw = f.read()
@@ -109,20 +116,20 @@ class Ledger:
             try:
                 r = json.loads(raw)
                 _valid(r)
-            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
                 self.damaged.append(n)
                 continue
             kind = r['dir']
             if kind == 'handed':
                 self.handed.append(r)
-            elif kind == 'same':
-                self.woken.append(r)
+            elif kind == 'handing':
+                pass      # written so that a ledger nobody can write stops a hand-off before it starts
             elif kind != 'promised':
                 later.append((n, r))
             elif r['id'] in self.found:
                 self.damaged.append(n)
             else:
-                self.found[r['id']] = Promise(r['id'], r['text'], r['at'], r.get('from') or '?', [_holder(r, 'from', 'fromId')])
+                self.found[r['id']] = Promise(r['id'], r['text'], r['at'], r.get('from') or '?', [_holder(r, 'from', 'fromId')], r.get('workspace') or '')
         for n, r in later:
             p = self.found.get(r['id'])
             if not p:
@@ -147,61 +154,71 @@ class Ledger:
 
     # who answers for what
 
-    def names_and_ids(self, me):
-        """A session's names, its own and the one it was started under, and every id it has had."""
-        ids = [me.id] if me.id else []
+    def ids(self, me, start=None, later=False):
+        """Every id a session has had before the one it has (with `later`, since)."""
+        ids = [i for i in (start or [me.id]) if i]
         for i in ids:
-            ids += [r['was'] for r in self.woken if same_id(r['now'], i) and r['was'] not in ids]
-        names = {me.name} | {r['to'] for r in self.handed if any(same_id(r.get('toId'), i) for i in ids)}
-        return names - {None, '', '?'}, ids
+            ids += [x for was, now in me.woken for x, y in [(now, was) if later else (was, now)] if same_id(y, i) and x not in ids]
+        return ids
+
+    def mine(self, me):
+        """(a session's names, its own and the one it was started under; its ids; the tokens it was started with)."""
+        ids = self.ids(me)
+        started = [r for r in self.handed if any(same_id(r['toId'], i) for i in ids) or (me.token and r.get('token') == me.token)]
+        return {me.name, *(r['to'] for r in started)} - {None, '', '?'}, ids, {me.token, *(r.get('token') for r in started)} - {None, ''}
 
     def owed(self, me):
-        """[Promise] still open that this session answers for: it, under an id or a name of its own, or a role it holds, was
-        given it. A name counts unless the one it was given to is live as another session, so a doubt lists one too many."""
-        names, ids = self.names_and_ids(me)
-        roles = {role_tuple(r) for r in me.roles}
+        """[Promise] still open that this session answers for: it was given it, under an id or the token it was started with,
+        or a role it holds was. By its name alone only where the ledger doesn't say which session had that name, or that one
+        isn't live: so a doubt lists one too many, never one too few."""
+        names, ids, tokens = self.mine(me)
+        roles, started = {role_tuple(r) for r in me.roles}, {r['token']: r['toId'] for r in self.handed if r.get('token')}
 
         def ours(h):
-            return (any(same_id(h['id'], i) for i in ids) or roles & {role_tuple(r) for r in h['roles']}
-                    or (h['name'] in names and not any(same_id(h['id'], o) for o in me.others)))
+            sid = h['id'] or started.get(h['token'])
+            return (any(same_id(sid, i) for i in ids) or h['token'] in tokens or roles & {role_tuple(r) for r in h['roles']}
+                    or (h['name'] in names and not any(same_id(sid, o) for o in me.others)))
         return [p for p in self.found.values() if not p.closed and any(ours(h) for h in p.holders)]
 
+    def handed_on(self, me):
+        """Whether this very session handed its work on: by its ids, since another may have had its name."""
+        return any(same_id(r['fromId'], i) for r in self.handed for i in self.ids(me))
+
     def after(self, me):
-        """[(name, id)] of every session down the line from this one: whom it handed its work to, whom they did, and so on."""
-        names, ids = self.names_and_ids(me)
-        out, ids = [], set(ids)
+        """[(name, id)] of every session down the line from this one: whom it handed its work to, whom they did, and so on.
+        Here a name does where an id is not known to lead on: one told too many costs nothing."""
+        out, names, ids = [], set(), self.ids(me)
         while True:
-            new = [(r['to'], r.get('toId')) for r in self.handed if (r['to'], r.get('toId')) not in out and (
-                any(same_id(r.get('fromId'), i) for i in ids)
-                or (r.get('from') in names and not any(same_id(r.get('fromId'), o) for o in me.others)))]
+            new = [r for r in self.handed if (r['to'], r['toId']) not in out and (any(same_id(r['fromId'], i) for i in ids) or r.get('from') in names)]
             if not new:
-                return list(dict.fromkeys(out))
-            out += new
-            names, ids = names | {n for n, _ in new}, ids | {i for _, i in new if i}
-            while True:      # and under the ids they were woken with
-                woken = {r['now'] for r in self.woken if any(same_id(r['was'], i) for i in ids)} - ids
-                if not woken:
-                    break
-                ids |= woken
+                return out
+            out += dict.fromkeys((r['to'], r['toId']) for r in new)
+            names |= {r['to'] for r in new}
+            ids = self.ids(me, [*ids, *(r['toId'] for r in new)], later=True)
 
-    def passing(self, promises, to, to_id, stamp, roles=()):
-        """The records that make someone hold these promises too; none for one they hold already."""
+    def passing(self, promises, to, to_id, stamp, roles=(), token=''):
+        """The records that make someone hold these promises too; none for one whom the ledger already says holds it."""
+        held = lambda h: not token and same_id(h['id'], to_id) if to_id or token else h['name'] == to and not h['id'] and not h['token']
         return [{'at': time.time(), 'dir': 'passed', 'id': p.id, **stamp, 'to': to, **({'toId': to_id} if to_id else {}),
-                 **({'roles': list(roles)} if roles else {})} for p in promises
-                if not any(h['name'] == to and (not to_id or same_id(h['id'], to_id)) for h in p.holders)]
+                 **({'token': token} if token else {}), **({'roles': list(roles)} if roles else {})} for p in promises
+                if not any(held(h) for h in p.holders)]
 
-    def pass_after(self, me, promises, stamp):
-        """Pass promises to every session down the line; returns the names of those that hold one more for it."""
-        new = [r for to, to_id in self.after(me) for r in self.passing(promises, to, to_id, stamp)]
-        self.add(new)
-        return list(dict.fromkeys(r['to'] for r in new))
+    def passing_down(self, me, promises, stamp):
+        """The records that pass promises to every session down the line."""
+        started = {r['token']: r['toId'] for r in self.handed if r.get('token')}
+        new = []
+        for to, to_id in self.after(me):
+            new += self.passing([p for p in promises if not any(same_id(started.get(h['token']), to_id) for h in p.holders)], to, to_id, stamp)
+        return new
 
-    def record(self, text, stamp, roles):
-        """Put a promise in the ledger; returns it. Its id is one no line has held, and a random one, so that a slip in
-        copying it names no other promise."""
+    def record(self, text, me, stamp, roles):
+        """Put a promise in the ledger, held by every session down the line too, in one write; returns (it, their names). Its
+        id is one no line has held, and a random one, so that a slip in copying it names no other promise."""
         pid = next(i for i in iter(lambda: 'p-' + secrets.token_hex(3), None) if i.encode() not in self.raw)
-        self.add([{'at': time.time(), 'dir': 'promised', 'id': pid, **stamp, 'text': text, **({'roles': roles} if roles else {})}])
-        return self.found[pid]
+        new = {'at': time.time(), 'dir': 'promised', 'id': pid, **stamp, 'text': text, **({'roles': roles} if roles else {})}
+        down = self.passing_down(me, [Promise(pid, text, new['at'], '')], stamp)
+        self.add([*down, new])      # last: cut short, the write leaves a line that is said, not a promise some don't hold
+        return self.found[pid], list(dict.fromkeys(r['to'] for r in down))
 
     def close(self, good, stamp, where):
         self.add([{'at': time.time(), 'dir': 'dropped' if word == 'Dropped' else 'kept', 'id': p.id, 'proof': what, **stamp, 'in': where}
@@ -210,24 +227,26 @@ class Ledger:
 
 def _valid(r):
     """Raises when a record lacks what its kind needs."""
-    def words(*keys):
+    def words(*keys):      # (said by name, so a wrong kind of value is a damaged line)
         return all(isinstance(r.get(k), str) and r[k].strip() for k in keys)
 
     def text_or_none(d, keys):
         return all(isinstance(d.get(k), (str, type(None))) for k in keys)
     kind, at, roles = r['dir'], r['at'], r.get('roles') or []
+    proof = r.get('proof')
     needs = {'promised': lambda: words('id', 'text') and (words('from') or words('fromId')),
              'passed': lambda: words('id') and (words('to') or words('toId')),
-             'kept': lambda: words('id', 'proof'), 'dropped': lambda: words('id', 'proof'),
-             'handed': lambda: words('to') and (words('from') or words('fromId')), 'same': lambda: words('was', 'now')}
-    if not (isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) and text_or_none(r, ('from', 'fromId', 'to', 'toId'))
+             'kept': lambda: words('id', 'proof') and HELD_PROOF.fullmatch(proof), 'dropped': lambda: words('id', 'proof') and re.fullmatch(
+                 r'e\d{4}-\d+', proof), 'handing': lambda: words('to', 'token'), 'handed': lambda: words('to', 'toId', 'fromId')}
+    if not (isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) and 0 < at < YEAR_2100
+            and text_or_none(r, ('from', 'fromId', 'to', 'toId', 'token', 'workspace'))
             and isinstance(roles, list) and all(isinstance(x, dict) and text_or_none(x, ('workspace', 'area', 'role')) for x in roles)
             and needs[kind]() and ('id' not in r or re.fullmatch(ID, r['id']))):
         raise ValueError(kind)
 
 
 def _holder(r, name, sid):
-    return {'name': r.get(name), 'id': r.get(sid), 'roles': r.get('roles') or []}
+    return {'name': r.get(name), 'id': r.get(sid), 'token': r.get('token'), 'roles': r.get('roles') or []}
 
 
 @contextlib.contextmanager
@@ -243,8 +262,7 @@ def opened(path):
 
 def pasted(lines):
     """The line numbers of each paste between ``` or ~~~, its marks included; one never closed is no paste. As in
-    Markdown, a paste ends at a mark as long as its first or longer, so one may hold another. (`places` is the strict
-    reading, for done lines; this one is for a map and the user's rules.)"""
+    Markdown, a paste ends at a mark as long as its first or longer, so one may hold another."""
     out, first = set(), None
     for n, ln in lines:
         m = FENCE.match(ln)
@@ -256,96 +274,44 @@ def pasted(lines):
     return out
 
 
-PASTE = re.compile(r'(?P<quotes>(?: {0,3}> ?)*) {0,3}(?:(?:[-*+]|\d{1,9}[.)]) {1,4})*(?P<mark>`{3,}|~{3,})(?P<info>.*)')
-HIDES = re.compile(r'<!--|<\?|<!\[CDATA\[|<(pre|script|style|textarea|template)\b', re.I)
-ENDS = {'<!--': '-->', '<?': '?>', '<![cdata[': ']]>'}
-HEADING = re.compile(r' {0,3}(#{1,6})(?:[ \t]|$)')
-
-
-def places(lines, how):
-    """({line number: 'example', 'unclear' or 'how'}, the line where what is unclear starts) of a hand-off's lines; one in
-    plain view is not in it. An example is in a paste, a comment or another block that shows or hides its text as it is.
-    `how` is the heading of the block that quotes the user's rules, up to the next heading in plain view no deeper. Where
-    Markdown leaves room for two readings (a paste never closed, or broken off by the end of the list or quote it is in, a
-    comment with a paste's mark in it), every line from there on is unclear."""
-    out, rules, kind, start, close, quotes, inset = {}, None, '', 0, '', 0, 0
-    for n, ln in lines:
-        ln = ln.expandtabs(4)
-        if kind == 'paste':
-            q = re.match(rf'(?: {{0,3}}> ?){{{quotes}}}', ln)
-            rest = ln[q.end():] if q else ''
-            if ln.strip() and (not q or (rest.strip() and _indent(rest) < inset)):
-                kind = 'unclear'
-            elif re.fullmatch(rf' {{0,3}}{re.escape(close[0])}{{{len(close)},}} *', rest[inset:]):
-                out.update(dict.fromkeys(range(start, n + 1), 'example'))
-                kind = ''
-        elif kind == 'html' and re.search(r'`{3}|~{3}', ln):
-            kind = 'unclear'
-        elif not kind and (m := PASTE.match(ln)) and not (m['mark'][0] == '`' and '`' in m['info']):
-            kind, start, close, quotes, inset = 'paste', n, m['mark'], m['quotes'].count('>'), m.start('mark') - m.end('quotes')
-            continue
-        elif kind != 'unclear':
-            at, was = 0, kind
-            while True:
-                if kind:
-                    end = ln.lower().find(close, at)
-                    if end < 0:
-                        break
-                    at, kind = end + len(close), ''
-                    if start != n:
-                        out.update(dict.fromkeys(range(start, n + 1), 'example'))
-                h = HIDES.search(ln, at)
-                if not h:
-                    break
-                kind, start, at = 'html', n, h.end()
-                close = f'</{h.group(1).lower()}>' if h.group(1) else ENDS[h.group(0).lower()]
-            if was or kind:
-                continue
-            head = HEADING.match(ln)
-            if how.match(ln.strip()):
-                rules = len(re.match(r'#+', ln.strip()).group(0))
-            elif head and rules is not None and len(head.group(1)) <= rules:
-                rules = None
-            if rules is not None:
-                out[n] = 'how'
-        if kind == 'unclear':
-            break
-    if kind:
-        out.update({n: 'unclear' for n, _ in lines if n >= start})
-    return out, start
-
-
-def _indent(ln):
-    ln = ln.expandtabs(4)
-    return len(ln) - len(ln.lstrip())
-
-
-def done_lines(lines, how=re.compile(r'(?!)')):
-    """([(line number, id, word, proof)], [(line number, what it names, why)]) of a hand-off's [(number, line)]: its done
-    lines, and the lines meant as one that the hive can't read for sure. An example is neither, nor what is in the
-    block headed `how`."""
-    out, faults, (place, start) = [], [], places(lines, how)
-    for at, (n, ln) in enumerate(lines):
+def done_lines(text, open_ids):
+    """([(line number, id, word, proof)], [(line number, what it names, why)]) of a hand-off: the done lines at its top, and
+    the lines meant as one that can't count: there, in no shape the hive reads; or further down, for a promise in
+    `open_ids`. Line numbers count what Markdown does: a line feed or a carriage return ends a line, nothing else."""
+    lines = re.split(r'\r\n|\r|\n', text.removeprefix('\ufeff'))
+    out, faults, at = [], [], 0
+    while at < len(lines) and not lines[at].strip():
+        at += 1
+    at += at < len(lines) and lines[at].startswith('# ')
+    while at < len(lines) and (not lines[at].strip() or lines[at].startswith('>')):
+        at += 1
+    first = at
+    while at < len(lines) and (not lines[at].strip() or SHAPE.fullmatch(lines[at])):
+        m = SHAPE.fullmatch(lines[at])
+        if m:
+            after, under = lines[at + 1] if at + 1 < len(lines) else '', next((x for x in lines[at + 1:] if x.strip()), '')
+            ids = IDISH.findall(lines[at])
+            if len(ids) > 1:
+                faults.append((at + 1, ', '.join(ids), f'it is in none of the shapes the hive reads: {SHAPES}'))
+            elif at == first and at and lines[at - 1].strip():
+                faults.append((at + 1, m['id'], 'it runs on from the line above: leave a blank line before it'))
+            elif (after.strip() and not SHAPE.fullmatch(after)) or under[:1].isspace():
+                faults.append((at + 1, m['id'], 'what is under it runs on from it or belongs to it: leave a blank line after it, '
+                                                'and nothing indented under it'))
+            else:
+                out.append((at + 1, m['id'], m['word'], m['proof']))
+        at += 1
+    for n, ln in enumerate(lines, 1):
         ids = IDISH.findall(ln)
-        if place.get(n) in ('example', 'how') or not ids or not MEANT.match(ln):
+        if first < n <= at or not ids or not MEANT.match(ln) or not (n == at + 1 or open_ids & {i.lower() for i in ids}):
             continue
-        m, after = SHAPE.fullmatch(ln), lines[at + 1][1] if at + 1 < len(lines) else ''
-        before, over = lines[at - 1] if at else (0, '')
-        under, why = next((x for _, x in lines[at + 1:] if x.strip()), ''), None
-        if not m or len(ids) > 1:
+        shape = SHAPE.fullmatch(ln) and len(ids) == 1
+        if n == at + 1 and not shape:
             why = f'it is in none of the shapes the hive reads: {SHAPES}'
-        elif place.get(n):
-            why = (f'a paste or comment opens at line {start} and does not end for sure, so this may be part of it: close it, or put '
-                   'the done lines above it')
-        elif over.strip() and not m['item'] and place.get(before) != 'example' and not HEADING.match(over) and not SHAPE.fullmatch(over):
-            why = 'it runs on from the line above: a done line stands alone, so leave a blank line before it'
-        elif (after.strip() and not NEW_BLOCK.match(after)) or _indent(under) > _indent(ln):
-            why = ('what is under it runs on from it or belongs to it: a done line stands alone, with a blank line after it and '
-                   'nothing indented under it')
-        if why:
-            faults.append((n, ', '.join(ids), why))
         else:
-            out.append((n, m['id'], m['word'], m['proof']))
+            why = ('done lines count only at the top of the hand-off, under its title and before anything else: move it there, or take it out '
+                   'if it is an example' + ('' if shape else f'. It is to be in one of the shapes the hive reads: {SHAPES}'))
+        faults.append((n, ', '.join(ids), why))
     return out, faults
 
 
@@ -411,9 +377,9 @@ def _commit(m, p, cwd, never):
     if not sha or not sha.startswith(m['hash']):      # a branch or a tag may have a name that looks like a hash
         return None, f'there is no commit {m["hash"]} in {where} (one in another repo: `commit {m["hash"]} in <whole path>`)'
     made = _git(where, 'show', '-s', '--format=%ct', sha)
-    if not made.isdigit() or int(made) < p.at:      # git keeps whole seconds: one of the same second may be older
+    if not made.isdigit() or int(made) <= p.at:      # git keeps whole seconds: one of the same second may be older
         return None, f'commit {m["hash"]} is older than the promise ({when(p.at)}), so it can\'t have kept it'
-    if any(sha.startswith(h.lower()) for h in re.findall(r'(?<![0-9A-Za-z])[0-9a-fA-F]{4,40}(?![0-9A-Za-z])', p.text)):
+    if any(sha.startswith(h.lower()) for h in re.findall(r'[0-9a-fA-F]{4,64}', p.text)):
         return None, 'the promise cites that commit itself, so it proves nothing of it'
     return 'commit ' + sha, None
 
@@ -426,17 +392,17 @@ def _file(m, p, cwd, never):
     if any(path == x or path.startswith(x + os.sep) for x in map(os.path.realpath, never)):
         return None, 'a hand-off, or a file the hive keeps, proves nothing'
     st = os.stat(path)
-    if st.st_mtime < p.at:
+    if st.st_mtime <= p.at:
         return None, f'{said} was last changed before the promise ({when(p.at)}), so it can\'t show it was kept'
-    if _cites(p.text, path) or _cites(p.text, said):
+    if _cites(p, path) or _cites(p, said):
         return None, 'the promise cites that file itself, so it proves nothing of it'
     return f'file {st.st_dev}:{st.st_ino} {st.st_mtime_ns}', None      # whatever name it goes by
 
 
-def _cites(text, path):
-    """Whether a promise's words name this file: by its name, alone or with folders that fit, or by a whole path that leads
-    to it (a link does). `old-notes.md` is not `notes.md`."""
-    name = os.path.basename(path)
+def _cites(p, path):
+    """Whether a promise's words name this file: by its name, alone or with folders that fit, or by a path that leads to it
+    (a link does), whole or from the folder it was recorded in. `old-notes.md` is not `notes.md`."""
+    name, text = os.path.basename(path), p.text
     for m in re.finditer(rf'(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)', text):
         said = re.search(r'[^\s`"\'“”‘’()\[\]<>*:,;]*$', text[:m.start()]).group(0) + name
         if os.path.normpath(os.path.expanduser(said)) == path or path.endswith(re.sub(r'^(?:\.{1,2}/)+', '', said)):
@@ -445,10 +411,9 @@ def _cites(text, path):
     said = [x for a, b in pairs for x in re.findall(f'{re.escape(a)}([^{re.escape(a + b)}]+){re.escape(b)}', text)]
     for x in said + [w.strip('`"\'“”‘’()[]<>*,;:!?') for w in text.split()]:
         for whole in (x, x.rstrip('.')):
-            if whole.startswith(('/', '~')):
-                with contextlib.suppress(OSError, ValueError):
-                    if os.path.samefile(os.path.expanduser(whole), path):
-                        return True
+            with contextlib.suppress(OSError, ValueError):
+                if whole and os.path.samefile(os.path.join(p.where or '/', os.path.expanduser(whole)), path):
+                    return True
     return False
 
 
@@ -457,21 +422,32 @@ def _checked(m, p, cwd, never):
     day = m['day'] or time.strftime('%m-%d')
 
     def stamp(y):
-        return time.mktime(time.strptime(f'{y}-{day} {m["at"]}', '%Y-%m-%d %H:%M'))
+        at = time.mktime(time.strptime(f'{y}-{day} {m["at"]}', '%Y-%m-%d %H:%M'))
+        if time.strftime('%m-%d %H:%M', time.localtime(at)) != f'{day} {m["at"]}':
+            raise ValueError('the clocks went past it')
+        return at
     try:
         at = stamp(year)
         if at > now and m['day'] and p.at < stamp(year - 1):       # 12-31, written in January
-            year, at = year - 1, stamp(year - 1)
+            at = stamp(year - 1)
     except (ValueError, OverflowError):
         return None, f'{day} {m["at"]} is no time'
     if at > now:
         return None, f'{day} {m["at"]} has not come yet (a check on another day: `checked 12-13 14:05 by …`)'
-    if at < p.at:
+    if at <= p.at:
         return None, f'{day} {m["at"]} is before the promise was made ({when(p.at)}), or in the same minute'
     by = ' '.join(m['by'].replace('`', ' ').split())
     if f'{m["at"]} by {by}' in ' '.join(p.text.replace('`', ' ').split()):
         return None, 'the promise cites that check itself, so it proves nothing of it'
-    return f'checked {year}-{day} {m["at"]} by {by}', None
+    if by.startswith('http'):
+        try:
+            web = urllib.parse.urlsplit(by)
+            port = web.port
+        except ValueError:
+            return None, f'{by} is no web address'
+        web = web._replace(netloc=web.hostname + (f':{port}' if port and port != {'http': 80, 'https': 443}[web.scheme] else ''), path=web.path or '/')
+        by = urllib.parse.urlunsplit(web)
+    return f'checked {int(at)} by {by}', None
 
 
 def when(at):
