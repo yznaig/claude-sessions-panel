@@ -1,7 +1,7 @@
 # Changelog
 
-## 0.51.0 — 2026-12-13
-**Codex sessions run under Claude Code's guards and rules, and may write** (decisions e1211-59, e1213-06; codex-panel plan step 4). The mod is 0.36.0.
+## session-trail 0.36.0 and codex-shared — 2026-12-13
+**Codex sessions run under Claude Code's guards and rules, and may write** (decisions e1211-59, e1213-06; codex-panel plan step 4). The extension is unchanged.
 - **Why.** Codex had none of the user's guards (git, live database, deletes, heavy jobs, away), so its sub-sessions ran read-only, and one opened in VS Code ran with nothing at all.
 - **One hook, no second copy.** `codex/claude-hooks` reads Claude Code's settings files on every call and runs the hooks and the `ask` and `deny` permission rules it finds there. What differs between the two agents lives in that one file: an ask becomes a refusal (Codex runs a command whose hook asks), a patch becomes one edit per file, a deletion in a patch is checked as `rm`, a bare shell is refused (what is typed into it passes no hook). Its own failure refuses the command.
 - **Rules.** Each session starts with `CLAUDE.md`, what it imports and the rules folder, and a subagent too. Sent again after a compaction, not after a resume that still holds them.
