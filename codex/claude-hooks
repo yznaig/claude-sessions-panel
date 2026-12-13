@@ -18,7 +18,7 @@ What differs between the two, all of it here:
   - Codex edits with one `apply_patch` of many files: each becomes the Write, Edit or `rm` that Claude would have used.
   - Claude Code's session hive refuses, once, an edit of a file another session is editing. Its hook is a module that
     only Claude Code loads, so the check is made from here.
-  - Codex can type into a shell it left running and no hook sees that, so starting a bare shell is refused.
+  - Codex can type into a command it left running and no hook sees that, so starting a bare shell is refused.
   - The project is the repo's main checkout, or the nearest folder above it with Claude settings, so a worktree gets
     its repo's hooks and rules. Only a folder the user trusted in Claude Code gives any.
 A failure in here refuses the command (exit 2) for PreToolUse, as guards do in Claude Code."""
@@ -63,15 +63,15 @@ def above(folder):
         folder = os.path.dirname(folder)
 
 
-def trusted(here):
+def trusted(here, what='hasTrustDialogAccepted'):
     """The folders above `here`, nearest first, that the user told Claude Code to trust, themselves or by a parent.
-    Another's CLAUDE.md can pull in private files, and its settings run commands."""
+    Another's CLAUDE.md can pull in private files, and its settings run commands. `what` is the answer looked for."""
     try:
         with open(HOME + '/.claude.json', encoding='utf-8') as f:
             known = json.load(f).get('projects') or {}
     except FileNotFoundError:
         known = {}
-    yes = [d for d, about in known.items() if about.get('hasTrustDialogAccepted')]
+    yes = [d for d, about in known.items() if about.get(what)]
     return [d for d in above(here) if any(d == y or d.startswith(y + '/') for y in yes)]
 
 
@@ -83,13 +83,13 @@ def project(cwd):
     return here
 
 
-def settings(root):
-    """The settings files that hold there. One that doesn't parse is an error: its guards would be missing."""
-    files = [HOME + '/.claude/settings.json']
+def settings(root, whole=True):
+    """The settings files that hold there, the user's own first (left out when not `whole`). One that doesn't parse is an error: its guards would be missing."""
+    files = [HOME + '/.claude/settings.json'] if whole else []
     if root in trusted(root):
         files += [root + '/.claude/settings.json', root + '/.claude/settings.local.json']
     out = []
-    for f in [SETTINGS] if SETTINGS else files:
+    for f in ([SETTINGS] if whole else []) if SETTINGS else files:
         if os.path.isfile(f):
             with open(f, encoding='utf-8') as fh:
                 out.append(json.load(fh))
@@ -131,36 +131,152 @@ def path_rule(pat, path, root):
     return bool(re.fullmatch(glob_re(pat, '[^/]*'), path))
 
 
-OPS = re.compile(r'[;&|()\n]+')
-LEAD = {'time', 'nice', 'env', 'exec', 'command', 'nohup', 'then', 'do', 'else', '{', '!', 'if', 'while', 'until'}
+LEAD = {'then', 'do', 'else', 'elif', 'if', 'while', 'until', '{', '!'}
+# a command that runs the one behind it -> its one-letter flags that take a value
+WRAPPERS = {'timeout': 'sk', 'time': 'fo', 'nice': 'n', 'nohup': '', 'stdbuf': 'ioe', 'env': 'uC', 'exec': 'a',
+            'command': '', 'builtin': '', 'setsid': '', 'ionice': 'cn', 'xargs': 'nIPdLEsa'}
+REDIRECT = re.compile(r'&>>?|<<-|<<<|<<|<>|<&|>>|>&|>\||[<>]')
+TARGET = re.compile(r"""[ \t]*((?:\\.|'[^']*'|"[^"]*"|[^\s;&|()<>'"\\])*)""")
 
 
-def pieces(cmd):
-    """(words, the operator before them) for each simple command, without what stands in front of its name."""
-    cmd = re.sub(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?\n\s*\2(?=\s|$)", r'\3', cmd, flags=re.S)  # heredoc bodies
-    cmd = re.sub(r'(?m)^\s*#.*$', '', cmd).replace('\\\n', ' ')
-    lex = shlex.shlex(cmd, posix=True, punctuation_chars='();<>|&\n')
-    lex.whitespace, lex.whitespace_split, lex.commenters = ' \t\r', True, ''
-    try:
-        toks = list(lex)
-    except ValueError:  # a quote left open: read it roughly
-        toks = [w for p in re.split(r'(&&|\|\||[;\n|&()])', cmd) for w in ([p] if OPS.fullmatch(p) else p.split())]
-    before, cur = '', []
-    for t in toks + ['\n']:
-        if not OPS.fullmatch(t):
-            cur.append(t)
-            continue
-        while cur and (re.match(r'[A-Za-z_]\w*=', cur[0]) or cur[0] in LEAD):
-            cur.pop(0)
-        if cur:
-            yield cur, before
-        before, cur = t, []
+class Shell:
+    """Reads a command as the shell does, as far as the rules need it. `found` is each simple command it runs, also
+    in $( ), backticks and <( ): (its words, without quotes, redirects and what stands before its name; where its
+    input comes from: 'pipe', 'file' or '')."""
+
+    def __init__(self, text):
+        self.t, self.i, self.found, self.waiting = text, 0, [], []
+        self.commands('')
+
+    def at(self, what):
+        return self.t.startswith(what, self.i)
+
+    def commands(self, end):
+        """Commands up to the character that ends them, and past it."""
+        words, word, fed = [], None, ''  # `word` is None between words
+
+        def close():
+            nonlocal words, word, fed
+            named = strip(words + ([] if word is None else [word]))
+            if named:
+                self.found.append((named, fed))
+            words, word, fed = [], None, ''
+        while self.i < len(self.t):
+            c = self.t[self.i]
+            redirect = REDIRECT.match(self.t, self.i)
+            if c == end:
+                break
+            if c == '#' and word is None:
+                stop = self.t.find('\n', self.i)
+                self.i = len(self.t) if stop < 0 else stop
+            elif c in '\'"\\`' or self.at('$('):
+                word = (word or '') + self.part()
+            elif self.at('<(') or self.at('>('):
+                self.i += 1
+                word = (word or '') + self.inner(')')
+            elif redirect:
+                if word is not None and not word.isdigit():
+                    words.append(word)
+                word = None
+                fed = self.redirect(redirect) or fed
+            elif c in ' \t\r':
+                words += [] if word is None else [word]
+                word = None
+                self.i += 1
+            elif c in ';&|()\n':
+                close()
+                self.i += 1
+                if c == '(':
+                    self.commands(')')
+                elif c == '\n':
+                    self.bodies()
+                elif c == '|' and not self.at('|'):
+                    fed = 'pipe'
+                    self.i += self.at('&')
+            else:
+                word = (word or '') + c
+                self.i += 1
+        close()
+        self.i += 1
+
+    def part(self):
+        """One quoted, escaped or substituted part of a word, as the text it stands for."""
+        c = self.t[self.i]
+        if c == '$':
+            self.i += 1
+            return '$' + self.inner(')')
+        if c == '`':
+            return self.inner('`')
+        self.i += 1
+        if c == '\\':
+            self.i += 1
+            return self.t[self.i - 1:self.i].replace('\n', '')
+        if c == "'":
+            start, stop = self.i, self.t.find("'", self.i)
+            self.i = len(self.t) if stop < 0 else stop + 1
+            return self.t[start:] if stop < 0 else self.t[start:stop]
+        out = ''
+        while self.i < len(self.t) and not self.at('"'):
+            if self.at('$(') or self.at('`') or self.at('\\'):
+                out += self.part()
+            else:
+                out += self.t[self.i]
+                self.i += 1
+        self.i += 1
+        return out
+
+    def inner(self, end):
+        """A substitution: its commands count, and its text stands in the word."""
+        start, waiting, self.waiting = self.i, self.waiting, []
+        self.i += 1
+        self.commands(end)
+        self.waiting = waiting
+        return self.t[start:self.i]
+
+    def redirect(self, m):
+        target = TARGET.match(self.t, m.end())
+        self.i = target.end()
+        if m[0] in ('<<', '<<-'):
+            tag = re.sub(r"""['"\\]""", '', target[1])
+            self.waiting.append((tag, tag == target[1], m[0] == '<<-'))
+        return 'file' if m[0][0] == '<' else ''
+
+    def bodies(self):
+        """Past the heredoc bodies that start on this line. Without quotes on the tag, a substitution in one runs."""
+        for tag, runs, tabs in self.waiting:
+            while self.i < len(self.t):
+                stop = self.t.find('\n', self.i)
+                stop = len(self.t) if stop < 0 else stop
+                line, self.i = self.t[self.i:stop], stop + 1
+                if (line.lstrip('\t') if tabs else line) == tag:
+                    break
+                if runs and ('$(' in line or '`' in line):
+                    self.found += Shell(': "' + line.replace('"', '') + '"').found[:-1]
+        self.waiting = []
+
+
+def strip(words):
+    """A command's words from its name on."""
+    while words:
+        w = os.path.basename(words[0])
+        if words[0] in LEAD or re.match(r'[A-Za-z_]\w*\+?=', words[0]):
+            words = words[1:]
+        elif w in WRAPPERS and words[1:2] not in (['-v'], ['-V']):
+            words = words[1:]
+            while words and words[0].startswith('-'):
+                words = words[2 if re.fullmatch(r'-[A-Za-z]', words[0]) and words[0][1] in WRAPPERS[w] else 1:]
+            if w == 'timeout':
+                words = words[1:]
+        else:
+            break
+    return words
 
 
 def rule_verdicts(found, tool, given, root):
     """[(deny or ask, why)] from the settings' permission rules."""
     cmd = given.get('command', '').strip()
-    commands = [cmd] + [' '.join(w) for w, _ in pieces(cmd)]
+    commands = [' '.join(words) for words, _ in Shell(cmd).found]
+    commands += [cmd] if len(commands) == 1 else []
     out = []
     for kind in ('deny', 'ask'):
         for s in found:
@@ -186,7 +302,8 @@ def claude_calls(tool, given, cwd):
         return [(tool, given)]
     calls, now = [], None
     for line in given['command'].splitlines():
-        m = re.match(r'\*\*\* (?:(Add|Update|Delete) File|(Move) to): (.+)', line)
+        # Codex takes an indented header too, but not where the space may mark an unchanged line: there it is read as both
+        m = re.match(r'\s*\*\*\* (?:(Add|Update|Delete) File|(Move) to): (.+)', line)
         if m:
             kind, path = m[1] or m[2], os.path.normpath(os.path.join(cwd, m[3].strip()))
             if kind == 'Delete':
@@ -208,13 +325,12 @@ def claude_calls(tool, given, cwd):
 
 
 def bare_shell(cmd):
-    """A shell started to be typed into: the last thing the command starts, reading nothing from a pipe or file."""
-    ran = list(pieces(cmd))
-    if not ran:
-        return False
-    words, before = ran[-1]
-    return not before.strip().endswith('|') and os.path.basename(words[0]) in ('sh', 'bash', 'zsh', 'dash', 'fish') \
-        and all(re.fullmatch(r'-[il]+|--login|--norc|--noprofile', w) for w in words[1:]) and '<' not in cmd
+    """Whether it starts a shell to be typed into: one given no script, no -c, and no pipe or file to read."""
+    for words, fed in Shell(cmd).found:
+        if os.path.basename(words[0]) in ('sh', 'bash', 'zsh', 'dash', 'fish') and not fed \
+                and all(re.fullmatch(r'-[abd-z]+|--(login|norc|noprofile|posix)', w) for w in words[1:]):
+            return True
+    return False
 
 
 def run(hook, payload, root):
@@ -265,20 +381,24 @@ ASK = ("This needs the user's okay, and Codex can't ask for it here, so it did n
 def judge(data):
     """(refusals, contexts) for the call Codex is about to make."""
     event, cwd = data['hook_event_name'], data['cwd']
-    root = project(cwd)
-    found = settings(root)
+    # `cwd` is where this one command runs. The session's own folder is where Codex starts this script, and its project's
+    # guards hold wherever a command runs, as in Claude Code; the other folder's are added.
+    roots = list(dict.fromkeys([project(os.getcwd()), project(cwd)]))
     jobs, verdicts = [], []
     calls = claude_calls(data['tool_name'], data['tool_input'], cwd)
     for tool, given in calls:
         payload = {**data, 'tool_name': tool, 'tool_input': given}
-        jobs += [(h, payload) for h in hooks_for(found, event, tool)]
+        for root in roots:
+            found = settings(root, whole=root == roots[0])
+            jobs += [(h, payload, root) for h in hooks_for(found, event, tool)]
+            if event == 'PreToolUse':
+                verdicts += rule_verdicts(found, tool, given, root)
         if event == 'PreToolUse':
-            verdicts += rule_verdicts(found, tool, given, root)
             if tool == 'Bash' and bare_shell(given['command']):
                 verdicts.append(('deny', 'What is typed into a running shell is not checked by the guards. Run each '
                                          'command as its own call.'))
     with concurrent.futures.ThreadPoolExecutor(16) as pool:
-        ran = list(pool.map(lambda j: run(*j, root), jobs))
+        ran = list(pool.map(lambda j: run(*j), jobs))
     verdicts += [(d, r) for d, r, _ in ran]
     refusals = [r or 'a guard refused it' for d, r in verdicts if d == 'deny']
     asks = list(dict.fromkeys(r for d, r in verdicts if d == 'ask'))
@@ -311,21 +431,35 @@ def rule_files(cwd):
                  *sorted(glob.glob(f'{d}/.claude/rules/**/*.md', recursive=True)), f'{d}/CLAUDE.local.md']
     whole, scoped = {}, {}
 
-    def take(path, depth=0):
+    def may_import(top, path):
+        """From outside the project only once the user allowed that in Claude Code, which asks for it."""
+        if top.startswith(HOME + '/.claude/'):
+            return True
+        home = re.sub(r'/\.claude(/.*)?$', '', os.path.dirname(top))
+        return os.path.realpath(path).startswith(os.path.realpath(home) + '/') \
+            or home in trusted(home, 'hasClaudeMdExternalIncludesApproved')
+
+    def take(path, top, depth=0):
         if path in whole or path in scoped or not os.path.isfile(path):
             return
-        with open(path, encoding='utf-8', errors='replace') as f:
-            text = f.read()
+        try:
+            with open(path, encoding='utf-8', errors='replace') as f:
+                text = f.read()
+        except OSError as e:
+            whole[path] = f'(It could not be read: {e}. Tell the user.)'
+            return
         head = re.match(r'---\n(.*?)\n---\n', text, re.S)
         if head and re.search(r'(?m)^paths:', head[1]):
-            scoped[path] = re.findall(r'(?m)^\s*-\s*["\']?([^"\'\n]+)', head[1])
+            listed = re.search(r'(?ms)^paths:(.*?)(?=^\w|\Z)', head[1])[1]
+            scoped[path] = re.findall(r'["\']([^"\']+)["\']', listed) or re.findall(r'[^\s,\[\]-][^\s,\[\]]*', listed)
             return
         whole[path] = text
         if depth < 5:
             for p in imports(text, os.path.dirname(path)):
-                take(p, depth + 1)
+                if may_import(top, p):
+                    take(p, top, depth + 1)
     for t in tops:
-        take(t)
+        take(t, t)
     return list(whole.items()), list(scoped.items())
 
 
@@ -349,15 +483,28 @@ def rules(cwd):
 
 
 def has_them(data, text):
-    """A session taken up again, or a subagent given its parent's history, may hold these very rules already."""
+    """A session taken up again, or a subagent given its parent's history, may hold these very rules already: the last
+    ones it was sent, and not from before its last compaction, which drops them."""
     if data.get('source') in ('startup', 'clear', 'compact') or not data.get('transcript_path'):
         return False
-    mark = text.split('"')[1]
+    held = ''
     try:
         with open(data['transcript_path'], encoding='utf-8', errors='replace') as f:
-            return any(mark in line for line in f)
-    except OSError:
+            for line in f:
+                if '"compacted"' not in line and '<user-rules id=' not in line:
+                    continue
+                row = json.loads(line)
+                item = row.get('payload') or {}
+                if row.get('type') == 'compacted':
+                    items, held = item.get('replacement_history') or [], ''
+                else:
+                    items = [item] if row.get('type') == 'response_item' else []
+                for it in items:
+                    said = it.get('role') == 'developer' and re.search(r'<user-rules id=\\*"(\w+)', json.dumps(it))
+                    held = said[1] if said else held
+    except (OSError, ValueError, AttributeError):
         return False
+    return held == text.split('"')[1]
 
 
 # ---- in and out
@@ -388,7 +535,11 @@ def main(args):
         data = json.load(sys.stdin)
         event = data['hook_event_name']
         if event in ('SessionStart', 'SubagentStart'):
-            text = rules(data['cwd'])
+            try:
+                text = rules(data['cwd'])
+            except Exception as e:
+                text = f"(The user's standing rules could not be read: {type(e).__name__}: {e}. Tell them before anything else.)"
+                data['transcript_path'] = None
             if text and not has_them(data, text):
                 answer(event, additionalContext=text)
             return 0

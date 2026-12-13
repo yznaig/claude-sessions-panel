@@ -106,7 +106,7 @@ A Codex session on that server is also in the [session hive](#sessions-that-know
 
 **Your Claude Code guards and rules hold in Codex too.** The server runs `codex/claude-hooks` before every shell command and patch. It reads Claude Code's own settings files, live, and runs the `PreToolUse` hooks and the `ask` and `deny` permission rules it finds there; at the start of a session it hands over `CLAUDE.md`, what it imports and the rules folder. There is no second copy to keep in step, and the project's files count only in a folder you trusted in Claude Code.
 - A command that Claude Code would ask you about is refused in Codex, whose hooks can't ask; the session is told to bring it to you.
-- Codex skips a hook it wasn't told to trust without saying so. `codex-shared` therefore reads each hook's fingerprint before a start, and a server whose guards don't all read `trusted` is not used. `codex-shared --status` shows them; `codex/claude-hooks --list <folder>` shows which hooks and rules a session there gets.
+- Codex skips a hook it wasn't told to trust without saying so. `codex-shared` therefore reads each hook's fingerprint before a start, and a server whose guards don't all read `trusted` is not used, one that was already running included: it says to stop it. `codex-shared --status` shows them; `codex/claude-hooks --list <folder>` shows which hooks and rules a session there gets.
 - What Codex types into a command that already runs passes no hook, so starting a bare shell is refused.
 - Not carried over: `PostToolUse`, `UserPromptSubmit` and `Stop` hooks, and hooks inside plugins, except the session hive's check that two sessions don't edit one file.
 

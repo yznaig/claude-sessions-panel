@@ -27,8 +27,9 @@ def load():
 class FakeServer:
     """Answers each call with {'echo': params}; what it got is in .got."""
 
-    def __init__(self, path, version='1.2.3', also=None):
-        self.got, self.version, self.also = [], version, also
+    def __init__(self, path, version='1.2.3', also=None, guards=None):
+        """`guards` is what `hooks/list` says each of codex-shared's hooks is; none is named without it."""
+        self.got, self.version, self.also, self.guards = [], version, also, guards
         self.s = socket.socket(socket.AF_UNIX)
         self.s.bind(path)
         self.s.listen()
@@ -40,7 +41,13 @@ class FakeServer:
                 c, _ = self.s.accept()
             except OSError:
                 return
-            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+            threading.Thread(target=self.quietly, args=(c,), daemon=True).start()
+
+    def quietly(self, c):
+        try:
+            self.serve(c)
+        except OSError:
+            pass  # it only looked whether someone answers
 
     def frame(self, data, op=1, fin=True):
         n = len(data)
@@ -66,6 +73,10 @@ class FakeServer:
             self.got.append(d)
             if 'id' in d:
                 res = {'userAgent': f'x/{self.version} (Linux)'} if d['method'] == 'initialize' else {'echo': d['params']}
+                if d['method'] == 'hooks/list':
+                    res = {'data': [{'hooks': [{'eventName': e, 'command': HERE + '/claude-hooks', 'trustStatus': self.guards}
+                                               for e in ('preToolUse', 'permissionRequest', 'sessionStart', 'subagentStart')
+                                               if self.guards]}]}
                 out = json.dumps({'id': d['id'], 'result': res}).encode()
                 if self.also:
                     c.sendall(self.frame(json.dumps(self.also).encode()))
@@ -116,8 +127,8 @@ class Shared(unittest.TestCase):
         with open(self.m.STARTED_AS, 'w') as f:
             json.dump(now, f)
 
-    def launches(self, version, sessions=()):
-        FakeServer(self.m.SOCK, version)
+    def launches(self, version, sessions=(), guards='trusted'):
+        FakeServer(self.m.SOCK, version, guards=guards)
         calls = []
         self.m.launch = lambda: calls.append(1)
         self.m.Client.sessions = lambda c: [{'status': {'type': s}} for s in sessions]
@@ -154,7 +165,7 @@ class Shared(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_the_bridge_joins_stdin_and_stdout_to_the_server(self):
-        srv = FakeServer(self.m.SOCK, '0.177.3')
+        srv = FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
         code = (f'import importlib.machinery as a, importlib.util as b, sys\n'
                 f'sys.dont_write_bytecode = True\n'
                 f'l = a.SourceFileLoader("s", {SCRIPT!r}); m = b.module_from_spec(b.spec_from_loader("s", l)); l.exec_module(m)\n'
@@ -185,13 +196,18 @@ class Shared(unittest.TestCase):
         self.assertTrue(ran[0][0].endswith('0.177.3/codex'))
         self.m.as_codex(['exec', 'hi'])
         self.assertEqual(ran[1][1][1:], ['exec', 'hi'])
-        self.codex_with_hooks(untrusting='SessionStart')
-        with self.assertRaises(self.m.Down):
+        for broken in ({'untrusting': 'SessionStart'}, {'off': 'PreToolUse', 'only_in': self.dir.name}):  # its login's home
+            self.codex_with_hooks(**broken)
+            with self.assertRaises(self.m.Unguarded):
+                self.m.as_codex(['app-server'])
+        self.codex_with_hooks()
+        self.m.launch = lambda: (_ for _ in ()).throw(self.m.Unguarded('the shared one has none'))
+        with self.assertRaises(self.m.Unguarded):  # no way round it through a private one
             self.m.as_codex(['app-server'])
         self.assertEqual(len(ran), 2)
 
     # ---- the guards ----
-    def codex_with_hooks(self, untrusting='', without='', off=''):
+    def codex_with_hooks(self, untrusting='', without='', off='', only_in=''):
         """A Codex that lists the hooks its settings name, trusted when they also give the right fingerprint."""
         path = f'{self.dir.name}/0.177.3/codex'
         with open(path, 'w') as f:
@@ -203,10 +219,10 @@ said = ' '.join(sys.argv)
 hooks = []
 for event, command in re.findall(r'hooks\\.(\\w+)=\\[.*?command="([^"]*)"', said):
     name = event[0].lower() + event[1:]
-    ok = f'"k:{{event}}"={{{{trusted_hash="h:{{event}}"}}}}' in said and event != {untrusting!r}
+    ok = f'"k:{{event}}"={{{{enabled=true,trusted_hash="h:{{event}}"}}}}' in said and event != {untrusting!r}
     if event != {without!r}:
         hooks.append({{'key': 'k:' + event, 'eventName': name, 'command': command, 'currentHash': 'h:' + event,
-                       'enabled': event != {off!r}, 'trustStatus': 'trusted' if ok else 'untrusted'}})
+                       'enabled': event != {off!r} or {only_in!r} not in ('', os.environ['CODEX_HOME']), 'trustStatus': 'trusted' if ok else 'untrusted'}})
 hooks.append({{'key': 'x', 'eventName': 'preToolUse', 'command': 'another', 'trustStatus': 'untrusted'}})
 with open({self.dir.name!r} + '/homes', 'a') as f:
     f.write(os.environ['CODEX_HOME'] + '\\n')
@@ -252,11 +268,43 @@ for line in sys.stdin:
         self.assertEqual([c[:3] for c in ran], [['systemctl', '--user', 'stop'], ['systemd-run', '--user', '--quiet'],
                                                 ['systemctl', '--user', 'stop']])
 
-    def test_a_session_that_may_write_needs_the_guards(self):
-        FakeServer(self.m.SOCK, '0.177.3')
-        self.m.ensure = lambda: open(os.devnull)
-        with self.assertRaisesRegex(self.m.Down, 'guards are not all on'):
-            self.m.new('hi', '/', sandbox='workspace-write')
+    def test_a_running_server_without_the_guards_is_not_used(self):
+        self.settings(['-c', 'from before the guards'])
+        for guards in (None, 'untrusted'):
+            if os.path.exists(self.m.SOCK):
+                os.unlink(self.m.SOCK)
+            srv = FakeServer(self.m.SOCK, '0.177.3', guards=guards)
+            self.m.launch = lambda: self.fail('launched over a working session')
+            self.m.Client.sessions = lambda c: [{'id': 'a', 'status': {'type': 'active'}}]
+            for use in (lambda: self.m.new('hi', '/'), lambda: self.m.send('a', 'hi'), self.m.bridge):
+                with self.assertRaisesRegex(self.m.Unguarded, 'systemctl --user stop'):
+                    use()
+            self.assertNotIn('thread/start', [d['method'] for d in srv.got])
+            self.assertNotEqual(set(self.m.status()['guards'].values()), {'trusted'})  # it can still be looked at
+
+    def test_a_start_cut_short_is_not_taken_for_a_good_one(self):
+        self.codex_with_hooks()
+        FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
+        ran = []
+
+        def run(cmd, **k):
+            if cmd[1:] == ['--version']:
+                return subprocess.run(cmd, **k)
+            ran.append(cmd[2])
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        self.m.subprocess = type('S', (), {**vars(subprocess), 'run': staticmethod(run)})
+        self.m.os = type('os', (), {**{k: getattr(os, k) for k in dir(os) if not k.startswith('__')},
+                                    'unlink': staticmethod(lambda p: None if p == self.m.SOCK else os.unlink(p))})
+        self.m.launch()
+        self.assertTrue(self.m.same_settings())
+
+        def gone(c):
+            raise BrokenPipeError
+        self.m.hooks_of = gone
+        with self.assertRaises(BrokenPipeError):
+            self.m.launch()
+        self.assertFalse(self.m.same_settings())
+        self.assertEqual(ran[-1], 'stop')
 
     # ---- the register ----
     def register(self):
@@ -422,7 +470,7 @@ for line in sys.stdin:
         self.assertIsNone(self.on_disk('a'))
 
     def test_a_server_that_answers_is_not_replaced_over_a_failed_read(self):
-        FakeServer(self.m.SOCK, '0.177.0')
+        FakeServer(self.m.SOCK, '0.177.0', guards='trusted')
         calls = []
         self.m.launch = lambda: calls.append(1)
 
@@ -463,7 +511,12 @@ for line in sys.stdin:
                 return {'data': [{'command': x, 'processId': '7'} for x in left.get(p['threadId'], [])]}
         self.m.Client = C
         self.assertEqual(self.m.still_open('a'), [])  # no server, nothing runs
-        open(self.m.SOCK, 'w').close()
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(self.m.SOCK)
+        s.close()
+        self.assertEqual(self.m.still_open('a'), [])  # a server that died and left its socket
+        os.unlink(self.m.SOCK)
+        FakeServer(self.m.SOCK)
         self.assertEqual([(t['tool'], t['what']) for t in self.m.still_open('a')],
                          [('command', 'sleep 9'), ('subagent', 'look'), ('command', 'npm test')])
         self.assertEqual(self.m.still_open('gone'), [])

@@ -51,20 +51,23 @@ class Hooks(unittest.TestCase):
         self.write(path, json.dumps({'hooks': {event: [{'matcher': matcher, 'hooks': [hook]}]},
                                      'permissions': permissions}))
 
-    def trust(self, *folders):
-        self.write('.claude.json', json.dumps({'projects': {d: {'hasTrustDialogAccepted': True} for d in folders}}))
+    def trust(self, *folders, imports=True):
+        self.write('.claude.json', json.dumps({'projects': {d: {
+            'hasTrustDialogAccepted': True, 'hasClaudeMdExternalIncludesApproved': imports} for d in folders}}))
 
     def git(self, *args):
         subprocess.run(['git', '-c', 'user.email=t@t', '-c', 'user.name=t', *args], check=True, capture_output=True)
 
-    def call(self, data, *args):
+    def call(self, data, *args, here=None):
+        """`here` is the session's folder, where Codex starts the script."""
         p = subprocess.run([sys.executable, '-I', TOOL, *args], input=data if isinstance(data, str) else json.dumps(data),
-                           capture_output=True, text=True, env={'HOME': self.home, 'PATH': os.environ['PATH']})
+                           capture_output=True, text=True, cwd=here or self.repo,
+                           env={'HOME': self.home, 'PATH': os.environ['PATH']})
         return p.returncode, p.stdout, p.stderr
 
-    def tool(self, command, tool='Bash', cwd=None, event='PreToolUse'):
+    def tool(self, command, tool='Bash', cwd=None, event='PreToolUse', here=None):
         return self.call({'hook_event_name': event, 'tool_name': tool, 'tool_input': {'command': command},
-                          'cwd': cwd or self.repo, 'session_id': 's'})
+                          'cwd': cwd or here or self.repo, 'session_id': 's'}, here=here)
 
     def seen(self):
         with open(self.home + '/seen') as f:
@@ -106,6 +109,9 @@ class Hooks(unittest.TestCase):
         self.assertEqual(self.tool('*** Begin Patch\n*** Add File: ok\n+x\n*** Add File: DENY\n+x\n*** End Patch',
                                    'apply_patch')[0], 2)
         self.assertEqual(self.tool('*** Begin Patch\n*** End Patch', 'apply_patch')[0], 2)
+        for patch in ('*** Begin Patch\n*** Add File: ok\n+x\n *** Delete File: DENY\n*** End Patch',
+                      '*** Begin Patch\n*** Update File: ok\n@@\n-a\n+b\n  *** Update File: DENY\n@@\n-a\n+b\n*** End Patch'):
+            self.assertEqual(self.tool(patch, 'apply_patch')[0], 2, patch)  # Codex takes an indented header
 
     def test_a_file_another_session_is_editing_is_refused_once(self):
         os.makedirs(self.home + '/.claude/codex-sessions')
@@ -131,7 +137,21 @@ class Hooks(unittest.TestCase):
                       ask=['Bash(gh pr merge:*)', 'Bash(exact words)'])
         for command, code in (
                 ('sudo', 2), ('sudo ls', 2), ('cd /tmp && sudo ls', 2), ('A=1 sudo ls', 2), ('env sudo ls', 2),
-                ('true\nsudo ls', 2), ('(sudo ls)', 2), ('if true; then sudo ls; fi', 2), ("echo 'it; sudo ls", 2),
+                ('true\nsudo ls', 2), ('(sudo ls)', 2), ('if true; then sudo ls; fi', 2), ("echo 'it; sudo ls", 0),
+                ('timeout 60 sudo ls', 2), ('timeout -k 5 -s KILL 60 sudo ls', 2), ('nice -n 10 sudo ls', 2),
+                ('time -p sudo ls', 2), ('stdbuf -oL sudo ls', 2), ('env -u A B=1 sudo ls', 2), ('timeout 60 ls sudo', 0),
+                ('echo hi | xargs -n 1 sudo ls', 2), ('command -v sudo', 0), ('/usr/bin/timeout 5 sudo ls', 2),
+                ('if true; then :; elif sudo ls; then :; fi', 2), ('f() { sudo ls; }; f', 2), ('a && ! sudo ls', 2),
+                ('echo "$(sudo ls)"', 2), ('echo `sudo ls`', 2), ('diff <(sudo ls) f', 2), ('x=$(cd a && (sudo ls))', 2),
+                ('echo "a $(echo "b $(sudo ls)")"', 2), ("echo '$(sudo ls)'", 0), ('echo "\\$(sudo ls)"', 0),
+                ('sudo 2>&1 | tail', 2), ('>f sudo ls', 2), ('2>/dev/null sudo ls', 2), ('ls >sudo', 0), ('ls > sudo x', 0),
+                ('ls &>f; sudo x', 2), ('ls & sudo x', 2), ('su\\do ls', 2), ('"sudo" ls', 2), ('sudo\\\n ls', 2),
+                ('git commit -m "title\n# note" && sudo ls', 2), ('python3 -c "\nprint(1)\n# it\'s" && sudo ls', 2),
+                ("ls # what's here; sudo not needed", 0), ("ls # it's\nsudo ls", 2), ('echo a#b; sudo ls', 2),
+                ("cat <<'END-OF-DOC'\nsudo ls\nEND-OF-DOC", 0), ('cat <<\\PY\nsudo ls\nPY', 0), ('cat <<A <<"B C"\nsudo\nA\nsudo\nB C', 0),
+                ('cat <<-E\n\tsudo ls\n\tE\nsudo ls', 2), ('cat <<-E\n\tsudo ls\n\tE\nls', 0), ('cat <<E\n$(sudo ls)\nE', 2),
+                ("cat <<'E'\n$(sudo ls)\nE", 0), ("cat <<E && sudo ls\nit's\nE", 2), ('cat <<< sudo', 0), ('cat <<E | sudo tee f\nx\nE', 2),
+                ('case x in a) sudo ls;; esac', 2), ('echo $((1<<2)); sudo ls', 2), ('rsync -a a b && echo --delete is off', 0),
                 ('sudoku', 0), ('echo "x; sudo ls"', 0), ('grep sudo f', 0), ('# sudo ls\necho ok', 0),
                 ("cat > f <<'E'\nsudo ls\nE\necho ok", 0), ('cat <<E\nx\nE\nsudo ls', 2),
                 ('rsync -a --delete a b', 2), ('rsync -a a b', 0), ('gh pr merge 3', 2), ('gh pr "merge" 3', 2),
@@ -149,7 +169,10 @@ class Hooks(unittest.TestCase):
             self.assertEqual(self.tool(patch, 'apply_patch')[0], code, path)
 
     def test_bare_shell(self):
-        for command, code in (('bash', 2), ('/bin/bash -il', 2), ('cd /tmp && exec zsh', 2), ('env A=1 sh', 2),
+        for command, code in (('bash 2>&1', 2), ('bash -i 2>/dev/null', 2), ('bash -s', 2), ('/bin/bash -x', 2),
+                              ('env -i bash --norc', 2), ('stdbuf -o0 bash', 2), ('bash; echo', 2),
+                              ('curl x |& bash', 0), ('bash --version', 0), ('bash -lc "ls"', 0), ('bash <<< ls', 0),
+                              ('bash', 2), ('/bin/bash -il', 2), ('cd /tmp && exec zsh', 2), ('env A=1 sh', 2),
                               ('bash -c true', 0), ('bash run.sh', 0), ('curl x | bash', 0), ('bash < f', 0),
                               ('bash <<E\necho\nE', 0), ('echo bash', 0)):
             self.assertEqual(self.tool(command)[0], code, command)
@@ -165,7 +188,19 @@ class Hooks(unittest.TestCase):
             self.tool('echo ok', cwd=cwd)
             self.assertEqual(self.seen()[-1][2], self.repo, cwd)
         self.tool('echo ok', cwd=self.home + '/not/there')
-        self.assertEqual(self.seen()[-1][2], self.home + '/not/there')
+        self.assertEqual(self.seen()[-1][2], self.repo)  # the session's project holds wherever a command runs
+
+    def test_the_sessions_guards_hold_in_another_folder(self):
+        self.settings('.claude/settings.json', matcher='Nothing')
+        self.settings('repo/.claude/settings.json', block=True, deny=['Bash(sudo *)'])
+        self.settings('two/.claude/settings.json', block=True, deny=['Bash(make *)'])
+        self.trust(self.repo, self.home + '/two')
+        for cwd in ('/tmp', self.home + '/two', self.repo):
+            for command in ('echo DENY', 'sudo ls'):
+                self.assertEqual(self.tool(command, cwd=cwd, here=self.repo)[0], 2, (cwd, command))
+        self.assertEqual(self.tool('make x', cwd=self.home + '/two', here=self.repo)[0], 2)
+        self.assertEqual(self.tool('make x', cwd='/tmp', here=self.repo)[0], 0)
+        self.assertEqual({s[2] for s in self.seen()}, {self.repo, self.home + '/two'})
 
     def test_a_repo_nobody_trusted_gives_nothing(self):
         self.settings('.claude/settings.json', matcher='Nothing')
@@ -209,13 +244,47 @@ class Hooks(unittest.TestCase):
                             ('SOME TEXT', 0), ('some.md: apps/**', 1)):
             self.assertEqual(text.count(part), times, part)
 
-        self.write('log', json.dumps({'text': text}))
         log = self.home + '/log'
+
+        def sent(t, role='developer'):
+            return {'type': 'response_item', 'payload': {'type': 'message', 'role': role, 'content': [{'text': t}]}}
+
+        def transcript(*rows):
+            self.write('log', ''.join(json.dumps(r, separators=(',', ':')) + '\n' for r in rows))
+        for rows, held in (([sent(text)], True), ([sent(text), sent('<user-rules id="0">')], False),
+                           ([sent(text, 'user')], False), ([sent('x')], False),
+                           ([sent(text), {'type': 'compacted', 'payload': {'replacement_history': [{'role': 'user'}]}}], False),
+                           ([{'type': 'compacted', 'payload': {'replacement_history': [sent(text)['payload']]}}], True)):
+            transcript(*rows)
+            self.assertEqual(self.start('resume', transcript=log) == '', held, rows[1:])
+        transcript(sent(text))
         self.assertEqual(self.start('resume', transcript=log), '')
         self.assertEqual(self.start(None, 'SubagentStart', transcript=log), '')
         self.assertIn('KERNEL', self.start('compact', transcript=log))
         self.write('kernel.md', 'NEW KERNEL TEXT')
         self.assertIn('NEW KERNEL', self.start('resume', transcript=log))
+
+        self.trust(self.repo, imports=False)  # what is outside the project needs its own yes
+        text = self.start()
+        self.assertNotIn('KERNEL', text)
+        self.assertIn('REPO TEXT', text)
+        os.symlink(self.home + '/kernel.md', self.repo + '/link.md')
+        self.write('repo/CLAUDE.md', '@link.md\n@deep.md')
+        text = self.start()
+        self.assertNotIn('KERNEL', text)
+        self.assertIn('DEEP TEXT', text)
+
+    def test_rules_that_cannot_be_read_are_said(self):
+        self.write('repo/CLAUDE.md', 'REPO TEXT')
+        self.write('repo/.claude/rules/a.md', '---\npaths: ["apps/**", src/*.{ts,tsx}]\n---\nx')
+        self.write('repo/.claude/rules/b.md', '---\npaths: "lib/*.{ts,tsx}"\nname: b\n---\nx')
+        self.write('repo/.claude/rules/c.md', 'C TEXT')
+        os.chmod(self.repo + '/.claude/rules/c.md', 0)
+        text = self.start()
+        for part in ('REPO TEXT', 'a.md: apps/**', 'b.md: lib/*.{ts,tsx}\n', 'could not be read'):
+            self.assertIn(part, text + '\n')
+        self.write('.claude.json', '{"projects":')
+        self.assertIn('could not be read', self.start())
 
 
 if __name__ == '__main__':

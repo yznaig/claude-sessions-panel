@@ -5,10 +5,13 @@
 - **Why.** Codex had none of the user's guards (git, live database, deletes, heavy jobs, away), so its sub-sessions ran read-only, and one opened in VS Code ran with nothing at all.
 - **One hook, no second copy.** `codex/claude-hooks` reads Claude Code's settings files on every call and runs the hooks and the `ask` and `deny` permission rules it finds there. What differs between the two agents lives in that one file: an ask becomes a refusal (Codex runs a command whose hook asks), a patch becomes one edit per file, a deletion in a patch is checked as `rm`, a bare shell is refused (what is typed into it passes no hook). Its own failure refuses the command.
 - **Rules.** Each session starts with `CLAUDE.md`, what it imports and the rules folder, and a subagent too. Sent again after a compaction, not after a resume that still holds them.
-- **On, or no server.** Codex skips an untrusted hook without a word, so `codex-shared` reads the fingerprints from a throwaway server in an empty home, trusts exactly those, and uses no server whose guards don't all read `trusted`: the shared one or VS Code's private fallback. `--status` shows each.
+- **On, or no server.** Codex skips an untrusted hook without a word, so `codex-shared` reads the fingerprints from a throwaway server in an empty home, trusts exactly those, and uses no server whose guards don't all read `trusted`: the shared one, one that was already running, or VS Code's private fallback. `--status` shows each.
 - **A debrief is refused while something still runs**: a command left in the background or a subagent at work, as the Codex server tells it (`codex-shared --open`). `close` asks the same. Codex sessions have a `close` tool for what they started.
 - **An edit of a file another session is editing** is refused once in Codex too.
 - `spawn --on codex` starts with write access to its folder; Codex asks the user for the rest (a commit, the network).
+- **Review** (fresh Opus reader): 13 defects, each reproduced, all fixed with tests. The two that mattered most: a command run in another folder dropped the session's project guards, and a server already running without guards was still used. The command reader is now a small scanner (quotes, comments, heredocs, `$( )`, wrappers like `timeout`) in place of patterns.
+- **Known limits.** Codex tells no hook when a subagent is compacted, so it loses the rules then (the guards stay). What is typed into a running `ssh`, `psql` or `docker exec` passes no hook.
+- Checked against 56,133 commands that sessions ran in four days: 45 refused by the permission rules, each a real match.
 - Parity: every case of command-hq's `guard-selftest.sh` also goes through the adapter.
 
 ## 0.50.1 — 2026-12-11
