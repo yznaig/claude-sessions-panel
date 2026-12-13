@@ -4523,6 +4523,28 @@ class CrewPileup(unittest.TestCase):
         if p.returncode != 1 or 'the hive closed this session' not in p.stderr:
             self.assertIn('no live session matches', p.stderr, 'its process is gone already')
 
+    def test_an_asleep_session_is_closed_under_the_lock_its_promises_pass_under(self):
+        """Read 10, 6: what it left running finds it closed, or gets its promise in before."""
+        sys.path.insert(0, os.path.dirname(HIVE))
+        self.addCleanup(sys.path.remove, os.path.dirname(HIVE))
+        sid = self.asleep_crew('runner-builder-c1-8', 'aaaa0018', mark='done')
+        script = ('import sys, argparse, contextlib; sys.path.insert(0, %r); import hive, promises\n'
+                  'opened, log, held = promises.opened, hive.append, []\n'
+                  '@contextlib.contextmanager\n'
+                  'def watched(path):\n'
+                  '    with opened(path) as ledger:\n'
+                  '        held.append(1)\n'
+                  '        yield ledger\n'
+                  '        held.pop()\n'
+                  'promises.opened = watched\n'
+                  'hive.append = lambda path, rec: (rec.get("dir") == "closed" and print("closed under the lock:", bool(held)), log(path, rec))\n'
+                  'a = argparse.Namespace(name="runner-builder-c1-8", moved_to=None)\n'
+                  'setattr(a, "self", "me-0001")\n'
+                  'hive.close_one(a, {})' % os.path.dirname(HIVE))
+        p = subprocess.run([sys.executable, '-c', script], env=dict(os.environ, HOME=self.home, HIVE_CLAUDE=self.fake_claude()), capture_output=True, text=True, timeout=60)
+        self.assertIn('closed under the lock: True', p.stdout, p.stderr)
+        self.assertEqual(self.closed()[-1]['toId'], sid)
+
     def test_moved_to_finds_the_one_session_that_holds_the_work_or_refuses(self):
         """Read 9, 8."""
         dead = lambda n: self.live_crew(f'runner-builder-c1-{n}', lines=self.logged_out())
@@ -4544,6 +4566,9 @@ class CrewPileup(unittest.TestCase):
         self.assertIn('could be twin (', close(2, 'twin', ok=False, full=True).stderr)
         close(2, 'bbbb0002')
         self.assertEqual(theirs('bbbb0002-twin'), ['job 2'], 'two have the name, so its id says which')
+        self.job('half-asleep', 'cccc0003')      # read 10, the first note: one live and one asleep
+        self.register(other.pid, 'bbbb0002-twin', 'half-asleep', '/work/repo')
+        self.assertIn('could be half-asleep (', close(3, 'half-asleep', ok=False, full=True).stderr)
         self.kid('runner-builder-gone', sessionId='gone-sid-0')
         self.assertIn('names no live session', close(3, 'runner-builder-gone', ok=False, full=True).stderr, 'nobody would be shown them')
         self.add_log({'at': 5, 'dir': 'woke', 'to': 'runner-builder-gone', 'toId': 'gone-sid-0', 'job': 'bbbb0002'})
@@ -4709,7 +4734,7 @@ class HandOffChain(unittest.TestCase):
         with open(self.ledger) as got:
             kept = [r for r in map(json.loads, got) if r['dir'] == 'kept']
         self.assertEqual([r['id'] for r in kept], [a, b, c, d, e])
-        self.assertRegex(kept[0]['proof'], rf'^commit {commit} [0-9a-f]{{16}}$')
+        self.assertRegex(kept[0]['proof'], rf'^commit {commit} [0-9a-f]{{16}}$')      # an empty one has no change to be known by
         self.assertEqual(self.owed(f'Done: {a} commit {commit[:9]}'), [f], 'said again, it says nothing new')
 
     def test_a_done_line_that_does_not_hold_refuses_the_hand_off_and_closes_nothing(self):
@@ -5381,6 +5406,149 @@ class HandOffChain(unittest.TestCase):
             p = self.run_hive('promises', ok=False, full=True)
             self.assertIn('Could not be read: lines 1 of', p.stderr, now)
 
+    # --- read 10 (read-4.md, 12-13): a test each, by its number ---
+
+    def wakes(self, text):
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'wakes.ndjson'), 'a') as f:
+            f.write(text)
+
+    def fork(self, sid, *was, rows=()):
+        self.transcript(sid, '/work/repo', [{'type': 'derived-from', 'sessions': [{'id': i, 'via': 'fork'} for i in was]}, *rows])
+
+    def module(self):
+        sys.path.insert(0, os.path.dirname(HIVE))
+        self.addCleanup(sys.path.remove, os.path.dirname(HIVE))
+        import promises
+        return promises
+
+    def test_10_1_everyone_down_the_parents_line_gets_what_an_errand_owes(self):
+        """A started the errand, then handed on to B, and B to C; all are live."""
+        self.write({'dir': 'handed', 'from': 'A', 'fromId': 'aaaa0001-A', 'to': 'B', 'toId': 'bbbb0002', 'token': 't1'},
+                   {'dir': 'handed', 'from': 'B', 'fromId': 'bbbb0002-B', 'to': 'C', 'toId': 'cccc0003', 'token': 't2'})
+        self.chain('Where things stand.', successor=False, kind='errand', parent='A', parentId='aaaa0001-A')
+        kids = [{'name': n, 'at': time.time() - 99, 'state': '/x', 'successorOf': p, 'successorOfId': i, 'successor': True, 'handoff': True, 'bgId': b}
+                for n, p, i, b in (('B', 'A', 'aaaa0001-A', 'bbbb0002'), ('C', 'B', 'bbbb0002-B', 'cccc0003'))] + self.children_file()
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json'), 'w') as f:
+            json.dump(kids, f)
+        for sid in ('aaaa0001-A', 'bbbb0002-B', 'cccc0003-C'):
+            self.up(sid, sid[-1])
+        a = self.promise('regrade CAT-5').strip()
+        self.assertIn('C ', self.run_hive('debrief'))
+        self.run_hive('done')
+        self.assertEqual([self.theirs(i) for i in ('aaaa0001-A', 'bbbb0002-B', 'cccc0003-C')], [[a]] * 3)
+
+    def test_10_2_a_session_reopened_twice_is_followed_all_the_way_back(self):
+        a = self.promise('regrade CAT-5').strip()
+        self.fork('bbbb0002-B', 'me-0001')
+        self.fork('cccc0003-C', 'bbbb0002-B')
+        self.assertEqual(self.theirs('cccc0003-C', 'elsewhere'), [a])
+
+    def test_10_3_a_successor_that_asks_before_its_start_is_written_down_loses_no_earlier_id(self):
+        """B, which was A, starts C; C runs `promises` before B's record of who started."""
+        self.fork('bbbb0002-B', 'me-0001')
+        self.up('bbbb0002-B', 'B')
+        self.spawn('C', '--successor', '--state', self.state(), who='bbbb0002-B')
+        lines = self.lines()
+        self.assertIn('"dir": "handed"', lines[-1])
+        with open(self.ledger, 'w') as f:
+            f.writelines(lines[:-1])
+        self.assertEqual(self.theirs('abcd1234-C', 'C'), [])
+        a = self.promise('recorded by the old id').strip()
+        self.assertEqual(self.theirs('abcd1234-C'), [a])
+
+    def test_10_note_3_what_was_recorded_while_a_successor_started_is_said_though_it_asked_first(self):
+        promises = self.module()
+        os.makedirs(os.path.dirname(self.ledger), exist_ok=True)
+        giver, stamp = promises.Session('A', 'aaaa0001'), {'from': 'A', 'fromId': 'aaaa0001'}
+        with promises.opened(self.ledger) as ledger:
+            ledger.add([{'at': time.time() - 5, 'dir': 'handing', **stamp, 'to': 'B', 'token': 'tok'}])
+            p, _ = ledger.record('recorded while B was starting', giver, stamp, [])
+            me = promises.Session('B', 'bbbb0002', token='tok')
+            ledger.settle(me)
+            own, _ = ledger.record("B's own", me, {'from': 'B', 'fromId': 'bbbb0002'}, [])
+            self.assertEqual([x.id for x in ledger.started(giver, stamp, 'B', 'bbbb0002', 'tok')], [p.id])
+            self.assertEqual(len(ledger.handed), 1)
+
+    def test_10_4_a_start_token_of_its_own_beats_the_record_of_one_who_had_its_name(self):
+        a = self.promise('regrade CAT-5').strip()
+        self.hand_off()
+        opening = self.spawns()[-1]['argv'][4]
+        with open(self.ledger, 'r+') as f:
+            lines = f.readlines()
+            f.seek(0)
+            f.writelines(lines[:-1])
+            f.truncate()
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json'), 'w') as f:
+            json.dump([{'name': 'used-again', 'bgId': 'eeee0005', 'token2': 'f' * 16, 'at': 5}], f)
+        self.transcript('abcd1234-and-more', '/work/repo', [{'type': 'user', 'message': {'content': opening}}])
+        self.assertEqual(self.theirs('abcd1234-and-more', 'used-again'), [a])
+
+    def test_10_5_the_stand_in_of_an_errand_auto_resume_woke_has_its_parent_too(self):
+        self.errand('work-bb', 'peer-0002', bgId='aaaa0001', sessionId=None)
+        self.wakes(json.dumps({'at': 5, 'name': 'x', 'sessionId': 'aaaa0001-x', 'by': 'auto-resume', 'said': 'continued in the background as job bbbb0002'}) + '\n')
+        self.up('bbbb0002-x', 'renamed')
+        a = self.promise('regrade CAT-5', self_id='bbbb0002-x').strip()
+        self.assertIn('work-bb', self.run_hive('debrief', self_id='bbbb0002-x'))
+        self.spawn('stand-in', '--successor', '--state', self.state(), who='bbbb0002-x')
+        kid = self.children_file()[-1]
+        self.assertEqual((kid['parent'], kid['parentId'], kid['successor']), ('work-bb', 'peer-0002', False))
+        self.up('abcd1234-S', 'stand-in')
+        self.assertEqual(self.theirs('peer-0002'), [])
+        self.run_hive('note', 'Debrief from sub-session stand-in: done', self_id='abcd1234-S')
+        self.assertEqual(self.theirs('peer-0002'), [a])
+
+    def test_10_7_a_done_line_in_a_code_block_after_a_list_mark_is_an_example(self):
+        self.chain('Where things stand.')
+        a = self.owe('regrade it')
+        line = f'Done: {a} checked {self.hhmm()} by CAT-5'
+        for mark in '-*+':
+            self.assertIn('of the shapes', self.hand_off(f'{mark}     {line}', ok=False))
+        self.assertEqual(self.owed(f'-    {line}'), [])
+
+    def test_10_9_what_can_still_be_read_of_a_changed_closing_line_stays_spent_and_closing_says_so(self):
+        self.chain('Where things stand.')
+        a, b, checked = self.owe('one job'), self.owe('another'), f'checked {self.hhmm()} by CAT-5'
+        self.promise('--done', f'Done: {a} {checked}')
+        lines = self.lines()
+        for was, now, held in (('promise --done', 'promise --dome', False), ('cat-5', 'cat-6', True)):
+            with open(self.ledger, 'w') as f:
+                f.writelines([*lines[:-1], lines[-1].replace(was, now)])
+            p = self.promise('--done', f'Done: {b} {checked}', ok=False, full=True)
+            self.assertEqual(p.returncode == 0, held)
+            self.assertRegex(p.stderr, rf'Could not be read: lines {len(lines)} of .* its proof may look unused')
+
+    def test_10_10_to_14_odd_spellings_of_a_proof(self):
+        self.chain('Where things stand.')
+        at, proof = self.hhmm(), self.a_file('result.md')
+        for text, one in ((f'repeat checked {at[6:]} by CAT-5', 'CAT-05'), (f'repeat checked {at[6:]} by CAT-05', 'CAT-5'), (f'after {at[6:]} by #047', '#47')):
+            self.assertIn('cites that check', self.hand_off(f'Done: {self.owe(text)} checked {at} by {one}', ok=False), text)
+        a, b = self.owe('one job'), self.owe('another')
+        for one in ('https://example.org/5?a=2#', 'https://example.org/5?a=2&', 'https://example.org/5?a=2&#'):
+            self.assertIn('that proof closed another', self.hand_off(
+                f'Done: {a} checked {at} by https://example.org/5?a=2\nDone: {b} checked {at} by {one}', ok=False), one)
+        for text in (f'review --file={proof}', f'OUT={proof} make it', f'see file:{proof}', f'a|{proof}|b'):
+            self.assertIn('cites that file', self.hand_off(f'Done: {self.owe(text)} file {proof}', ok=False), text)
+        link = os.path.join(self.home, 'link.md')
+        os.symlink(proof, link)
+        self.assertIn('cites that file', self.hand_off(f"Done: {self.owe(f'OUT={link} make it')} file {proof}", ok=False))
+        self.assertIn('is a comment', self.hand_off(f'Done: {a} checked {at} by `# example only`', ok=False))
+        for port in ('99999', '0', '65536'):
+            self.assertIn('is no web address', self.hand_off(f'Done: {a} checked {at} by https://example.org:{port}/5', ok=False))
+        self.assertNotIn(a, self.owed(f'Done: {a} checked {at} by `#47`'))
+
+    def test_10_15_a_wake_line_without_its_line_feed_counts(self):
+        a = self.promise('regrade CAT-5').strip()
+        self.wakes(json.dumps({'at': 5, 'name': 'x', 'sessionId': 'me-0001', 'by': 'auto-resume', 'said': 'continued in the background as job bbbb0002'}))
+        self.assertEqual(self.theirs('bbbb0002-x', 'renamed'), [a])
+
+    def test_10_note_2_a_leap_day_is_a_time_the_year_after(self):
+        promises = self.module()
+        p = promises.Promise('p-abcdef', 'a job', time.mktime((2028, 2, 1, 12, 0, 0, 0, 0, -1)), 'x')
+        with unittest.mock.patch('time.time', return_value=time.mktime((2029, 1, 5, 12, 0, 0, 0, 0, -1))), \
+                unittest.mock.patch('time.localtime', side_effect=lambda *x, real=time.localtime: real(*(x or (time.time(),)))):
+            self.assertTrue(promises._proof('Done', 'checked 02-29 12:00 by CAT-5', p, '/', [], [])[0])
+            self.assertIn('is no time', promises._proof('Done', 'checked 02-30 12:00 by CAT-5', p, '/', [], [])[1])
+
     def test_one_commit_rewritten_is_one_proof(self):
         """A rebase, a cherry-pick or an amend gives a commit another hash and a new time, not new work."""
         repo = self.repo()
@@ -5399,6 +5567,14 @@ class HandOffChain(unittest.TestCase):
         self.assertIn('cites that commit', self.hand_off(f"Done: {self.owe(f'look at {first[:9]}')} commit {second}", ok=False))
         self.assertIn(b, self.owed(f'Done: {a} commit {first}'))
         self.assertIn('that proof closed another', self.hand_off(f'Done: {b} commit {second}', ok=False))
+        with open(os.path.join(repo, 'work.txt'), 'w') as f:      # read 10, 8
+            f.write('some work\n')
+        git('add', 'work.txt')
+        git('commit', '-q', '-m', 'one wording')
+        c = self.owe('a third', ago=60)
+        self.assertNotIn(c, self.owed(f"Done: {c} commit {git('rev-parse', 'HEAD')}"))
+        git('commit', '-q', '--amend', '-m', 'reworded')
+        self.assertIn('that proof closed another', self.hand_off(f"Done: {b} commit {git('rev-parse', 'HEAD')}", ok=False))
 
     def test_a_list_is_measured_in_bytes(self):
         self.chain('Where things stand.')

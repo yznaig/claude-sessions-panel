@@ -46,7 +46,7 @@ ID = r'p-[0-9a-f]{6}'
 ANY_ID = re.compile(rf'(?<![\w-]){ID}(?![\w-])')
 WHOLE_PATH = r'(?:`(?P<{0}q>(?:~/|/)[^`]+)`|(?P<{0}p>(?:~/|/)[^\s`]+))'
 
-SHAPE = re.compile(rf'(?:[-*+] +)?(?P<word>Done|Dropped): (?P<t>`?)(?P<id>{ID})(?P=t),? +(?P<proof>\S.*?)\.?[ \t]*')
+SHAPE = re.compile(rf'(?:[-*+] {{1,4}})?(?P<word>Done|Dropped): (?P<t>`?)(?P<id>{ID})(?P=t),? +(?P<proof>\S.*?)\.?[ \t]*')
 COMMIT = re.compile(r'commit (?P<t>`?)(?P<hash>[0-9a-f]{7,40})(?P=t)(?: in ' + WHOLE_PATH.format('c') + ')?')
 FILE = re.compile('file ' + WHOLE_PATH.format('f'))
 CHECKED = re.compile(r'checked (?:(?P<day>[0-9]{2}-[0-9]{2}) )?(?P<at>[0-9]{2}:[0-9]{2}) by '
@@ -60,7 +60,7 @@ MEANT = re.compile(r'^[\W\d_]{0,40}(?:done|dropped|kept|landed|closed|answered|s
 SHAPES = ('`Done: <id> commit <hash>` (with ` in <whole path>` for another repo than this session\'s), `Done: <id> file '
           '<whole path>`, `Done: <id> checked HH:MM by <a ticket, #PR, D-record, web address or command in backticks>`, or '
           '`Dropped: <id> by <decision id>`, with nothing else on the line')
-HELD_PROOF = re.compile(r'commit [0-9a-f]{40,64} [0-9a-f]{16}|file \d+:\d+ \d+|checked \d+ by \S.*')      # as the ledger keeps one
+HELD_PROOF = re.compile(r'commit [0-9a-f]{40,64}(?: [0-9a-f]{16}){1,2}|file \d+:\d+ \d+|checked \d+ by \S.*')      # as the ledger keeps one
 # a web address as it is typed, with nothing in it that Markdown reads as something else
 WEB = re.compile(r"https?://(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)\.?(?::(?P<port>[0-9]*))?(?P<rest>(?:[/?#][\w.~:/?#\[\]@!$&'()*+,;=%-]*)?)", re.I | re.A)
 YEAR_2100 = 4102444800
@@ -142,6 +142,8 @@ class Ledger:
                     raise ValueError('not as it was written')
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError):
                 self.damaged.append(n)
+                for proof in re.findall(r'"proof": "([^"\\]+)"', raw.decode('utf-8', 'replace')):
+                    self.used |= spent(proof)      # what can still be read of it
                 continue
             kind = r['dir']
             if kind == 'handed':
@@ -233,21 +235,24 @@ class Ledger:
 
     def started(self, giver, stamp, to, to_id, token):
         """The session `giver` started as `to`, under `token`, is `to_id`: written down, in one write with what passes to it
-        everything recorded while it was starting. Returns what was passed."""
+        everything recorded while it was starting. Returns the promises recorded meanwhile, so in no brief."""
         told = any(r.get('token') == token for r in self.handed)
         was = [i for i in giver.ids() if i != stamp.get('fromId')]      # its earlier ids: no wake is written where the user reopened it
         new = {'at': time.time(), 'dir': 'handed', **stamp, **({'was': was} if was else {}), 'to': to, 'toId': to_id, 'token': token}
         self.handed += [] if told else [new]      # as it will stand
         late = self.passing_down(giver, self.owed(giver), stamp)
         self.add([*late, *([] if told else [new])])      # last: cut short, the write leaves a line that is said
-        return late
+        since = (self.handing.get(token) or {}).get('at')
+        return [p for p in self.found.values() if not p.closed and since and p.at >= since and not same_id(p.holders[0]['id'], to_id)
+                and any(same_id(h['id'], to_id) for h in p.holders)]
 
     def settle(self, me):
         """A session whose start was cut short (it runs, and no line says who it is) says so itself, by the token it was
         started with: from then on it is the next of its chain like any other."""
         h = self.handing.get(me.token)
         if h and h.get('fromId') and me.id and not any(r.get('token') == me.token for r in self.handed):
-            giver = Session(h.get('from') or '?', h['fromId'], others=me.others | {me.id}, woken=me.woken)
+            giver = Session(h.get('from') or '?', h['fromId'], others=me.others | {me.id},
+                            woken=me.woken + [(was, h['fromId']) for was in h.get('was', [])])      # as it knew itself then
             self.started(giver, {k: h[k] for k in ('from', 'fromId', 'workspace') if k in h}, h['to'], me.id, me.token)
 
     def record(self, text, me, stamp, roles):
@@ -377,7 +382,8 @@ def check(done, ledger, mine, cwd, never, decisions):
         else:
             what, why = _proof(word, proof, p, cwd, never, decisions)
             if not why and word == 'Done' and spent(what) & used:
-                why = 'that proof closed another promise: each needs its own (`checked HH:MM by …` what shows this one)'
+                why = ('that proof closed another promise: each needs its own (`checked HH:MM by …` what shows this one)'
+                       '. A commit rebased, amended or reworded is the one it was')
             if not why:
                 used |= spent(what)
                 good.append((p, word, what))
@@ -406,16 +412,17 @@ def _proof(word, said, p, cwd, never, decisions):
 
 
 def spent(proof):
-    """What a held proof uses up. A commit: its hash, and its author's name for it, which it keeps when it is rebased,
-    cherry-picked or amended into another hash."""
+    """What a held proof uses up. A commit: its hash, and two names that outlast it: who wrote it when, with its first line
+    (kept by a rebase, a cherry-pick, an amend) and with its change (kept by a rewording)."""
     kind, _, rest = proof.partition(' ')
     return {f'commit {x}' for x in rest.split()} if kind == 'commit' else {proof}
 
 
-def _git(where, *args):
+def _git(where, *args, said=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     try:
-        r = subprocess.run(['git', '--no-replace-objects', '-C', where, *args], capture_output=True, text=True, timeout=20, env=env)
+        r = subprocess.run(['git', '--no-replace-objects', '-C', where, *args], capture_output=True, text=True, errors='surrogateescape',
+                           timeout=20, env=env, **({'stdin': subprocess.DEVNULL} if said is None else {'input': said + '\n'}))
     except (OSError, ValueError, subprocess.SubprocessError):
         return ''
     return r.stdout.strip() if r.returncode == 0 else ''
@@ -426,18 +433,20 @@ def _commit(m, p, cwd, never):
     sha = _git(where, 'rev-parse', '--verify', '--quiet', m['hash'] + '^{commit}')
     if not sha or not sha.startswith(m['hash']):      # a branch or a tag may have a name that looks like a hash
         return None, f'there is no commit {m["hash"]} in {where} (one in another repo: `commit {m["hash"]} in <whole path>`)'
-    def written(x):      # (when, its author's name for it)
-        at, _, by = _git(where, 'show', '-s', '--format=%at %ae %s', x).partition(' ')
-        return at, hashlib.sha256(f'{at} {by}'.encode('utf-8', 'surrogateescape')).hexdigest()[:16]
+    def written(x):      # (when, {the names that outlast its hash})
+        at, _, who = _git(where, 'show', '-s', '--format=%at %ae', x).partition(' ')
+        change = _git(where, 'patch-id', '--stable', said=_git(where, 'diff-tree', '--root', '-p', '--no-ext-diff', x)).split(' ')[0]
+        names = [('first line', _git(where, 'show', '-s', '--format=%s', x))] + [('change', change)] * bool(change)
+        return at, [hashlib.sha256(repr((at, who, *n)).encode('utf-8', 'surrogateescape')).hexdigest()[:16] for n in names]
     made, known = written(sha)
     if not made.isdigit() or int(made) <= p.at:      # git keeps whole seconds: one of the same second may be older
         return None, (f'commit {m["hash"]} is older than the promise ({when(p.at)}), so it can\'t have kept it (a rebase or an amend '
                       'keeps the time it was first written: show new work in an older commit with `checked HH:MM by …`)')
     cited = re.findall(r'[0-9a-fA-F]{4,64}', p.text)
     if any(sha.startswith(h.lower()) for h in cited) or any(
-            x and written(x)[1] == known for x in (_git(where, 'rev-parse', '--verify', '--quiet', h + '^{commit}') for h in cited if len(h) >= 7)):
+            x and set(written(x)[1]) & set(known) for x in (_git(where, 'rev-parse', '--verify', '--quiet', h + '^{commit}') for h in cited if len(h) >= 7)):
         return None, 'the promise cites that commit itself, so it proves nothing of it'
-    return f'commit {sha} {known}', None
+    return ' '.join(['commit', sha, *known]), None
 
 
 def _file(m, p, cwd, never):
@@ -470,12 +479,12 @@ def _cites(p, path):
     (a link does), whole or from the folder it was recorded in. `old-notes.md` is not `notes.md`."""
     name, text = os.path.basename(path), p.text
     for m in re.finditer(rf'(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)', text):
-        said = re.search(r'[^\s`"\'“”‘’()\[\]<>*:,;]*$', text[:m.start()]).group(0) + name
+        said = re.search(r'[^\s`"\'“”‘’()\[\]<>*:,;=|]*$', text[:m.start()]).group(0) + name
         if os.path.normpath(os.path.expanduser(said)) == path or path.endswith(re.sub(r'^(?:\.{1,2}/)+', '', said)):
             return True
     pairs = ('``', '""', "''", '“”', '‘’', '()', '<>')
     said = [x for a, b in pairs for x in re.findall(f'{re.escape(a)}([^{re.escape(a + b)}]+){re.escape(b)}', text)]
-    for x in said + [w.strip('`"\'“”‘’()[]<>*,;:!?') for w in text.split()]:
+    for x in said + [w.strip('`"\'“”‘’()[]<>*,;:!?') for part in (text.split(), re.split(r'[\s=:,;|]+', text)) for w in part]:
         for whole in (x, x.rstrip('.')):
             with contextlib.suppress(OSError, ValueError):
                 if whole and os.path.samefile(os.path.join(p.where or '/', os.path.expanduser(whole)), path):
@@ -495,22 +504,30 @@ def _checked(m, p, cwd, never):
         if not at:
             raise ValueError('the clocks went past it')
         return min(at)
-    try:
-        at = stamp(year)
-        if at > now and m['day'] and p.at < stamp(year - 1):       # 12-31, written in January
-            at = stamp(year - 1)
-    except (ValueError, OverflowError):
+    found = []
+    for y in (year, year - 1) if m['day'] else (year,):      # 12-31, written in January
+        with contextlib.suppress(ValueError, OverflowError):
+            found.append(stamp(y))
+        if not found and day != '02-29':      # the clocks went past it, or no year has it
+            break
+    if not found:
         return None, f'{day} {m["at"]} is no time'
+    at = next((x for x in found if p.at < x <= now), found[0])
     if at > now:
         return None, f'{day} {m["at"]} has not come yet (a check on another day: `checked 12-13 14:05 by …`)'
     if at <= p.at:
         return None, f'{day} {m["at"]} is before the promise was made ({when(p.at)}), or in the same minute'
     by, said = ' '.join(m['by'].replace('`', ' ').split()), ' '.join(p.text.replace('`', ' ').split())
+    if re.match(r'#(?![0-9]+$)', by):
+        return None, f'{by} is a comment, no command'
+
+    def plain(x):      # CAT-05 is CAT-5
+        return re.sub(r'((?:\b[a-z]{2,6}-|#|\bd))0+(?=[0-9]+\b)', r'\1', x.lower())
     is_web = re.match(r'https?://', by, re.I) and ' ' not in by
-    one = web(by) if is_web else re.sub(r'(?<=[-#Dd])0+(?=[0-9]+$)', '', by).lower()
+    one = web(by) if is_web else plain(by)
     if not one:
         return None, f'{by} is no web address the hive reads: give it plain, with nothing around it'
-    if re.search(re.escape(f'{m["at"]} by {by}') + r'(?!\w)', said, re.I) or (is_web and one in map(web, re.findall(
+    if re.search(re.escape(f'{m["at"]} by {plain(by)}') + r'(?!\w)', plain(said)) or (is_web and one in map(web, re.findall(
             rf'{m["at"]} by [<(\["\']*(https?://\S+)', said, re.I))):
         return None, 'the promise cites that check itself, so it proves nothing of it'
     return f'checked {int(at)} by {one}', None
@@ -521,9 +538,9 @@ def web(address):
     capitals, a default port, an escaped letter, `/a/../5`, a last slash or a full stop after it make no other page, and two
     pages taken for one cost a line that says which check it was; one page taken for two would spend its proof twice."""
     m = WEB.fullmatch(html.unescape(address).rstrip('?!.,:;*_~\'")>]'))
-    if not m:
+    if not m or not 0 < int(m['port'] or 443) < 65536:
         return None
-    path, mark, rest = re.fullmatch(r'([^?#]*)([?#]?)(.*)', m['rest']).groups()
+    path, mark, rest = re.fullmatch(r'([^?#]*)([?#]?)(.*)', re.sub(r'[?&]+(?=#|$)', '', m['rest'].rstrip('#'))).groups()
     path = os.path.normpath('/' + urllib.parse.unquote(path).strip('/')).rstrip('/')
     port = '' if (m['port'] or '').lstrip('0') in ('', '80', '443') else ':' + m['port'].lstrip('0')
     return 'https://' + urllib.parse.quote((m['host'] + port + path + (mark + urllib.parse.unquote(rest) if rest else '')).lower(), safe='/:?#=&')

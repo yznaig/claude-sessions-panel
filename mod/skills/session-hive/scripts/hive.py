@@ -1148,6 +1148,17 @@ def read_lines(path):
     return read_from(path)[0]
 
 
+def every_line(path):
+    """read_lines, and the last line too where it is whole but for its line feed (its writer was stopped there)."""
+    rows, end = read_from(path)
+    with contextlib.suppress(OSError, ValueError):
+        with open(path, 'rb') as f:
+            f.seek(end)
+            last = json.loads(f.read())
+        rows += [last] if isinstance(last, dict) else []
+    return rows
+
+
 def first_line(text, n=160):
     for l in (text or '').splitlines():
         l = re.sub(r'<[^>]+>', '', l).strip()
@@ -2225,7 +2236,7 @@ def wakes_known(rows, kids):
     """[(the id a session had, the one it was woken under)]: of the log's `rows`, the wakes' own file (auto-resume writes
     only there, and any wake there first) and the sub-sessions' records."""
     out = [(r.get('toId'), str(r.get('job') or '')) for r in rows if r.get('dir') == 'woke']
-    for w in read_lines(WAKES):
+    for w in every_line(WAKES):
         m = WOKE_AS.search(str(w.get('said') or ''))
         out.append((w.get('sessionId'), m and (m.group(1) or m.group(2))))
     out += [(was, k['bgId']) for k in kids if k.get('bgId') for was in k.get('wokeFrom') or []]
@@ -2246,19 +2257,44 @@ def start_token(path):
 
 
 def kid_of(me, ids):
-    """A session's own children.json record, under whichever of its ids: auto-resume wakes one and leaves the record as it was."""
-    return next((k for k in (parent_of({'sessionId': i}) for i in ids) if k), None) or parent_of(me)
+    """A session's own children.json record, under whichever of its ids: auto-resume wakes one and leaves the record as it
+    was. By name only a record that has no id yet: another session may have had the name."""
+    kids = children()
+    return (next((k for i in ids for k in kids if promises.same_id(k.get('sessionId'), i) or promises.same_id(k.get('bgId'), i)), None)
+            or next((k for k in kids if not k.get('sessionId') and not k.get('bgId') and me.get('name') and k.get('name') == me['name']), None))
+
+
+def known_as(me, rows, kids):
+    """A session as the ledger knows it, by every id it had: in the wakes on record, and in what its own transcript, and
+    theirs in turn, say it carries on from."""
+    sid, woken, seen = me.get('sessionId'), wakes_known(rows, kids), []
+    todo = [sid] if sid else []
+    while todo:
+        i = todo.pop()
+        seen.append(i)
+        path = transcript_of(i)
+        was = [x for x in (forked_from(path) if path else []) if isinstance(x, str) and x]
+        woken += [(x, i) for x in was]
+        todo += [x for x in dict.fromkeys(was) if x not in seen and x not in todo]
+    return promises.Session(me.get('name'), sid, woken=woken)
+
+
+def own_kid(me):
+    """kid_of, for what else goes by whose sub-session this is; there a name alone still does, last."""
+    kid = kid_of(me, [me.get('sessionId')])
+    if kid or not me.get('sessionId'):
+        return kid
+    return kid_of(me, known_as(me, every_line(LOG), children()).ids()) or parent_of(me)
 
 
 def asking(me):
     """This session as the ledger asks for it (promises.Session)."""
-    sid, rows, kids = me.get('sessionId'), read_lines(LOG), children()
-    path = transcript_of(sid) if sid else None
-    who = promises.Session(me.get('name'), sid, [], {r.get('sessionId') for r in registry().values()} - {sid, None},
-                           wakes_known(rows, kids) + [(was, sid) for was in (forked_from(path) if path else []) if was])
+    sid, rows, kids = me.get('sessionId'), every_line(LOG), children()
+    who = known_as(me, rows, kids)
+    who.others = {r.get('sessionId') for r in registry().values()} - {sid, None}
     ids = who.ids()
     who.roles = [r for r in roles_in(rows) if any(promises.same_id(r.get('fromId'), i) for i in ids)]
-    who.token = (kid_of(me, ids) or {}).get('token2') or start_token(path)
+    who.token = start_token(transcript_of(sid) if sid else None) or (kid_of(me, ids) or {}).get('token2') or ''
     return who
 
 
@@ -2335,7 +2371,7 @@ def hand_promises_on(me, name, token, state, text, kept):
             ledger.close(good, by_line(me), kept)
             owed = ledger.owed(who)
             ledger.add([*ledger.passing(owed, name, None, by_line(me), token=token),
-                        {'at': time.time(), 'dir': 'handing', **by_line(me), 'to': name, 'token': token}])
+                        {'at': time.time(), 'dir': 'handing', **by_line(me), 'was': who.ids()[1:], 'to': name, 'token': token}])
             return None, [p.id for p, _, _ in good], owed_section(owed, ledger.damaged)
     except OSError as e:
         return ledger_trouble(e), [], ''
@@ -2349,7 +2385,7 @@ def handed_to(me, name, sid, token):
             late = ledger.started(who, by_line(me), name, sid, token)      # recorded while it was starting
     except OSError as e:
         return f'{name} has every promise so far, but {PROMISES} could not be written ({e}): tell it yourself of any you record from now on'
-    ids = list(dict.fromkeys(r['id'] for r in late))
+    ids = [p.id for p in late]
     return f"recorded while {name} was starting, so not in its brief: {', '.join(ids)}. Send it a line" if late else None
 
 
@@ -2424,7 +2460,7 @@ def receivers(me, kid, to):
 
 def pass_on(me, a, to=None, rec=None, moved=None, mark=None):
     """What a session that is finished still owes goes to the one that got its debrief, to the role that one holds and to
-    whoever took over from it (`receivers`); and to its parent by id, and down the parent's line, unless that one is in it.
+    whoever took over from it (`receivers`); and to its parent by id, and everyone down the parent's line.
     It stays on this session's own list too. A lead role's promises stay with the role. `rec`: the session that closes `me`,
     which writes it down; then it gets them, unless `me` handed its work on: they are with its successor. `moved`: the
     (name, id) the work was moved to by name, which gets them whatever `me` did. `mark` writes the mark that says it is
@@ -2438,7 +2474,7 @@ def pass_on(me, a, to=None, rec=None, moved=None, mark=None):
         line = lambda sid: [*as_one(sid).all_ids(), *(i for _, i in ledger.after(as_one(sid)))]
         if not rec and kid.get('parent') and not kid.get('successor'):
             up = kid.get('parentId')
-            if not out or (up and not any(promises.same_id(i, x) for _, i in out for x in line(up))):
+            if not out or (up and not any(promises.same_id(i, x) for _, i in out for x in as_one(up).all_ids())):
                 out.append((up and live_name(up) or kid['parent'], up))
         leads = {promises.role_tuple(r) for r in lead_roles(who.roles)}
         owed = [p for p in ledger.owed(who) if moved or not any(promises.role_tuple(r) in leads for h in p.holders for r in h['roles'])]
@@ -2539,8 +2575,12 @@ def cmd_promise(a):
             good, wrong = promises.check(done, ledger, {p.id for p in ledger.owed(who)}, cwd, [HIVE], decisions_said())
             if not faults and not wrong:
                 ledger.close(good, by_line(me), 'promise --done')
+            broken = ledger.damaged
         for _, pid, why in faults + wrong:
             print(f'promise: not closed ({pid}): {why}', file=sys.stderr)
+        if broken:
+            print(f"Could not be read: lines {', '.join(map(str, broken[:20]))} of {PROMISES}. If one of them closed a promise, that one is listed "
+                  'open again, and its proof may look unused: see that this one is its own.', file=sys.stderr)
         if faults or wrong:
             return 1
         for p, _, what in good:
@@ -3003,7 +3043,7 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         kids = children()
         held = roles_of(me.get('sessionId'))
         desk = lead_role(held)   # a desk role, or a lead role (LEAD_ROLES): its holder starts its own and hands it on
-        mine = parent_of(me)
+        mine = own_kid(me)
         if mine and not desk and not top_level_successor(mine) and not successor:
             leads = ', '.join(f'the {k[2]} role for {k[1]} in {k[0]}' for k in sorted(LEAD_ROLES))
             return {'action': 'refused', 'reason': f'{my_name} is itself a sub-session; sub-sessions cannot start their '
@@ -4624,16 +4664,18 @@ def close_asleep(a, me, reg):
     if not still_asleep(st):   # the last safe point: nothing reopened or resumed it while it was being checked
         print(f'Not closed: {name} changed while it was being checked; try again.', file=sys.stderr)
         return 1
-    try:   # its promises go with its work, or to the one that closes it
-        pass_on({'sessionId': sid, 'name': name, 'cwd': st.get('cwd')}, a, rec=me, moved=holder)
+    why += ' (asleep' + (', handed off' if (mark or {}).get('handoff') else '') + (f', {CANT_RUN}' if moved else '') + ')'
+
+    def closed():
+        if unmarked:
+            write_unmarked(unmarked, name, sid, st.get('cwd'), me)
+        append(LOG, {'at': time.time(), 'dir': 'closed', **stamp_of(me, a), 'to': name, 'toId': sid, 'as': why,
+                     'asleep': True, **({'movedTo': moved} if moved else {})})
+    try:   # its promises go with its work, or to the one that closes it, and it is closed, in one go
+        pass_on({'sessionId': sid, 'name': name, 'cwd': st.get('cwd')}, a, rec=me, moved=holder, mark=closed)
     except OSError as e:
         print(f'Not closed: {ledger_trouble(e)}', file=sys.stderr)
         return 1
-    if unmarked:
-        write_unmarked(unmarked, name, sid, st.get('cwd'), me)
-    why += ' (asleep' + (', handed off' if (mark or {}).get('handoff') else '') + (f', {CANT_RUN}' if moved else '') + ')'
-    append(LOG, {'at': time.time(), 'dir': 'closed', **stamp_of(me, a), 'to': name, 'toId': sid, 'as': why,
-                 'asleep': True, **({'movedTo': moved} if moved else {})})
     kept = remove_job(st) if crew_name(name) else None
     if kept:
         append(LOG, {'at': time.time(), 'dir': 'note', **stamp_of(me, a),
@@ -4672,10 +4714,13 @@ def moved_holder(moved, name, sid, reg):
                 found[st['sessionId']] = moved
             elif time.time() - (k.get('at') or 0) < STARTING_SECONDS or (carried_by(moved, reg) or (None, ''))[1]:
                 found[i] = moved
-    st = None if found else retired_named(moved, reg, jobs) or next(
-        (st for _, st in jobs if len(moved) >= 8 and str(st.get('sessionId') or '').startswith(moved) and retired(st, live, jobs=jobs)), None)
-    if st:
-        found[st['sessionId']] = st.get('name') or moved
+    for _, st in jobs:
+        i = str(st.get('sessionId') or '')
+        if i and i not in found and (st.get('name') == moved or (len(moved) >= 8 and i.startswith(moved))) and retired(st, live, jobs=jobs) \
+                and not closed_since(i, when_ts(st.get('updatedAt') or '') - MOVED_ON_S):
+            since = promises.Session(moved, i, woken=woken).ids(later=True)
+            if not any(promises.same_id(x, y) for x in since for y in found):
+                found[i] = st.get('name') or moved
     found = {i: n for i, n in found.items() if not promises.same_id(i, sid)}
     if not found:
         return f'Not closed: --moved-to {moved} names no live session or sub-session the hive knows that could take its work.', None
@@ -5310,7 +5355,7 @@ def cmd_debrief(a):
     if not text:
         print('Not sent: no debrief on stdin.', file=sys.stderr)
         return 1
-    said, ok = send_as(me, a, to, text if mark_kind(text) else f"{DEBRIEF} {parent_of(me).get('name')}: {text}")
+    said, ok = send_as(me, a, to, text if mark_kind(text) else f"{DEBRIEF} {(own_kid(me) or {}).get('name')}: {text}")
     print(said, file=sys.stdout if ok else sys.stderr)
     return 0 if ok else 1
 
@@ -5318,7 +5363,7 @@ def cmd_debrief(a):
 def debrief_to(me):
     """(the session a sub-session's debrief goes to, why that one): the live holder of the role its parent held at
     spawn, else its live parent. (None, who is gone) when neither is live."""
-    name, _, why = debrief_who(me, parent_of(me))
+    name, _, why = debrief_who(me, own_kid(me))
     return name, why
 
 
@@ -5454,7 +5499,7 @@ def cmd_note(a):
     raw = ' '.join(a.text) if isinstance(a.text, list) else a.text or ''
     # A debrief or paused line left as a note (when SendMessage could not reach the lead) marks the session as the
     # message would have, with the same open-task check, so its parent can still close it.
-    kind = mark_kind(raw) if parent_of(me) else None   # its first line as written; only a sub-session is marked
+    kind = mark_kind(raw) if mark_kind(raw) and own_kid(me) else None   # its first line as written; only a sub-session is marked
     tasks = own_open_tasks(me) if kind == 'done' else []
     if tasks:
         print(refusal(tasks, 'this debrief note', me.get('name') or '<name>'), file=sys.stderr)
