@@ -1062,6 +1062,8 @@ def wake(a, text):
             if held:
                 os.replace(held_path, held_path + f'.woke-{int(time.time())}')
             moved_child(sid[:8], said[:8])
+            with contextlib.suppress(OSError), promises.opened(PROMISES) as ledger:   # its promises are still its own
+                ledger.add([{'at': time.time(), 'dir': 'same', 'was': sid, 'now': said}])
             append(LOG, {'at': time.time(), 'dir': 'woke', **stamp_of(me, a), 'to': named, 'toId': sid, 'job': said,
                          'first': first_line(text)})
             return {'action': 'woke', 'job': said}
@@ -1117,8 +1119,10 @@ def mail_lock():
 def append(path, rec):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with mail_lock() if os.path.dirname(path) in (HELD, INBOX) else contextlib.nullcontext():
-        with open(path, 'a') as f:
-            f.write(json.dumps(rec) + '\n')
+        with open(path, 'ab+', buffering=0) as f:
+            cut = f.seek(0, os.SEEK_END) and f.seek(-1, os.SEEK_END) is not None and f.read(1) != b'\n'
+            # one write, and a line a crash cut short is ended first, so it takes this one with it no more
+            f.write((b'\n' if cut else b'') + json.dumps(rec).encode() + b'\n')
 
 
 def read_from(path, offset=0):
@@ -2211,34 +2215,18 @@ def own_record(me, kids):
                                 key=lambda k: k.get('at') or 0, default=None)
 
 
-def role_tuple(r):
-    return (os.path.realpath(os.path.expanduser(r.get('workspace') or '')), (r.get('area') or '').lower(), (r.get('role') or '').lower())
+def asking(me):
+    """This session as the ledger asks for it (promises.Session)."""
+    sid = me.get('sessionId')
+    return promises.Session(me.get('name'), sid, roles_of(sid), {r.get('sessionId') for r in registry().values()} - {sid, None})
+
+
+def by_line(me):
+    return {'from': me.get('name') or '?', 'fromId': me.get('sessionId'), 'workspace': os.path.abspath(me.get('cwd') or os.getcwd())}
 
 
 def role_fields(held):
     return [{k: r.get(k) for k in ('workspace', 'area', 'role')} for r in held]
-
-
-def answers_for(me):
-    """A test of whether this session answers for a promise: it, a session before it in its chain of hand-offs, or a role
-    it holds was given it. A session goes by its id or its name (woken, it has a new id), so a doubt lists one too many."""
-    kids = children()
-    own = own_record(me, kids)
-    chain, gone = chain_of(own, kids) or ([own] if own else []), {None, '', '?'}
-    handed = [k for k in chain if handed_on(k)]
-    names = {me.get('name'), *(k.get('name') for k in chain), *(k.get('successorOf') for k in handed)} - gone
-    ids = {me.get('sessionId'), *(k.get('sessionId') for k in chain), *(k.get('successorOfId') for k in handed)} - gone
-    short_ids = tuple(i for k in chain for i in [k.get('bgId'), *(k.get('wokeFrom') or [])] if i)
-    roles = {role_tuple(r) for r in roles_of(me.get('sessionId'))}
-    return lambda p: any(h['name'] in names or h['id'] in ids or (short_ids and str(h['id'] or '').startswith(short_ids))
-                         or roles & {role_tuple(r) for r in h['roles']} for h in p.holders)
-
-
-def owed_by(me):
-    """([Promise] this session's chain still owes, the whole ledger, its unreadable lines, the proofs used)."""
-    ledger, damaged, used = promises.load(PROMISES)
-    ours = answers_for(me)
-    return [p for p in ledger.values() if not p.closed and ours(p)], ledger, damaged, used
 
 
 def decisions_said():
@@ -2248,55 +2236,99 @@ def decisions_said():
             if (r.get('dir') == 'decided' and r.get('id')) or (r.get('dir') == 'note' and r.get('restates'))]
 
 
-def closed_by(me, state, text):
-    """(why a state file's done lines refuse it, or None; what they close, for close_promises; a note, or None)."""
-    lines = own_lines(text)
-    done, faults = promises.done_lines(lines)
-    note = None
-    if not promises.ANY_ID.search(text) and any(re.match(r'\s*#+\s*[\W\d_]*(?:still\s+)?(?:owed?|promised)\b', ln, re.I) for _, ln in lines):
-        note = ('the state file has an Owed heading: your successor reads it there, but the hive lists only what '
-                '`hive.py promise "<one job>"` recorded. Record each job under it now; a later hand-off then still lists it')
-    good = []
-    if done:
-        try:
-            owed, ledger, _, used = owed_by(me)
-        except OSError as e:
-            return None, [], f'the promises could not be read ({e}), so no done line closed one: give them again next time'
-        cwd = me.get('cwd') if os.path.isdir(me.get('cwd') or '') else os.getcwd()
-        good, wrong = promises.check(done, ledger, {p.id for p in owed}, used, cwd, [HIVE, state], decisions_said())
-        faults += wrong
+def lines_of(text):
+    """[(line number, line)] as Markdown counts them: only a line feed or a carriage return ends one."""
+    return list(enumerate(re.split(r'\r\n|\r|\n', text), 1))
+
+
+def closing_in(ledger, me, state, text):
+    """(why a state file's done lines refuse it, or None; what they close, for Ledger.close)."""
+    done, faults = promises.done_lines(lines_of(unsealed(text)), HOW_WE_WORK)
+    cwd = me.get('cwd') if os.path.isdir(me.get('cwd') or '') else os.getcwd()
+    good, wrong = promises.check(done, ledger, {p.id for p in ledger.owed(asking(me))}, cwd, [HIVE, state], decisions_said()) if done else ([], [])
+    faults += wrong
     if not faults:
-        return None, good, note
+        return None, good
     return (f'the state file {state} has done lines that close no promise. Put each right or take it out, then spawn again (a '
             'promise stays listed until its line holds, so nothing is lost by leaving one out):\n'
             + '\n'.join(f'- line {n} ({pid}): {why}' for n, pid, why in sorted(faults)[:20])
-            + (f'\n…and {len(faults) - 20} more' if len(faults) > 20 else '')), [], None
+            + (f'\n…and {len(faults) - 20} more' if len(faults) > 20 else '')), []
 
 
-def close_promises(me, closing, where):
-    """Write down the promises that done lines closed, each with its proof."""
-    promises.add(PROMISES, [{'at': time.time(), 'dir': 'dropped' if word == 'Dropped' else 'kept', 'id': p.id, 'proof': what,
-                             'from': me.get('name'), 'fromId': me.get('sessionId'), 'in': where} for p, word, what in closing])
-
-
-def owed_section(me, closing):
-    """Every promise `me`'s chain still owes, less those its hand-off closes (`closing`), as a section of its successor's
-    brief (e1213-43, e1213-72), or ''. What can't be read is said, never passed over."""
-    broken = []
-    if os.path.exists(CHILDREN):
-        try:
-            with open(CHILDREN) as f:
-                json.load(f)
-        except (OSError, ValueError) as e:
-            broken.append(f'the record of who handed off to whom ({CHILDREN}: {e}), so what earlier sessions of the chain owe may be missing')
+def done_lines_refusal(me, state, text):
+    """Why a state file's done lines, or a ledger nobody can read, refuse a hand-off; None when they don't."""
     try:
-        owed, _, damaged, _ = owed_by(me)
+        with promises.opened(PROMISES) as ledger:
+            return closing_in(ledger, me, state, text)[0]
     except OSError as e:
-        owed, damaged = [], []
-        broken.append(f'the promises themselves ({PROMISES}: {e})')
-    if damaged:
-        broken.append(f"line{'s' if len(damaged) > 1 else ''} {', '.join(map(str, damaged[:20]))}{'…' if len(damaged) > 20 else ''} of {PROMISES}")
-    owed = [p for p in owed if p.id not in closing]
+        return ledger_trouble(e)
+
+
+def ledger_trouble(e):
+    return f'the promises in {PROMISES} could not be read or written ({e}). Nothing was started, so none is lost: put that right, then try again'
+
+
+def owed_heading_note(text):
+    if not promises.ANY_ID.search(text) and any(re.match(r'\s*#+\s*[\W\d_]*(?:still\s+)?(?:owed?|promised)\b', ln, re.I) for _, ln in own_lines(text)):
+        return ('the state file has an Owed heading: your successor reads it there, but the hive lists only what '
+                '`hive.py promise "<one job>"` recorded. Record each job under it now; it is passed on to your successor')
+    return None
+
+
+def hand_promises_on(me, name, state, text, kept):
+    """For a hand-off about to launch, in one go: what its state file (`text`, None for a crew errand's) closes is closed, and
+    everything still open is passed to its successor `name`. (why not, or None; the ids closed; a section for the
+    successor's brief, or ''.) Written before the launch, so a session that starts holds them, whatever fails later; one
+    that does not start leaves them where they were too."""
+    try:
+        with promises.opened(PROMISES) as ledger:
+            why, good = closing_in(ledger, me, state, text) if text is not None else (None, [])
+            if why:
+                return why, [], ''
+            ledger.close(good, by_line(me), kept)
+            owed = ledger.owed(asking(me))
+            ledger.add(ledger.passing(owed, name, None, by_line(me)))
+            return None, [p.id for p, _, _ in good], owed_section(owed, ledger.damaged)
+    except OSError as e:
+        return ledger_trouble(e), [], ''
+
+
+def handed_to(me, name, sid):
+    """The successor `name` started: written down, so what this session records from now on is passed to it too. Returns a
+    note for this session, or None."""
+    try:
+        with promises.opened(PROMISES) as ledger:
+            ledger.add([{'at': time.time(), 'dir': 'handed', **by_line(me), 'to': name, **({'toId': sid} if sid else {})}])
+            late = ledger.passing(ledger.owed(asking(me)), name, None, by_line(me))      # recorded while it was starting
+            ledger.add(late)
+    except OSError as e:
+        return f'{name} has every promise so far, but {PROMISES} could not be written ({e}): tell it yourself of any you record from now on'
+    return f"recorded while {name} was starting, so not in its brief: {', '.join(r['id'] for r in late)}. Send it a line" if late else None
+
+
+def role_trouble():
+    """What keeps the roles in the log from being read, or None: a role's promises go by it."""
+    try:
+        with open(LOG, 'rb') as f:
+            for n, raw in enumerate(f, 1):
+                if b'"dir": "role"' in raw:
+                    try:
+                        json.loads(raw)
+                    except ValueError:
+                        return f'line {n} of {LOG}, which says who took a role'
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        return f'the log, which says who holds which role ({LOG}: {e})'
+    return None
+
+
+def owed_section(owed, damaged):
+    """The promises a chain still owes as a section of a successor's brief (e1213-43, e1213-72), or ''. What can't be read
+    is said, never passed over."""
+    broken = [x for x in (
+        damaged and f"line{'s' if len(damaged) > 1 else ''} {', '.join(map(str, damaged[:20]))}{'…' if len(damaged) > 20 else ''} of {PROMISES}",
+        role_trouble()) if x]
     if not owed and not broken:
         return ''
     out = [f'\n\n## Still owed ({len(owed)} promises this chain of hand-offs recorded)\n'
@@ -2313,48 +2345,70 @@ def owed_section(me, closing):
         else:
             bare.append(f'{p.id} ({p.by})')
     if bare:
-        out.append(f'\nAnd {len(bare)} more, whole in `hive.py promises`: ' + ', '.join(bare))
+        out.append(f'\nAnd {len(bare)} more, whole in `hive.py promises`: ' + ', '.join(bare[:1000])
+                   + (f' and {len(bare) - 1000} that only it lists' if len(bare) > 1000 else ''))      # a command line has an end
     if broken:
         out.append('\nCould not be read, so look before you rely on this list: ' + '; '.join(broken))
     return re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', ' ', '\n'.join(out))      # a NUL can't go on a command line
 
 
-def pass_on(me, a, to, rec=None):
-    """What a session that is finished still owes goes to the one its debrief goes to (`to`; its parent without one), and to
-    the role that one holds. It stays on this session's own list too. A role's promises stay with the role, so a session
-    that holds one passes nothing on. `rec`: who writes it down, when that is another session (`close --moved-to`)."""
-    if not rec and roles_of(me.get('sessionId')):
-        return
-    owed = owed_by(me)[0]
-    kid = (parent_of(me) or {}) if not rec else {}
-    to = to or kid.get('parent')
-    if not owed or not to:
-        return
-    sid = next((r.get('sessionId') for r in registry().values() if r.get('name') == to), None) or (
-        kid.get('parentId') if to == kid.get('parent') else None)
-    roles = role_fields(roles_of(sid) if rec else [kid['route']] if kid.get('route') else [])
-    new = [p for p in owed if not any(h['name'] == to and h['id'] == sid for h in p.holders)]
-    by = {**stamp_of(me, a), **({'by': rec.get('name')} if rec else {})}
-    promises.add(PROMISES, [{'at': time.time(), 'dir': 'passed', 'id': p.id, **by, 'to': to, 'toId': sid, 'roles': roles} for p in new])
+def lead_roles(held):
+    """Those of its roles a session hands on with a successor of its own, so their promises stay with the role."""
+    return [r for r in held if desk_role([r]) or role_key(r, LEAD_ROLES)]
+
+
+def pass_on(me, a, to=None, rec=None):
+    """What a session that is finished still owes goes to the one its debrief goes to (`to`, else as `debrief` finds it), to
+    the role that one holds and to whoever took over from it. It stays on this session's own list too. A lead role's
+    promises stay with the role. `rec`: the session that closes `me`, which writes it down; then what `me` handed on is
+    with its successor and goes nowhere else. Raises OSError when the ledger can't be read or written."""
+    kid, who, reg = parent_of(me) or {}, asking(me), registry()
+    to = to or debrief_to(me)[0] or kid.get('parent')
+    ids = [r.get('sessionId') for r in reg.values() if r.get('name') == to]
+    to_id = kid.get('parentId') if kid.get('parentId') in ids else ids[0] if ids else (
+        (retired_named(to, reg) or {}).get('sessionId') or (kid.get('parentId') if to == kid.get('parent') else None))
+    roles = role_fields(lead_roles(roles_of(to_id)) if rec else [kid['route']] if kid.get('route') else [])
+    leads = {promises.role_tuple(r) for r in lead_roles(who.roles)}
+    by = {**by_line(me), **({'by': rec.get('name')} if rec else {})}
+    with promises.opened(PROMISES) as ledger:
+        owed = [p for p in ledger.owed(who) if not any(promises.role_tuple(r) in leads for h in p.holders for r in h['roles'])]
+        ledger.pass_after(who, owed, by)
+        if not to or (rec and ledger.after(who)):
+            return
+        new = ledger.passing(owed, to, to_id, by, roles)
+        ledger.add(new)
+        ledger.pass_after(promises.Session(to, to_id, [], who.others - {to_id}), owed, by)
     if new:
-        append(LOG, {'at': time.time(), 'dir': 'passed', **by, 'to': to, 'ids': [p.id for p in new],
-                     'first': short('; '.join(f'{p.id} {p.text}' for p in new), 300)})
+        there = next((r.get('cwd') for r in reg.values() if r.get('sessionId') == to_id), None)
+        append(LOG, {'at': time.time(), 'dir': 'passed', **by, **({'workspace': os.path.abspath(there)} if there else {}), 'to': to,
+                     'ids': [r['id'] for r in new], 'first': f"{len(new)}: {', '.join(r['id'] for r in new)}"})
 
 
 def owes_still(me, a):
     """Why `done` may not mark this session finished: it owes promises and has nobody to leave them with. None when it owes
-    none since it handed its work on, or is a sub-session, whose promises go to its parent here."""
+    none, handed its work on (then its successor has them), or is a sub-session, whose promises go to its parent here."""
+    with promises.opened(PROMISES) as ledger:
+        who = asking(me)
+        owed, handed = ledger.owed(who), ledger.after(who)
+        if handed:
+            ledger.pass_after(who, owed, by_line(me))
     kid = parent_of(me)
-    handed = max((k.get('at') or 0 for k in children() if handed_on(k) and (
-        k.get('successorOfId') == me.get('sessionId') or k.get('successorOf') == me.get('name'))), default=0)
-    owed = [p for p in owed_by(me)[0] if p.at > handed]      # its successor was told of the others
-    if not owed:
+    if owed and not handed and kid and not kid.get('successor') and not lead_roles(who.roles):
+        pass_on(me, a)
         return None
-    if kid and not kid.get('successor') and not roles_of(me.get('sessionId')):
-        pass_on(me, a, None)
+    if not owed or handed:
         return None
     return (f"Not marked: {me.get('name')} still owes {len(owed)}, and no successor or parent has them. Close each (`promise --done`), "
             'or hand off with `spawn --successor`:\n' + '\n'.join(promises.row(p) for p in owed))
+
+
+def holds_one_more(me, a, ledger, p):
+    """After a session recorded or took on a promise: its successors get it too, and a session that had finished has not."""
+    told = ledger.pass_after(asking(me), [p], by_line(me))
+    if told:
+        print(f"promise: you handed your work on, so {', '.join(told)} holds it too now, and was not told: send a line.", file=sys.stderr)
+    if (mark_of(me.get('sessionId')) or {}).get('dir') == 'done':
+        clear_mark(me, a, 'promise')
 
 
 def cmd_promise(a):
@@ -2362,53 +2416,60 @@ def cmd_promise(a):
         print('promise: give one of "<the job>", --done "<a done line>" or --take <id>; nothing was written.', file=sys.stderr)
         return 2
     me = writer(a)
+    held = roles_of(me.get('sessionId'))
     if a.take is not None:
-        p = promises.load(PROMISES)[0].get(a.take.strip())
-        if not p or p.closed:
-            print(f"promise: {a.take} is {'closed already' if p else 'no promise'}; nothing was written.", file=sys.stderr)
-            return 1
-        promises.add(PROMISES, [{'at': time.time(), 'dir': 'passed', 'id': p.id, **stamp_of(me, a), 'to': me.get('name'),
-                                 'toId': me.get('sessionId'), 'roles': role_fields(roles_of(me.get('sessionId')))}])
+        with promises.opened(PROMISES) as ledger:
+            p = ledger.found.get(a.take.strip())
+            if not p or p.closed:
+                print(f"promise: {a.take} is {'closed already' if p else 'no promise'}; nothing was written.", file=sys.stderr)
+                return 1
+            ledger.add(ledger.passing([p], me.get('name') or '?', me.get('sessionId'), by_line(me), role_fields(held)))
+            holds_one_more(me, a, ledger, p)
         print(promises.row(p))
         return 0
     if a.done is not None:
-        done, faults = promises.done_lines([(1, a.done.strip())])
+        done, faults = promises.done_lines(lines_of(a.done.strip('\r\n')))
         if not done and not faults:
             faults = [(1, 'no id', f'it is no done line: {promises.SHAPES}')]
-        owed, ledger, _, used = owed_by(me)
         cwd = me.get('cwd') if os.path.isdir(me.get('cwd') or '') else os.getcwd()
-        good, wrong = promises.check(done, ledger, {p.id for p in owed}, used, cwd, [HIVE], decisions_said())
+        with promises.opened(PROMISES) as ledger:
+            good, wrong = promises.check(done, ledger, {p.id for p in ledger.owed(asking(me))}, cwd, [HIVE], decisions_said())
+            if not faults and not wrong:
+                ledger.close(good, by_line(me), 'promise --done')
         for _, pid, why in faults + wrong:
             print(f'promise: not closed ({pid}): {why}', file=sys.stderr)
-        close_promises(me, good, 'promise --done')
+        if faults or wrong:
+            return 1
         for p, _, what in good:
             print(f'{p.id} closed: {what}')
-        return 1 if faults or wrong else 0
+        if not good:
+            print('It was closed already.')
+        return 0
     text = re.sub(r'[\s\x00-\x1f\x7f]+', ' ', a.text.encode('utf-8', 'replace').decode('utf-8')).strip()
     if not re.search(r'\w', text) or len(text) > promises.TEXT_CAP:
         print(f'promise: say the one job it is, in at most {promises.TEXT_CAP} characters (this is {len(text)}); nothing was written. '
               'Several jobs are several promises.', file=sys.stderr)
         return 2
-    held = roles_of(me.get('sessionId'))
     if own_script_check(held):
         print("promise: HIRE's Desk keeps what it owes in its hand-off, where desk.py checks it (e1213-43); nothing was written.", file=sys.stderr)
         return 1
-    print(promises.record(PROMISES, text, stamp_of(me, a), role_fields(held)))
+    with promises.opened(PROMISES) as ledger:
+        p = ledger.record(text, by_line(me), role_fields(held))
+        print(p.id, flush=True)
+        holds_one_more(me, a, ledger, p)
     return 0
 
 
 def cmd_promises(a):
-    if a.all:
-        ledger, damaged, _ = promises.load(PROMISES)
-        owed = [p for p in ledger.values() if not p.closed]
-    else:
-        owed, _, damaged, _ = owed_by(writer(a))
+    with promises.opened(PROMISES) as ledger:
+        owed = [p for p in ledger.found.values() if not p.closed] if a.all else ledger.owed(asking(writer(a)))
     for p in owed:
-        now = list(dict.fromkeys(h['name'] for h in p.holders[1:]))
-        print(promises.row(p) + (f" (with {', '.join(map(str, now))})" if a.all and now else ''))
-    if damaged:
-        print(f"Lines of {PROMISES} that can't be read: {', '.join(map(str, damaged))}", file=sys.stderr)
-    return 1 if damaged else 0
+        now = list(dict.fromkeys(h['name'] or h['id'] for h in p.holders[1:]))
+        print(promises.row(p) + (f" (with {', '.join(now)})" if a.all and now else ''))
+    broken = [x for x in (ledger.damaged and f"lines {', '.join(map(str, ledger.damaged))} of {PROMISES}", role_trouble()) if x]
+    if broken:
+        print('Could not be read: ' + '; '.join(broken), file=sys.stderr)
+    return 1 if broken else 0
 
 
 def map_at_spawn(me, state, text):
@@ -2809,7 +2870,7 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                                  "or any decision record's words: " + '; '.join(f'"{short(q, 80)}"' for q in off[:4])
                                  + ". Make sure each is his, word for word")
     checked, carried_warning, snapshot = None, None, None   # what a passing hand-off check said; carried lines let through
-    map_path, map_note, closing, owed_note = None, None, [], None
+    map_path, map_note, closed, owed_notes = None, None, [], []
     if successor:
         state, why, snapshot = state_file(state)
         if not why:
@@ -2821,14 +2882,11 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         if not why and own_script_check(roles_of(me.get('sessionId'))):
             why = changed_since(state, snapshot)   # a workspace check read the file itself: the same bytes, or not started
         if not why:
-            why, closing, owed_note = closed_by(me, state, snapshot.decode('utf-8', errors='replace'))
+            why = done_lines_refusal(me, state, snapshot.decode('utf-8', errors='replace'))
         if not why:   # last, since a map that passes is written to
             why, map_path, map_note = map_at_spawn(me, state, snapshot.decode('utf-8', errors='replace'))
         if why:
             return {'action': 'refused', 'reason': why}
-    # a crew session may hand its work on as an errand with a state file (handoff_record)
-    hands_on = successor or handoff_record({'state': state, 'successorOf': me.get('name'), 'name': name})
-    owed = owed_section(me, {p.id for p, _, _ in closing}) if hands_on else ''
     import fcntl
     my_name = me.get('name', '?')
     name = re.sub(r'[^A-Za-z0-9._-]+', '-', name).strip('-')[:40] or 'sub-session'
@@ -2951,8 +3009,15 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
             header = header.replace('\n\n## Brief\n\n', '\n' + lean_note(without) + '\n\n## Brief\n\n', 1)
             if 'Skill' in without:   # skills_rule's line names the tool this session starts without
                 header = header.replace(SKILL_LOAD, SKILL_READ, 1)
-        if owed:   # what its chain still owes (e1213-43, e1213-72)
-            brief = brief.rstrip('\n') + owed + '\n'
+        # What its chain still owes (e1213-43, e1213-72). A crew session may hand on as an errand with a state file.
+        hands_on = asked_successor or (on != 'codex' and handoff_record({'state': state, 'successorOf': my_name, 'name': name}))
+        if hands_on:
+            text = snapshot.decode('utf-8', errors='replace') if asked_successor else None
+            why, closed, owed = hand_promises_on(me, name, written, text, state)
+            if why:
+                return {'action': 'refused', 'reason': why}
+            brief = brief.rstrip('\n') + owed + '\n' if owed else brief
+            owed_notes.append(owed_heading_note(text or ''))
         mail = mailbox(my_name, me.get('sessionId'), before, written_at) if asked_successor and written_at else ''
         if mail:   # after the brief: what reached the predecessor since its state file (kit item (12nx)(b))
             brief = brief.rstrip('\n') + mail + '\n'
@@ -3014,10 +3079,8 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
                 update_child(kid['token'], remove=True)
                 return {'action': 'refused', 'reason': note + '; then ' + said}
             update_child(kid['token'], bgId=the_id, pending=None)
-    try:   # only now: a successor that did not start closes nothing
-        close_promises(me, closing, state)
-    except OSError as e:   # still listed next time
-        owed_note = f'the done lines could not be recorded in {PROMISES} ({e}), so those promises stay open: give them again'
+    if hands_on:
+        owed_notes.append(handed_to(me, name, kid.get('bgId') or kid.get('sessionId') or the_id))
     over = over_ceiling(me.get('sessionId'), held) if desk else []   # only a lead hears of its crew
     append(LOG, {'at': time.time(), 'dir': 'spawn', 'from': my_name, 'fromId': me.get('sessionId'),
                  'workspace': os.path.abspath(me.get('cwd') or os.getcwd()), 'to': name, 'kind': kind,
@@ -3059,10 +3122,10 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         out['wordsWarning'] = words_warning   # His words quotes the hive could not find as his (e1209-92)
     if map_note:
         out['mapNote'] = map_note
-    if closing:
-        out['promisesClosed'] = [p.id for p, _, _ in closing]
-    if owed_note:
-        out['promiseNote'] = owed_note
+    if closed:
+        out['promisesClosed'] = closed
+    if any(owed_notes):
+        out['promiseNote'] = '; '.join(filter(None, owed_notes))
     if carried_warning:
         out['carriedWarning'] = carried_warning   # lines carried from another session, let through (e1208-49)
     if over:
@@ -3940,7 +4003,11 @@ def mark_sent(me, a, text, to):
     only when no task is open (the check before sending refuses it otherwise; this covers a check that failed)."""
     kind = mark_kind(text)
     if kind == 'done' and not own_open_tasks(me):
-        pass_on(me, a, to)   # first: a session marked ready to close has nobody left to keep its promises
+        try:   # first: a session marked ready to close has nobody left to keep its promises
+            pass_on(me, a, to)
+        except OSError as e:
+            print(f'hive.py: not marked ready to close: {ledger_trouble(e)}', file=sys.stderr)
+            return
         set_mark(me, a, 'done', how='final debrief', to=to)
         close_map(me, a)
     elif kind == 'paused':
@@ -4220,8 +4287,11 @@ def close_one(a, out):
     if handed and on_screen(target.get('sessionId')):
         print(f'Not closed: {name} is on screen now.', file=sys.stderr)
         return 1
-    if moved:   # its promises go with its work
-        pass_on(target, a, moved, rec=me)
+    try:   # its promises go with its work, or to the one that closes it
+        pass_on(target, a, moved or me.get('name'), rec=me)
+    except OSError as e:
+        print(f'Not closed: {ledger_trouble(e)}', file=sys.stderr)
+        return 1
     failed = stop_session(target)
     if failed:
         print(f'Not closed: {failed}.', file=sys.stderr)
@@ -4432,8 +4502,11 @@ def close_asleep(a, me, reg):
     if not still_asleep(st):   # the last safe point: nothing reopened or resumed it while it was being checked
         print(f'Not closed: {name} changed while it was being checked; try again.', file=sys.stderr)
         return 1
-    if moved:   # its promises go with its work
-        pass_on({'sessionId': sid, 'name': name, 'cwd': st.get('cwd')}, a, moved, rec=me)
+    try:   # its promises go with its work, or to the one that closes it
+        pass_on({'sessionId': sid, 'name': name, 'cwd': st.get('cwd')}, a, moved or me.get('name'), rec=me)
+    except OSError as e:
+        print(f'Not closed: {ledger_trouble(e)}', file=sys.stderr)
+        return 1
     if unmarked:
         write_unmarked(unmarked, name, sid, st.get('cwd'), me)
     why += ' (asleep' + (', handed off' if (mark or {}).get('handoff') else '') + (f', {CANT_RUN}' if moved else '') + ')'
@@ -5232,7 +5305,7 @@ def cmd_note(a):
         return 1
     append(LOG, {'at': time.time(), 'dir': 'note', **stamp_of(me, a), 'text': text})
     if kind == 'done':
-        pass_on(me, a, None)
+        pass_on(me, a)
         set_mark(me, a, 'done', how='debrief note')
     elif kind == 'paused':
         mark_sent(me, a, text, to=None)
