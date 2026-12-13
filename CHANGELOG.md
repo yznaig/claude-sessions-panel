@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.51.0 — 2026-12-13
+**A session the hive closes stays on the panel until you remove it** (decision e1213-110). Before, when a parent, a desk or a kit lead ran `hive.py close`, the row went straight into Removed, or left the panel if it was crew, so its ASKED and NOW could only be read after the fact.
+- It now keeps its row, red, `closed by <name>`. Its dot still opens ASKED and NOW, and the row survives a VS Code restart. **✕** removes it as usual: a crew one is cut, any other goes into Removed.
+- This covers every way a session gets closed: a `claude --bg` sub-session, a VS Code session that ended while the window ran, one filed in a folder, and a crew session the hive closed after it handed off. A crew session that handed off but was never closed still leaves by itself, as before.
+- The desk's closing is unchanged: the process is still stopped, so a kept row costs no memory. Clicking the row opens the session again.
+- 221 tests; the five new ones fail on 0.50.1.
+
 ## session-trail 0.37.0 and codex/reader — 2026-12-13
 **One question to the other model, in one call** (decision e1211-59; codex-panel plan step 5). The extension is unchanged.
 - **`codex/reader --on codex|claude --cwd <folder>`** takes a brief on stdin and prints a report, in one shape from either agent (answer, findings with their evidence, not checked), so one brief can go to both. Claude Code sessions are told of it in their startup list; a Codex session has it as its `reader` tool.

@@ -39,6 +39,8 @@
   function label(r) {
     if (r.closed) return '✓ closed';
     if (r.stopping) return 'stopping…';
+    // Closed through the hive (its parent, a desk, a kit lead): kept until you remove it (e1213-110).
+    if (r.closedBy && (r.status === 'asleep' || r.status === 'offline')) return 'closed by ' + r.closedBy;
     if (r.status === 'asleep' && r.attention === 'waiting') return (r.waitingFor ? 'needs you: ' + r.waitingFor : 'needs you') + ' · asleep';
     if (r.status === 'asleep') return r.attention === 'ready' ? 'ready · asleep' : r.attention === 'relayed' ? 'recap at ' + r.relayedTo + ' · asleep'
       : r.attention === 'closable' ? 'ready to close · asleep' : r.attention === 'paused' ? 'paused · asleep' : 'asleep';
@@ -258,8 +260,8 @@
     const d = el('div', 'row ' + (r.attention || '') + (r.closed ? ' closedRow' : '') + (offline ? ' offlineRow' : '') + (asleep || r.stopping ? ' asleepRow' : '') + (r.dismissed ? ' dismissedRow' : ''));
     // The name other sessions know it by (myapp-17), when it isn't just the title shown.
     const known = r.handle && r.handle !== r.name ? (offline || asleep ? 'Was ' : '') + r.handle + '\n' : '';
-    d.title = known + r.cwd + '\n' + r.id + (offline ? '\nNot running: click to reopen' : '') +
-      (asleep ? (r.retired ? '\nAsleep: Claude Code stopped it after an hour ' + (r.retired === 'idle' ? 'idle' : 'waiting on you') + '. Click to open it; the conversation resumes. A message from another session wakes it.' : '\nAsleep: its process was stopped to free memory. Click to wake it; the conversation resumes.') : '') +
+    d.title = known + r.cwd + '\n' + r.id + (r.closedBy ? '\nClosed by ' + r.closedBy + ' through the hive. It stays here until you remove it with ✕; clicking the row opens it again.' : '') + (offline ? '\nNot running: click to reopen' : '') +
+      (asleep && !r.closedBy ? (r.retired ? '\nAsleep: Claude Code stopped it after an hour ' + (r.retired === 'idle' ? 'idle' : 'waiting on you') + '. Click to open it; the conversation resumes. A message from another session wakes it.' : '\nAsleep: its process was stopped to free memory. Click to wake it; the conversation resumes.') : '') +
       (r.status === 'watching' ? '\nWatching' + (r.watchingFor ? ': ' + r.watchingFor : ' a background command') + '. It carries on by itself when that finishes.' : '');
     // The dot opens and closes the row's lines (ASKED, NOW, your note); it is the big dot while open.
     // Right-click it for its color. A click anywhere else on the row opens the session.

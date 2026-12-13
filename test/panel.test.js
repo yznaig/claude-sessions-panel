@@ -2672,7 +2672,7 @@ withHarness('a closed name from before the failed job began does not hide it', a
   eq(h.row('old').status, 'offline');
 });
 
-// ---- finished crew sessions leave; closed sessions are not read as asleep (e1208-24) ----------
+// ---- finished crew sessions leave; closed sessions keep their rows until you remove them (e1208-24, e1213-110) ----
 
 // `hive.py close` as it logs it: `by` closed `name`.
 function hiveClosed(h, name, regName, by = 'kit-lead-9', as = 'its parent') {
@@ -2683,18 +2683,23 @@ function successorOf(h, next, name, regName) {
   h.hiveChild(next, 'kit-lead-9', { state: '/work/state.md', successorOf: regName, successorOfId: h.id(name) });
 }
 
-withHarness('a crew session the hive closed leaves the panel, though its job record still says done', async h => {
+withHarness('a crew session the hive closed keeps its row, red and saying who closed it, until you remove it (e1213-110)', async h => {
   const s = h.session('b1close', { bg: true, regName: 'runner-builder-b1', transcript: [L.stamped('Debrief sent.', h.now)] });
   h.start();
   bgJob(h, 'b1close', { state: 'done', needs: '' });
   h.hiveMark('b1close', 'done', { how: 'final debrief' });
   await s.end(); h.step(); h.step(31e3);
   eq(h.row('b1close').attention, 'closable', 'before the close: ready to close, asleep');
+  eq(h.row('b1close').closedBy, '', 'not closed yet');
   hiveClosed(h, 'b1close', 'runner-builder-b1');
-  h.step();
-  eq(h.row('b1close'), undefined, 'closed: gone, not into Removed');
+  h.step(); h.step(31e3);
+  eq(h.row('b1close').attention, 'closable', 'closed: still on the list, red');
+  eq(h.row('b1close').closedBy, 'kit-lead-9');
+  eq(h.row('b1close').dismissed, false);
   h.restart();
-  eq(h.row('b1close'), undefined, 'still gone after a restart');
+  eq(h.row('b1close').closedBy, 'kit-lead-9', 'still there after a restart');
+  await h.send({ type: 'dismiss', id: s.id }); h.step();
+  eq(h.row('b1close'), undefined, 'your X: gone (the crew leaves no row in Removed)');
 });
 
 withHarness('a closed session opened again since its close is no longer read as closed', async h => {
@@ -2708,18 +2713,30 @@ withHarness('a closed session opened again since its close is no longer read as 
   eq(h.row('b2again').status, 'asleep');
 });
 
-withHarness('any other session the hive closed goes into Removed once, and brought back it stays', async h => {
+withHarness('any other session the hive closed keeps its row until your X puts it into Removed (e1213-110)', async h => {
   const s = h.session('kidclose', { bg: true, transcript: [L.stamped('Debrief sent.', h.now)] });
   h.start();
   bgJob(h, 'kidclose', { state: 'done', needs: '' });
   h.hiveMark('kidclose', 'done', { how: 'final debrief' });
   hiveClosed(h, 'kidclose', 'kidclose', 'desk-88');
-  await s.end(); h.step(); h.step(31e3);
-  eq(h.row('kidclose').dismissed, true, 'in Removed');
-  await h.send({ type: 'restore', id: s.id }); h.step(); h.step();
-  eq(h.row('kidclose').dismissed, false, 'brought back');
-  h.step(31e3);
-  eq(h.row('kidclose').dismissed, false, 'and it stays');
+  await s.end(); h.step(); h.step(31e3); h.step(H);
+  eq(h.row('kidclose').dismissed, false, 'still listed');
+  eq(h.row('kidclose').closedBy, 'desk-88'); eq(h.row('kidclose').attention, 'closable');
+  await h.send({ type: 'dismiss', id: s.id }); h.step(31e3);
+  eq(h.row('kidclose').dismissed, true, 'in Removed once you remove it');
+  await h.send({ type: 'restore', id: s.id }); h.step(); h.step(31e3);
+  eq(h.row('kidclose').dismissed, false, 'brought back, it stays');
+});
+
+withHarness('a session the hive closed while VS Code ran keeps its row though it ended here (e1213-110)', async h => {
+  const s = h.session('vskid', { transcript: [L.stamped('Debrief sent.', h.now)] });
+  const t = h.session('vsother', { transcript: [L.stamped('Done.', h.now)] });
+  h.start();
+  h.hiveMark('vskid', 'done', { how: 'final debrief' });
+  hiveClosed(h, 'vskid', 'vskid', 'desk-112');
+  await s.end(); await t.end(); h.step(); h.step(31e3); h.step(60e3);
+  eq(h.row('vskid').status, 'offline'); eq(h.row('vskid').closedBy, 'desk-112'); eq(h.row('vskid').attention, 'closable');
+  eq(h.row('vsother'), undefined, 'one nobody closed that you ended here still leaves, as before');
 });
 
 withHarness('a crew session that handed its work to a successor leaves once it stops, asleep or not running', async h => {
@@ -2776,7 +2793,7 @@ withHarness('a Desk that handed off is left as it was: asleep, never hidden', as
   eq(h.row('d1desk').status, 'asleep'); eq(h.row('d1desk').dismissed, false);
 });
 
-withHarness('a filed session the hive closed goes into Removed even when only its folder still holds it', async h => {
+withHarness('a filed session the hive closed stays in its folder (e1213-110)', async h => {
   const f = h.session('filedkid', { transcript: [L.stamped('Debrief sent.', h.now)] });
   h.start();
   h.answers.push('Later'); await h.send({ type: 'newFolder', id: f.id });
@@ -2785,20 +2802,18 @@ withHarness('a filed session the hive closed goes into Removed even when only it
   eq(h.row('filedkid').folder, 'Later');
   hiveClosed(h, 'filedkid', 'filedkid', 'desk-88');
   h.step();
-  eq(h.row('filedkid').dismissed, true);
+  eq(h.row('filedkid').dismissed, false); eq(h.row('filedkid').folder, 'Later'); eq(h.row('filedkid').closedBy, 'desk-88');
 });
 
-withHarness('a closed session brought back from Removed stays back after the auto-close list forgets it', async h => {
-  const s = h.session('kidback', { bg: true, transcript: [L.stamped('Debrief sent.', h.now)] });
+withHarness('a crew session the hive closed after it handed off keeps its row too (e1213-110)', async h => {
+  const k = h.session('k6closed', { bg: true, regName: 'kit-lead-6', transcript: [L.stamped('Handed off.', h.now)] });
   h.start();
-  bgJob(h, 'kidback', { state: 'done', needs: '' });
-  hiveClosed(h, 'kidback', 'kidback', 'desk-88');
-  await s.end(); h.step(); h.step(31e3);
-  eq(h.row('kidback').dismissed, true);
-  await h.send({ type: 'restore', id: s.id }); h.step();
-  await h.globalState.update('claudeSessions.autoClosed', []);   // the 300-entry list rolled over
-  h.restart(); h.step();
-  eq(h.row('kidback').dismissed, false);
+  bgJob(h, 'k6closed', { state: 'done', needs: '' });
+  h.hiveMark('k6closed', 'done', { how: 'handed off to kit-lead-7', handoff: true, successorName: 'kit-lead-7' });
+  successorOf(h, 'kit-lead-7', 'k6closed', 'kit-lead-6');
+  hiveClosed(h, 'k6closed', 'kit-lead-6', 'kit-lead-7', 'the kit-lead for runner (handed off)');
+  await k.end(); h.step(); h.step(31e3);
+  eq(h.row('k6closed').closedBy, 'kit-lead-7'); eq(h.row('k6closed').attention, 'closable');
 });
 
 withHarness('a running crew session that handed off reads ready to close while it still watches', h => {

@@ -43,7 +43,6 @@ const KEYS = {
   colors: 'claudeSessions.colors',
   notes: 'claudeSessions.notes',
   carriedOn: 'claudeSessions.carriedOn',
-  closeRestored: 'claudeSessions.closeRestored',
 };
 // A session of this window's folder that stops while VS Code keeps running was ended on purpose and
 // leaves the saved list after this long; when VS Code itself closes, the panel is gone well before.
@@ -133,9 +132,9 @@ class Saved {
   }
   entry(id) { return this.known.get(id); }
   // Stopped while this window kept running: ended on purpose, so not shown as "not running".
-  // Not when the panel put it to sleep, or Claude Code retired a background session after an hour at its
-  // prompt (waiting on you, or idle): those keep their place.
-  endedHere(id, cwd, liveIds) { return this.ranHere.has(id) && !liveIds.has(id) && this.scope.owns(cwd) && !this.isAsleep(id); }
+  // Not when the panel put it to sleep, Claude Code retired a background session after an hour at its
+  // prompt (waiting on you, or idle), or the hive closed it (e1213-110): those keep their place.
+  endedHere(id, cwd, liveIds) { return this.ranHere.has(id) && !liveIds.has(id) && this.scope.owns(cwd) && !this.isAsleep(id, cwd); }
 
   // Rebuild after a look at the registry. `live`: [{ entry, keep }] for each running session.
   rebuild({ live, liveIds, isRemoved, isClosed, isGhost = () => false, now }) {
@@ -457,7 +456,7 @@ class SessionList {
     this.notes = new Notes(store);
     this.carriedOn = new CarriedOn(store);
     this.stuck = new Map(); // pid -> when a stop of it did not take
-    this.saved = new Saved(store, scope, carried, upgrade, id => this.asleep.has(id) || !!this.parkedJob(id));
+    this.saved = new Saved(store, scope, carried, upgrade, (id, cwd) => this.asleep.has(id) || !!this.parkedJob(id) || this.closedOff(id, cwd));
     this.folders = new Folders(store);
   }
 
@@ -601,7 +600,6 @@ class SessionList {
     }));
     const isGhost = (id, e) => e.codex || (now - (e.since || e.startedAt || 0) > GHOST_MS && !this.transcripts.readTranscript({ sessionId: id, cwd: e.cwd }).file);
     const gone = this.carryOn(regs, now);
-    this.closedToRemoved();
     this.saved.rebuild({ live, liveIds: this.liveIds, isRemoved: id => this.removed.has(id) || gone.has(id), isClosed, isGhost, now });
     this.folders.track(live.map(x => x.entry), this.liveIds, isClosed);
     this.fileByArea(regs, now);
@@ -624,45 +622,18 @@ class SessionList {
     const closedNameAt = n => (this.hive && this.hive.closedNameAt ? this.hive.closedNameAt(n) : 0);
     return !!e && this.failedSpent(e.id, [e.handle], closedNameAt);
   }
-  // A stopped crew session that is finished leaves the panel, not into Removed: the hive closed it, or it handed
-  // its work to a successor (its hand-off mark, or a successor's record naming it). One that died with nobody
-  // carrying its work keeps its row.
+  // A stopped crew session that handed its work to a successor leaves the panel, not into Removed (its hand-off
+  // mark, or a successor's record naming it). One the hive closed keeps its row until you remove it (e1213-110),
+  // and one that died with nobody carrying its work keeps its row too.
   crewFinished(e) {
     if (!crewStart(this.crewStarts(), [e.handle, e.name])) return false;
-    if (this.closedOff(e.id, e.cwd)) return true;
+    if (this.closedOff(e.id, e.cwd)) return false;
     const cut = this.crewStarts();
     return !!(this.hive && this.hive.handedOff && this.hive.handedOff(e.id, [e.handle, e.name], n => crewStart(cut, [n])));
   }
-  // Any other session the hive closed (a sub-session its parent closed) goes into Removed once, where a click
-  // brings it back; brought back, it stays.
-  // A close a restore overrode is kept apart (claudeSessions.closeRestored, id -> the close's time), so the
-  // capped auto-close list can't forget it.
-  closedToRemoved() {
-    if (!this.hive || !this.hive.closedAt) return;
-    const cut = this.crewStarts();
-    const restored = new Map(this.store.get(KEYS.closeRestored, []));
-    const seen = new Set();
-    const entries = [...this.saved.known.values(), ...[...this.folders.filed.values()].map(f => f.entry)];
-    for (const e of entries) {
-      if (!e || !e.id || seen.has(e.id)) continue;
-      seen.add(e.id);
-      if (this.liveIds.has(e.id) || this.removed.has(e.id) || (!this.saved.listed.has(e.id) && !this.folders.of(e.id))) continue;
-      if (crewStart(cut, [e.handle, e.name])) continue;
-      const at = this.hive.closedAt(e.id);
-      const key = `closed:${e.id}:${at}`;
-      if (!at || (restored.get(e.id) || 0) >= at || this.autoClosed.has(key) || !this.closedOff(e.id, e.cwd)) continue;
-      if (!this.saved.known.has(e.id)) this.saved.known.set(e.id, e);   // filed only: kept so Removed can show it
-      this.dismiss(e.id);
-      this.markAutoClosed(key);
-    }
-  }
-  // Brought back from Removed: a close of it the hive logged stays overridden.
-  keepRestored(id) {
-    const at = this.hive && this.hive.closedAt ? this.hive.closedAt(id) : 0;
-    if (!at) return;
-    const m = new Map(this.store.get(KEYS.closeRestored, []));
-    m.delete(id); m.set(id, at);
-    void this.store.update(KEYS.closeRestored, [...m].slice(-500));
+  // Who closed a stopped session through the hive (its parent, a desk, a kit lead), or '' (e1213-110).
+  closedByOf(id, cwd) {
+    return this.closedOff(id, cwd) && this.hive.closedBy ? this.hive.closedBy(id) || 'the hive' : '';
   }
 
   // ---- resumed under a new id (lineage.js) ----
@@ -866,7 +837,7 @@ class SessionList {
     this.saved.drop(id);
     this.folders.unfile(id);
   }
-  restore(id) { if (this.removed.delete(id)) { this.keepRestored(id); this.saved.list(id, this.liveIds); } }
+  restore(id) { if (this.removed.delete(id)) this.saved.list(id, this.liveIds); }
 
   // A stopped session coming out of a folder joins the saved list (see Saved.adopt).
   toMain(id, entry) {
@@ -933,11 +904,13 @@ class SessionList {
     // Retired by Claude Code after an hour at its prompt: asleep, blue with its question if it asked one.
     const job = a ? null : this.parkedJob(e.id);
     if (job) return this.parkedRow(e, dismissed, job, { kept, parked, colors, notes });
+    // Closed by the hive: its row stays (e1213-110), red by its ready-to-close mark, saying who closed it.
+    const closedBy = this.closedByOf(e.id, e.cwd);
     let attention = a && a.ready && !dismissed ? 'ready' : null;
-    const mark = a && !dismissed ? this.markOf({ sessionId: e.id }) : null;
+    const mark = (a || closedBy) && !dismissed ? this.markOf({ sessionId: e.id }) : null;
     const relayedTo = attention && !mark ? this.relayOf({ sessionId: e.id, cwd: e.cwd }) : null;
     if (relayedTo) attention = 'relayed';
-    attention = (a && this.marked(attention, 'asleep', mark)) || attention;
+    attention = ((a || closedBy) && this.marked(attention, 'asleep', mark)) || attention;
     return {
       id: e.id, pid: null, name: this.transcripts.displayName({ sessionId: e.id, cwd: e.cwd, name: e.name }), cwd: e.cwd,
       repo: path.basename(e.cwd) || '?', status: a ? 'asleep' : 'offline', attention, dismissed, handle: e.handle || '',
@@ -945,7 +918,7 @@ class SessionList {
       keep: kept.has(e.id), stopping: false, canStop: !!a, parked: parked.has(e.id),
       ...this.dotColor(e.id, colors.get(e.id), [e.handle, this.transcripts.displayName({ sessionId: e.id, cwd: e.cwd, name: e.name })]),
       cost: attention === 'ready' ? this.transcripts.replyCost(this.transcripts.readTranscript({ sessionId: e.id, cwd: e.cwd }).reply) : null,
-      relayedTo: relayedTo || '', pausedFor: attention === 'paused' ? mark.what : '', note: notes.get(e.id) || '',
+      relayedTo: relayedTo || '', pausedFor: attention === 'paused' ? mark.what : '', note: notes.get(e.id) || '', closedBy,
     };
   }
 
@@ -978,6 +951,7 @@ class SessionList {
       ...this.dotColor(e.id, colors.get(e.id), [e.handle, name]),
       cost: attention === 'ready' ? this.transcripts.replyCost(this.transcripts.readTranscript(rec).reply) : null,
       relayedTo: relayedTo || '', pausedFor: attention === 'paused' ? mark.what : '', note: notes.get(e.id) || '',
+      closedBy: this.closedByOf(e.id, e.cwd),
     };
   }
 
