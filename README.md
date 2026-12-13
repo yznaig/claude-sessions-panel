@@ -74,6 +74,8 @@ Focusing a session calls the Claude Code extension's own `claude-vscode.editor.o
 | `usage.js` | The Usage view. |
 | `media/` | The webviews' scripts and styles. |
 | `codex/codex-shared` | One Codex server for every Codex session on the machine, and how VS Code joins it. Run from the checkout, not packaged. |
+| `codex/claude-hooks` | Claude Code's guards and rules for the sessions on that server. |
+| `codex/hive-tools` | The session hive as tools for those sessions. |
 
 ### Tests
 
@@ -94,13 +96,19 @@ For later versions, press **↻ Reload Panel** instead of reloading the window. 
 
 VS Code's Codex extension normally starts a private server per window, so a Codex session started anywhere else is out of its sight. `codex/codex-shared` runs one server (the user unit `codex-shared`, on the login in `~/.codex-hire`) and joins every window to it: a session started in the background opens in VS Code while it works, and you and other sessions can both write in it.
 
-Set `chatgpt.cliExecutable` in VS Code's user settings to the checkout's `codex/codex-shared`, then reload the window. The server starts when something needs it, runs the newest Codex on the machine (the extension's, or one unpacked in `~/.local/share/codex/<version>`), and is replaced by a newer one when nothing uses it. If it can't start, the window gets its private server back. To undo it all, remove the setting and reload.
+Set `chatgpt.cliExecutable` in VS Code's user settings to the checkout's `codex/codex-shared`, then reload the window. The server starts when something needs it, runs the newest Codex on the machine (the extension's, or one unpacked in `~/.local/share/codex/<version>`), and is replaced by a newer one when nothing uses it. If it can't start, the window gets a private server back, with the same guards. To undo it all, remove the setting and reload.
 
 Sessions on that server are rows in the panel, with a `>_` on the dot where a Claude session has an orange burst: running, needs you (a permission or a question), response ready, with the same sounds, folders, colors, notes and ASKED / NOW lines. Click one and it opens where Claude sessions do (*Preferred Location*): in the Codex sidebar, or as a tab. The first time, VS Code asks whether to allow Codex to open the link; tick "Do not ask me again". A window that started before the setting still runs its own Codex server and can't open them, so the click offers to reload it. The ✕ on a working one asks, then interrupts its turn. A Codex session has no process to stop or put to sleep, so it is simply idle when nothing happens in it, until you remove it. Search and Alt+Q cover Claude sessions only.
 
 The panel reads them from `~/.claude/codex-sessions/<id>.json`, which the unit `codex-shared-register` writes for as long as the server runs, with VS Code open or not. A session you only opened to read leaves the list when Codex closes it; one that did a turn stays until it is archived, deleted, or quiet for 30 days.
 
-A Codex session on that server is also in the [session hive](#sessions-that-know-about-each-other-session-hive): Claude Code sessions list it, message it and start one (`hive.py spawn --on codex`) by name, and it has the hive as tools (`peers`, `send`, `debrief`, `spawn`, `decide`, `note`, `log`) from `codex/hive-tools`. Codex asks you before each `spawn`. The tools come with the shared server only; Codex run any other way on that login does not see them. A change to them reaches a server that is already running once nothing is connected to it; `systemctl --user stop codex-shared`, then Reload Window, does it at once.
+A Codex session on that server is also in the [session hive](#sessions-that-know-about-each-other-session-hive): Claude Code sessions list it, message it and start one (`hive.py spawn --on codex`) by name, and it has the hive as tools (`peers`, `send`, `debrief`, `spawn`, `close`, `decide`, `note`, `log`) from `codex/hive-tools`. Codex asks you before each `spawn`. The tools come with the shared server only; Codex run any other way on that login does not see them. A change to them reaches a server that is already running once nothing is connected to it; `systemctl --user stop codex-shared`, then Reload Window, does it at once.
+
+**Your Claude Code guards and rules hold in Codex too.** The server runs `codex/claude-hooks` before every shell command and patch. It reads Claude Code's own settings files, live, and runs the `PreToolUse` hooks and the `ask` and `deny` permission rules it finds there; at the start of a session it hands over `CLAUDE.md`, what it imports and the rules folder. There is no second copy to keep in step, and the project's files count only in a folder you trusted in Claude Code.
+- A command that Claude Code would ask you about is refused in Codex, whose hooks can't ask; the session is told to bring it to you.
+- Codex skips a hook it wasn't told to trust without saying so. `codex-shared` therefore reads each hook's fingerprint before a start, and a server whose guards don't all read `trusted` is not used. `codex-shared --status` shows them; `codex/claude-hooks --list <folder>` shows which hooks and rules a session there gets.
+- What Codex types into a command that already runs passes no hook, so starting a bare shell is refused.
+- Not carried over: `PostToolUse`, `UserPromptSubmit` and `Stop` hooks, and hooks inside plugins, except the session hive's check that two sessions don't edit one file.
 
 ## Companion mod: session-trail
 
