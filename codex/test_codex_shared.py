@@ -30,6 +30,7 @@ class FakeServer:
     def __init__(self, path, version='1.2.3', also=None, guards=None):
         """`guards` is what `hooks/list` says each of codex-shared's hooks is; none is named without it."""
         self.got, self.version, self.also, self.guards = [], version, also, guards
+        self.joined, self.path = [], path
         self.s = socket.socket(socket.AF_UNIX)
         self.s.bind(path)
         self.s.listen()
@@ -41,7 +42,20 @@ class FakeServer:
                 c, _ = self.s.accept()
             except OSError:
                 return
+            self.joined.append(c)
             threading.Thread(target=self.quietly, args=(c,), daemon=True).start()
+
+    def say(self, msg):
+        """To whoever joined last."""
+        self.joined[-1].sendall(self.frame(json.dumps(msg).encode()))
+
+    def close(self):
+        os.unlink(self.path)
+        for s in [self.s, *self.joined]:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def quietly(self, c):
         try:
@@ -71,8 +85,14 @@ class FakeServer:
                 continue
             d = json.loads(data)
             self.got.append(d)
+            if d.get('method') == 'never answered' or 'method' not in d:
+                continue
             if 'id' in d:
                 res = {'userAgent': f'x/{self.version} (Linux)'} if d['method'] == 'initialize' else {'echo': d['params']}
+                if d['method'] == 'thread/backgroundTerminals/list':
+                    res = {'data': [{'command': 'x', 'processId': '1'}] if d['params']['threadId'] == 'left a command' else []}
+                if d['method'] in ('thread/start', 'thread/resume'):
+                    res = {'thread': {'id': d['params'].get('threadId', 'new')}}
                 if d['method'] == 'hooks/list':
                     res = {'data': [{'hooks': [{'eventName': e, 'command': HERE + '/claude-hooks', 'trustStatus': self.guards}
                                                for e in ('preToolUse', 'permissionRequest', 'sessionStart', 'subagentStart')
@@ -131,7 +151,7 @@ class Shared(unittest.TestCase):
         FakeServer(self.m.SOCK, version, guards=guards)
         calls = []
         self.m.launch = lambda: calls.append(1)
-        self.m.Client.sessions = lambda c: [{'status': {'type': s}} for s in sessions]
+        self.m.Client.sessions = lambda c: [{'id': s, 'status': {'type': s}} for s in sessions]
         self.lock = self.m.ensure()
         return len(calls)
 
@@ -152,11 +172,39 @@ class Shared(unittest.TestCase):
     def test_an_older_server_stays_while_a_session_works(self):
         self.assertEqual(self.launches('0.177.0', ['idle', 'active']), 0)
 
-    def test_an_older_server_stays_while_something_is_connected(self):
+    def test_an_older_server_stays_while_a_command_it_left_runs(self):
+        self.assertEqual(self.launches('0.177.0', ['left a command']), 0)
+
+    def test_an_older_server_waits_for_who_is_busy_with_it(self):
         import fcntl
         other = open(self.m.LOCK, 'a')
         fcntl.flock(other, fcntl.LOCK_SH)
-        self.assertEqual(self.launches('0.177.0', ['idle']), 0)
+        FakeServer(self.m.SOCK, '0.177.0', guards='trusted')
+        done = []
+        self.m.launch = lambda: done.append(1)
+        self.m.Client.sessions = lambda c: []
+        t = threading.Thread(target=self.m.ensure, daemon=True)
+        t.start()
+        t.join(1)
+        self.assertEqual(done, [])
+        other.close()
+        t.join(10)
+        self.assertEqual(done, [1])
+
+    def test_many_at_once_start_one_server(self):
+        calls, locks = [], []
+
+        def launch():
+            calls.append(1)
+            self.m.time.sleep(0.3)
+            FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
+        self.m.launch = launch
+        ts = [threading.Thread(target=lambda: locks.append(self.m.ensure()), daemon=True) for _ in range(5)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(20)
+        self.assertEqual((len(calls), len(locks)), (1, 5))  # and all keep theirs at once
 
     def test_no_server_is_started(self):
         calls = []
@@ -164,20 +212,92 @@ class Shared(unittest.TestCase):
         self.m.ensure()
         self.assertEqual(len(calls), 1)
 
-    def test_the_bridge_joins_stdin_and_stdout_to_the_server(self):
-        srv = FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
-        code = (f'import importlib.machinery as a, importlib.util as b, sys\n'
+    def vs_code(self):
+        """The bridge as VS Code runs it. Whoever starts a server from it only waits for the test's next one."""
+        code = (f'import importlib.machinery as a, importlib.util as b, sys, time, os\n'
                 f'sys.dont_write_bytecode = True\n'
                 f'l = a.SourceFileLoader("s", {SCRIPT!r}); m = b.module_from_spec(b.spec_from_loader("s", l)); l.exec_module(m)\n'
                 f'm.PLACES = ({self.dir.name + "/*/codex"!r},); m.Client.sessions = lambda c: []; m.start_register = lambda: None\n'
+                f'def launch():\n'
+                f'    for _ in range(100):\n'
+                f'        if os.path.exists(m.SOCK): return\n'
+                f'        time.sleep(0.05)\n'
+                f'    raise m.Down("no server came")\n'
+                f'm.launch = launch\n'
                 f'm.main(["app-server", "--analytics-default-enabled"])')
-        p = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        p = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: [p.kill(), p.wait(), p.stdin.close(), p.stdout.close(), p.stderr.close()])
+        return p
+
+    def test_the_bridge_outlives_its_server(self):
+        srv = FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
+        p = self.vs_code()
+
+        def say(*msgs):
+            for m in msgs:
+                p.stdin.write(json.dumps(m) + '\n')
+            p.stdin.flush()
+
+        def hear():
+            return json.loads(p.stdout.readline())
+        hello = {'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'vs'}}}
+        say(hello, {'method': 'initialized'}, {'id': 2, 'method': 'thread/resume', 'params': {'threadId': 'a', 'model': 'm', 'history': []}},
+            {'id': 3, 'method': 'thread/resume', 'params': {'threadId': 'b'}}, {'id': 4, 'method': 'thread/unsubscribe', 'params': {'threadId': 'b'}})
+        self.assertEqual([hear()['id'] for _ in range(4)], [1, 2, 3, 4])
+        turn = {'id': 't1', 'items': [], 'status': 'inProgress'}
+        srv.say({'method': 'turn/started', 'params': {'threadId': 'a', 'turn': turn}})
+        srv.say({'id': 0, 'method': 'item/commandExecution/requestApproval', 'params': {'threadId': 'a'}})
+        self.assertEqual([hear().get('id') for _ in range(2)], [None, 0])
+        say({'id': 5, 'method': 'never answered', 'params': {}})
+        while {'id': 5, 'method': 'never answered', 'params': {}} not in srv.got:
+            self.m.time.sleep(0.01)
+
+        srv.close()
+        new = FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
+        self.assertEqual(hear(), {'method': 'serverRequest/resolved', 'params': {'threadId': 'a', 'requestId': 0}})
+        self.assertEqual(hear()['params']['turn'], {**turn, 'status': 'interrupted'})
+        self.assertEqual(hear()['params']['status'], {'type': 'idle'})
+        self.assertEqual((lambda d: (d['id'], 'error' in d))(hear()), (5, True))
+
+        say({'id': 0, 'result': {'decision': 'accept'}}, {'id': 6, 'method': 'x', 'params': {}})  # a click that came too late
+        self.assertEqual(hear(), {'id': 6, 'result': {'echo': {}}})
+        got = [d for d in new.got if d.get('method') != 'hooks/list' and d.get('params', {}).get('clientInfo', {}).get('name') != 'session_hive']
+        got = [d for d in got if d != {'method': 'initialized'}]
+        self.assertEqual(got, [hello, {'id': 'codex-shared', 'method': 'thread/resume', 'params': {
+            'threadId': 'a', 'model': 'm', 'excludeTurns': True}}, {'id': 6, 'method': 'x', 'params': {}}])
+
+        new.say({'id': 0, 'method': 'item/commandExecution/requestApproval', 'params': {'threadId': 'a'}})
+        asked = hear()['id']
+        self.assertNotEqual(asked, 0)  # so the late click could not have answered this one
+        say({'id': asked, 'result': {'decision': 'accept'}})
+        new.say({'method': 'serverRequest/resolved', 'params': {'threadId': 'a', 'requestId': 0}})
+        self.assertEqual(hear()['params']['requestId'], asked)
+        self.assertIn({'id': 0, 'result': {'decision': 'accept'}}, new.got)
+        p.stdin.close()
+        self.assertEqual(p.wait(10), 0)
+
+    def test_the_bridge_gives_up_on_servers_that_keep_closing(self):
+        srv = FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
+        p = self.vs_code()
+        for i in range(self.m.Bridge.AGAIN):
+            p.stdin.write(json.dumps({'id': i, 'method': 'x', 'params': {}}) + '\n')
+            p.stdin.flush()
+            while 'result' not in json.loads(p.stdout.readline()):
+                pass
+            srv.close()
+            srv = FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
+        self.assertEqual(p.wait(20), 1)
+        self.assertIn('the shared server closed', p.stderr.read())
+
+    def test_the_bridge_joins_stdin_and_stdout_to_the_server(self):
+        srv = FakeServer(self.m.SOCK, '0.177.3', guards='trusted')
+        p = self.vs_code()
         p.stdin.write('{"id":7,"method":"hello","params":{"a":1}}\n')
         p.stdin.flush()
         self.assertEqual(json.loads(p.stdout.readline()), {'id': 7, 'result': {'echo': {'a': 1}}})
         p.stdin.close()
         self.assertEqual(p.wait(10), 0)
-        p.stdout.close()
         self.assertIn({'id': 7, 'method': 'hello', 'params': {'a': 1}}, srv.got)
 
     def test_a_shared_server_that_cannot_start_leaves_vs_code_its_own(self):
@@ -276,7 +396,7 @@ for line in sys.stdin:
             srv = FakeServer(self.m.SOCK, '0.177.3', guards=guards)
             self.m.launch = lambda: self.fail('launched over a working session')
             self.m.Client.sessions = lambda c: [{'id': 'a', 'status': {'type': 'active'}}]
-            for use in (lambda: self.m.new('hi', '/'), lambda: self.m.send('a', 'hi'), self.m.bridge):
+            for use in (lambda: self.m.new('hi', '/'), lambda: self.m.send('a', 'hi'), self.m.Bridge):
                 with self.assertRaisesRegex(self.m.Unguarded, 'systemctl --user stop'):
                     use()
             self.assertNotIn('thread/start', [d['method'] for d in srv.got])

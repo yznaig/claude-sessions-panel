@@ -15,8 +15,9 @@ sessions live and any of them can type in one.
 
 The server is the transient user unit codex-shared, on the login in CODEX_HOME_DIR and the newest Codex found
 (the VS Code extension's, or one unpacked in ~/.local/share/codex/<version>). Whoever needs it starts it. A server
-older than the newest Codex, or started with other settings, is replaced when nothing is connected to it and no
-session is working. Its sessions have the session hive as tools (hive-tools, beside this file) and Claude Code's
+older than the newest Codex, or started with other settings, is replaced by the next one to need it, once no session
+on it is working. VS Code stays joined through that, and through a stop or a crash: its bridge starts the next server
+and opens the same sessions there, so no window has to be reloaded. Its sessions have the session hive as tools (hive-tools, beside this file) and Claude Code's
 guards and rules (claude-hooks, beside it too); Codex run any other way on the same login does not. When it can't
 start, VS Code gets its own private server on the same login, with the same tools and guards.
 
@@ -324,46 +325,49 @@ def hooks_of(client):
     return our_hooks(client.call('hooks/list', {'cwds': [HOME]}))
 
 
-def ensure(unguarded=False):
-    """The server is up, as new as it can be, and guarded (or not, to look at it or put a session away). Returns the
-    lock every connection holds while it lasts."""
-    lock = open(LOCK, 'a')
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        alone = True
-    except OSError:
-        fcntl.flock(lock, fcntl.LOCK_SH)  # waits out someone else's launch
-        alone = False
+def working(c):
+    """Whether something on the server would be cut off with it."""
+    for t in c.sessions():
+        if t['status']['type'] in ('active', UNREADABLE) \
+                or c.call('thread/backgroundTerminals/list', {'threadId': t['id']})['data']:
+            return True
+    return False
+
+
+def fit(unguarded):
+    """Whether the server that runs is the one to use: up, and as new and as guarded as it can be, or at work."""
     try:
         c = Client(timeout=30)
     except (Down, OSError):
-        stale = True
-    else:
+        return False
+    try:
         # It answers, so it is replaced only when it says that nothing is working on it.
-        try:
-            stale = alone and (server_version(c) != newest()[0] or not same_settings()) \
-                and not any(t['status']['type'] in ('active', UNREADABLE) for t in c.sessions())
-        except Down:
-            stale = False
-        if not stale and not unguarded:
-            try:
-                all_trusted(hooks_of(c))
-            except Unguarded as e:
-                raise Unguarded(f'the Codex server that is running lacks the guards, and something is open on it, so it was '
-                                f'left alone ({e}). To replace it: `systemctl --user stop {UNIT}`, then Reload Window in '
-                                'VS Code') from None
+        if (server_version(c) != newest()[0] or not same_settings()) and not working(c):
+            return False
+    except (Down, OSError):
+        pass
+    try:
+        if not unguarded:
+            all_trusted(hooks_of(c))
+    except Unguarded as e:
+        raise Unguarded(f'the Codex server that is running lacks the guards, and a session on it is working, so it was left '
+                        f'alone ({e}). It is replaced by itself once that is done; `systemctl --user stop {UNIT}` does it now '
+                        'and cuts that work off') from None
+    finally:
         c.w.s.close()
-    if stale:
-        if not alone:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                Wire(timeout=5).s.close()  # another one relaunched it while this one waited
-                stale = False
-            except Down:
-                pass
-        if stale:
+    return True
+
+
+def ensure(unguarded=False):
+    """The server is up, as new as it can be, and guarded (or not, to look at it or put a session away). Returns a
+    lock that keeps others from replacing it; let go of it once what you came for has reached the server."""
+    lock = open(LOCK, 'a')
+    fcntl.flock(lock, fcntl.LOCK_SH)  # waits out someone else's launch
+    if not fit(unguarded):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not fit(unguarded):  # nobody else launched it while this one waited
             launch()
-    fcntl.flock(lock, fcntl.LOCK_SH)
+        fcntl.flock(lock, fcntl.LOCK_SH)
     start_register()
     return lock
 
@@ -570,23 +574,137 @@ def register():
         reg.unload(tid)
 
 
-def bridge():
-    """VS Code's stdin and stdout, joined to the shared server until either side closes."""
-    lock = ensure()
-    wire = Wire()
-    wire.s.settimeout(None)
+class Bridge:
+    """VS Code's stdin and stdout, joined to the shared server until VS Code closes. VS Code knows one server that never
+    ends, and gives its Codex up until a window reload when that one does. So when the shared server closes, what was
+    cut off is told as ended, and the next server gets VS Code's greeting and opens the sessions it had open."""
+    AGAIN = 4  # servers lost within a minute before it gives up
 
-    def up():
+    def __init__(self):
+        self.gate = threading.Lock()  # held while VS Code's words go out, and while there is no server to take them
+        self.hello = []      # its `initialize` and `initialized`
+        self.asked = {}      # its calls without an answer: id -> (method, params)
+        self.opened = {}     # the sessions it hears from: id -> what it opened each with
+        self.turns = {}      # the turn at work in each
+        self.questions = {}  # the server's calls without its answer: id as VS Code has it -> (session, the server's id)
+        self.nth = 0         # servers number their calls alike; an answer meant for one must not reach the next
+        self.join()  # the first time, the caller has another way if this fails
+
+    def join(self):
+        lock = ensure()
+        self.wire = Wire(timeout=60)
+        self.inbox = self.wire.messages()
+        lock.close()
+
+    def run(self):
+        lost = collections.deque(maxlen=self.AGAIN)
+        threading.Thread(target=self.up, daemon=True).start()
+        why = 'it closed again and again'
+        while len(lost) < self.AGAIN or time.time() - lost[0] > 60:
+            self.wire.s.settimeout(None)
+            try:
+                for raw in self.inbox:
+                    self.down(raw)
+            except (OSError, struct.error):
+                pass
+            lost.append(time.time())
+            try:
+                with self.gate:
+                    self.cut_off()
+                    self.rejoin()
+            except (Down, OSError, struct.error, subprocess.SubprocessError) as e:
+                why = e
+                break
+        print(f'codex-shared: the shared server closed: {why}', file=sys.stderr, flush=True)
+        os._exit(1)  # `up` is still reading
+
+    def up(self):
         for line in sys.stdin.buffer:
-            if line.strip():
-                wire.send(line.rstrip(b'\r\n'))
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            method, i = d.get('method'), d.get('id')
+            with self.gate:
+                if method in ('initialize', 'initialized'):
+                    self.hello.append(line.rstrip(b'\r\n'))
+                if method is None:
+                    if i not in self.questions:
+                        continue  # the answer to a server that is gone
+                    line = json.dumps({**d, 'id': self.questions.pop(i)[1]}).encode()
+                elif i is not None:
+                    self.asked[i] = method, d.get('params') or {}
+                try:
+                    self.wire.send(line.rstrip(b'\r\n'))
+                except OSError:
+                    pass  # `run` hears of it too, and tells VS Code what got no answer
         os._exit(0)
-    threading.Thread(target=up, daemon=True).start()
-    for msg in wire.messages():
-        sys.stdout.buffer.write(msg + b'\n')
+
+    def down(self, raw):
+        d = json.loads(raw)
+        method, i, params = d.get('method'), d.get('id'), d.get('params') or {}
+        tid = params.get('threadId')
+        if method is None:
+            asked, given = self.asked.pop(i, ('', {}))
+            if asked in ('thread/start', 'thread/resume', 'thread/fork') and 'result' in d:
+                self.opened[d['result']['thread']['id']] = given if asked == 'thread/resume' else {}
+            elif asked == 'thread/unsubscribe':
+                self.opened.pop(given.get('threadId'), None)
+        elif i is not None:
+            mine = self.name_for(i)
+            self.questions[mine] = tid, i
+            raw = {**d, 'id': mine}
+        elif method == 'turn/started':
+            self.turns[tid] = params['turn']
+        elif method == 'turn/completed':
+            self.turns.pop(tid, None)
+        elif method == 'serverRequest/resolved':
+            mine = self.name_for(params['requestId'])
+            self.questions.pop(mine, None)
+            raw = {**d, 'params': {**params, 'requestId': mine}}
+        elif method in ('thread/closed', 'thread/archived', 'thread/deleted'):
+            self.opened.pop(tid, None)
+        self.tell(raw)
+
+    def name_for(self, i):
+        return f'{self.nth}:{i}' if self.nth else i
+
+    def tell(self, raw):
+        sys.stdout.buffer.write((raw if isinstance(raw, bytes) else json.dumps(raw).encode()) + b'\n')
         sys.stdout.buffer.flush()
-    lock.close()
-    sys.exit('codex-shared: the shared server closed')
+
+    def cut_off(self):
+        for i, (tid, _) in self.questions.items():
+            self.tell({'method': 'serverRequest/resolved', 'params': {'threadId': tid, 'requestId': i}})
+        for tid, turn in self.turns.items():
+            self.tell({'method': 'turn/completed', 'params': {'threadId': tid, 'turn': {**turn, 'status': 'interrupted'}}})
+            self.tell({'method': 'thread/status/changed', 'params': {'threadId': tid, 'status': {'type': 'idle'}}})
+        for i in self.asked:
+            self.tell({'id': i, 'error': {'code': -32000, 'message': 'The Codex server was restarted. Try again.'}})
+        for what in (self.questions, self.turns, self.asked):
+            what.clear()
+
+    def rejoin(self):
+        self.join()
+        self.nth += 1
+        for line in self.hello:
+            self.wire.send(line)
+            if 'id' in json.loads(line):
+                self.own(json.loads(line)['id'])
+        for tid, given in list(self.opened.items()):
+            params = {k: v for k, v in given.items() if k not in ('history', 'initialTurnsPage')}
+            self.wire.send(json.dumps({'id': 'codex-shared', 'method': 'thread/resume',
+                                       'params': {**params, 'threadId': tid, 'excludeTurns': True}}).encode())
+            if 'error' in self.own('codex-shared'):  # one that never had a turn has no file to open
+                self.opened.pop(tid, None)
+
+    def own(self, i):
+        """The answer to a call of the bridge's own; what comes before it is VS Code's."""
+        for raw in self.inbox:
+            d = json.loads(raw)
+            if d.get('id') == i and 'method' not in d:
+                return d
+            self.down(raw)
+        raise Down('it closed while it was joined')
 
 
 def is_private_server(args):
@@ -601,11 +719,13 @@ def as_codex(args):
     binary, settings = newest()[1], []
     if is_private_server(args):
         try:
-            bridge()
+            bridge = Bridge()
         except Unguarded:
             raise
         except (Down, OSError, subprocess.SubprocessError) as e:
             print(f'codex-shared: {e}; starting a private server', file=sys.stderr)
+        else:
+            bridge.run()
         settings = guarded(binary)
         all_trusted(throwaway(binary, settings, CODEX_HOME_DIR))
     os.environ['CODEX_HOME'] = CODEX_HOME_DIR

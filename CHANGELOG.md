@@ -1,5 +1,12 @@
 # Changelog
 
+## codex-shared — 2026-12-13, later
+**Codex sessions have the user's skills, and VS Code outlives the Codex server** (decision e1211-59; codex-panel plan step 4). The extension and the mod are unchanged.
+- **Skills.** `claude-hooks` lists them at a session's start, read live from Claude Code's folders and settings (`skillOverrides`, `disable-model-invocation`). Codex's own ways were looked at and not used: links in `~/.agents/skills` would reach the runner's Codex, `skills/extraRoots/set` is one list for every folder, and neither knows which skills are off or only the user's to start.
+- **Why the bridge changed.** VS Code gives its Codex up for good when the process ends, so each stop of the shared server cost a window reload, which stops every session in it (Aaron, 12-13: the first server from before the guards). The bridge now starts the next server, repeats VS Code's greeting, opens the same sessions there, and tells what was cut off as ended. After four lost servers in a minute it gives up.
+- **A stale server is replaced once no session on it works**, VS Code connected or not; before, an open window kept an old one forever and blocked `spawn --on codex`. A command left running in the background counts as work.
+- Servers number their questions alike, so the bridge gives them names of its own: a click on a question from a server that is gone can't answer the next one's.
+
 ## session-trail 0.36.0 and codex-shared — 2026-12-13
 **Codex sessions run under Claude Code's guards and rules, and may write** (decisions e1211-59, e1213-06; codex-panel plan step 4). The extension is unchanged.
 - **Why.** Codex had none of the user's guards (git, live database, deletes, heavy jobs, away), so its sub-sessions ran read-only, and one opened in VS Code ran with nothing at all.
