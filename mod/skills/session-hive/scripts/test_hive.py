@@ -4523,6 +4523,23 @@ class CrewPileup(unittest.TestCase):
         if p.returncode != 1 or 'the hive closed this session' not in p.stderr:
             self.assertIn('no live session matches', p.stderr, 'its process is gone already')
 
+    def test_moved_to_refuses_a_holder_the_hive_has_closed_however_new_it_is(self):
+        """Read 11, 2: runner-builder-nr2 took over a dead login's work (12-11), ended after 117 s, and was closed 13 s after
+        it; closed first, it would have been given what the dead one still owed."""
+        dead = self.live_crew('runner-builder-nr', lines=self.logged_out())
+        a = self.run_hive('promise', 'job 1', self_id=dead).strip()
+        p = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.register(p.pid, 'bbbb0002-nr2', 'runner-builder-nr2', '/work/repo')
+        self.kid('runner-builder-nr2', bgId='bbbb0002', at=time.time() - 117)
+        self.mark('runner-builder-nr2', 'bbbb0002-nr2', 'done')
+        self.assertIn('Closed runner-builder-nr2', self.run_hive('close', '--name', 'runner-builder-nr2'))
+        p.wait(10)
+        no = self.run_hive('close', '--name', 'runner-builder-nr', '--moved-to', 'runner-builder-nr2', ok=False, full=True)
+        self.assertEqual(no.returncode, 1, no.stdout)
+        self.assertIn('names no live session or sub-session', no.stderr)
+        self.assertIn(a, self.run_hive('promises', self_id=dead), 'it is still open, and so is the question who has it')
+
     def test_an_asleep_session_is_closed_under_the_lock_its_promises_pass_under(self):
         """Read 10, 6: what it left running finds it closed, or gets its promise in before."""
         sys.path.insert(0, os.path.dirname(HIVE))
@@ -5548,6 +5565,30 @@ class HandOffChain(unittest.TestCase):
                 unittest.mock.patch('time.localtime', side_effect=lambda *x, real=time.localtime: real(*(x or (time.time(),)))):
             self.assertTrue(promises._proof('Done', 'checked 02-29 12:00 by CAT-5', p, '/', [], [])[0])
             self.assertIn('is no time', promises._proof('Done', 'checked 02-30 12:00 by CAT-5', p, '/', [], [])[1])
+
+    # --- read 11 (read-5.md, 12-13): a test each, by its number ---
+
+    def test_11_1_an_errand_of_a_reopened_session_reaches_the_one_it_had_handed_on_to(self):
+        """A handed on to B; the user reopened A as C (a new id, no wake written), and C started the errand."""
+        self.write({'dir': 'handed', 'from': 'A', 'fromId': 'aaaa0001-A', 'to': 'B', 'toId': 'bbbb0002', 'token': 'tok'})
+        self.fork('cccc0003-C', 'aaaa0001-A')
+        self.errand('A', 'cccc0003-C')
+        self.up('cccc0003-C', 'A-again')
+        self.up('bbbb0002-B', 'B')
+        a = self.promise('regrade CAT-5').strip()
+        self.run_hive('done')
+        self.assertEqual([self.theirs(i) for i in ('cccc0003-C', 'bbbb0002-B')], [[a]] * 2)
+
+    def test_11_3_a_parent_woken_and_reopened_beside_it_both_have_what_its_errand_owes(self):
+        """A was woken as C, which got the debrief; the user then reopened A itself as D, with C still live."""
+        self.event(dir='woke', toId='aaaa0001-A', job='cccc0003', to='A')
+        self.errand('A', 'aaaa0001-A')
+        self.up('cccc0003-C', 'A')
+        a = self.promise('regrade CAT-5').strip()
+        self.run_hive('sent', '--to', 'A', stdin='Debrief from sub-session work-aa: done')
+        self.fork('dddd0004-D', 'aaaa0001-A')
+        self.up('dddd0004-D', 'A-again')
+        self.assertEqual([self.theirs(i) for i in ('cccc0003-C', 'dddd0004-D')], [[a]] * 2)
 
     def test_one_commit_rewritten_is_one_proof(self):
         """A rebase, a cherry-pick or an amend gives a commit another hash and a new time, not new work."""

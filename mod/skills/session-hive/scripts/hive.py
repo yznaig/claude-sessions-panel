@@ -2470,11 +2470,12 @@ def pass_on(me, a, to=None, rec=None, moved=None, mark=None):
     with my_ledger(me) as (ledger, who):
         kid = kid_of(me, who.ids()) or {}
         out = [moved] if moved else [(rec.get('name'), rec.get('sessionId'))] if rec else receivers(me, kid, to)
-        as_one = lambda sid, name=None: promises.Session(name, sid, woken=who.woken)
+        rows, kids = every_line(LOG), children()
+        as_one = lambda sid, name=None: known_as({'sessionId': sid, 'name': name}, rows, kids)      # reopened, only its own transcript says so
         line = lambda sid: [*as_one(sid).all_ids(), *(i for _, i in ledger.after(as_one(sid)))]
         if not rec and kid.get('parent') and not kid.get('successor'):
             up = kid.get('parentId')
-            if not out or (up and not any(promises.same_id(i, x) for _, i in out for x in as_one(up).all_ids())):
+            if not out or (up and not any(promises.same_id(i, up) for _, i in out)):      # under a later id it is one copy of it; another may be opened
                 out.append((up and live_name(up) or kid['parent'], up))
         leads = {promises.role_tuple(r) for r in lead_roles(who.roles)}
         owed = [p for p in ledger.owed(who) if moved or not any(promises.role_tuple(r) in leads for h in p.holders for r in h['roles'])]
@@ -4687,6 +4688,11 @@ def close_asleep(a, me, reg):
     return 0
 
 
+def closed_kid(k, ids):
+    """Whether the hive closed this sub-session, under any of its ids, since it started it: so it isn't one still starting."""
+    return any(at >= (k.get('at') or 0) and any(promises.same_id(x, i) for i in ids) for x, at in log_index()['closed'].items())
+
+
 def moved_holder(moved, name, sid, reg):
     """(why --moved-to doesn't close a session whose login expired, or None; the (name, id) of the one that holds its work
     now). It must name one session that can still take it: live, asleep or just started, by the name it has, the one the
@@ -4712,7 +4718,7 @@ def moved_holder(moved, name, sid, reg):
                 found[up['sessionId']] = up.get('name') or i[:8]
             elif st:
                 found[st['sessionId']] = moved
-            elif time.time() - (k.get('at') or 0) < STARTING_SECONDS or (carried_by(moved, reg) or (None, ''))[1]:
+            elif (time.time() - (k.get('at') or 0) < STARTING_SECONDS and not closed_kid(k, since)) or (carried_by(moved, reg) or (None, ''))[1]:
                 found[i] = moved
     for _, st in jobs:
         i = str(st.get('sessionId') or '')
