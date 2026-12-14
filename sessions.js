@@ -65,6 +65,11 @@ const STUCK_RETRY_MS = 3600e3;
 const CLOSED_MOVED_ON_MS = 60e3;
 // An asleep record no list holds is let go after this: another window may not have seen the list yet.
 const UNHELD_ASLEEP_MS = 24 * 3600e3;
+// A window puts back an asleep record of its own that went missing within this long of writing it. VS Code passes
+// a window's globalState writes to the others late (up to a minute), so another window's write of the whole list,
+// made before this one's, can land after it and drop it; with no record, the stopped session read as ended on
+// purpose and left the panel 30 s later (12-13: sleeps made in two windows within a minute were lost).
+const OWN_ASLEEP_MS = 10 * 60e3;
 // Only sessions of Claude Code's VS Code extension are stopped: they wake by a click. A terminal
 // session would not come back where it was.
 const STOPPABLE_ENTRYPOINT = 'claude-vscode';
@@ -290,14 +295,27 @@ class Folders {
 // Saved as [id, { pid, at, ready }]: the process it stopped, when, and whether a reply was waiting
 // to be read (it stays green while asleep). Shared by every window, so read fresh before each use.
 class Asleep {
-  constructor(store) { this.store = store; this.load(); }
+  // `mine`: the records this window wrote in the last OWN_ASLEEP_MS, put back if another window's late write
+  // dropped them (carried through Reload Panel).
+  constructor(store, now, carried) {
+    this.store = store;
+    this.now = now;
+    this.mine = new Map(carried && Array.isArray(carried.asleepMine) ? carried.asleepMine : []);
+    this.load();
+  }
   load() {
     const s = this.store.get(KEYS.asleep, []);
     this.map = new Map((Array.isArray(s) ? s : []).filter(x => Array.isArray(x) && x[1] && x[1].pid));
+    let back = false;
+    for (const [id, rec] of [...this.mine]) {
+      if (this.now() - (rec.at || 0) > OWN_ASLEEP_MS) { this.mine.delete(id); continue; }
+      if (!this.map.has(id)) { this.map.set(id, rec); back = true; }
+    }
+    if (back) this.save();
   }
   get(id) { return this.map.get(id); }
   has(id) { return this.map.has(id); }
-  add(id, rec) { this.load(); this.map.set(id, rec); this.save(); }
+  add(id, rec) { this.load(); this.map.set(id, rec); this.mine.set(id, rec); this.save(); }
   clearReady(id) { this.load(); const a = this.map.get(id); if (a && a.ready) { a.ready = false; this.save(); } }
   // A window that saw the reply arrive marks it unread, whichever window did the stopping.
   markReady(id, pid) {
@@ -319,12 +337,13 @@ class Asleep {
       if (!r) drop = !held(id) && now - a.at > UNHELD_ASLEEP_MS;
       else if (r.pid !== a.pid) drop = true;
       else if (now - a.at > STOP_GRACE_MS) { drop = true; stuck.push(r.pid); }
-      if (drop) { this.map.delete(id); changed = true; }
+      if (drop) { this.map.delete(id); this.mine.delete(id); changed = true; }
     }
     if (changed) this.save();
     return stuck;
   }
   save() { void this.store.update(KEYS.asleep, [...this.map].slice(-500)); }
+  handOver() { return { asleepMine: [...this.mine] }; }
 }
 
 // ---- Marks: a set of session ids shared by every window, toggled from a row's menu ---------------
@@ -449,7 +468,7 @@ class SessionList {
       return ended().map(r => this.entryOf(r, at))
         .filter(e => !old.has(e.id) && at - e.since <= UPGRADE_WINDOW_MS && !this.closedAt(e.id, e.cwd));
     };
-    this.asleep = new Asleep(store);
+    this.asleep = new Asleep(store, this.now, carried);
     this.kept = new Marks(store, KEYS.kept);
     this.parked = new Marks(store, KEYS.parked);
     this.colors = new Colors(store);
@@ -472,7 +491,7 @@ class SessionList {
   isCrew(r) { return !r.unnamed && !!crewStart(this.crewStarts(), [r.name, this.transcripts.displayName(r)]); }
 
   handOver() {
-    return { prevStatus: [...this.prevStatus], attention: [...this.attention], greenTurn: [...this.greenTurn], readyTurn: [...this.readyTurn], readyAt: [...this.readyAt], ...this.saved.handOver() };
+    return { prevStatus: [...this.prevStatus], attention: [...this.attention], greenTurn: [...this.greenTurn], readyTurn: [...this.readyTurn], readyAt: [...this.readyAt], ...this.saved.handOver(), ...this.asleep.handOver() };
   }
 
   entryOf(r, now) {

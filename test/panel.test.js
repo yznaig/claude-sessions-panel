@@ -2017,6 +2017,22 @@ withHarness('put to sleep: stops an idle session at once; it stays where it is, 
   eq(h.row('a').status, 'asleep'); eq(h.row('a').dismissed, false); eq(h.row('b').folder, 'Later');
 });
 
+withHarness('put to sleep: another window\'s late write of the asleep list does not lose it (12-13)', async h => {
+  const a = h.session('a'); const b = h.session('b');
+  h.start();
+  const before = h.globalState.get('claudeSessions.asleep', []);   // what the other window last saw
+  await h.send({ type: 'sleep', id: a.id });
+  await a.gone(); h.step();
+  eq(h.row('a').status, 'asleep');
+  await h.globalState.update('claudeSessions.asleep', before);   // its write, made before ours, lands after it
+  h.step(); h.step(31e3); h.step(60e3);
+  eq(h.row('a').status, 'asleep', 'still listed, asleep');
+  assert.ok(h.globalState.get('claudeSessions.asleep', []).some(x => x[0] === a.id), 'and put back for every window');
+  h.restart();
+  eq(h.row('a').status, 'asleep', 'through a restart');
+  eq(h.row('b').status, 'idle');
+});
+
 withHarness('put to sleep: a working or waiting session asks first; a terminal session is left running', async h => {
   const b = h.session('b', { status: 'busy' }); const w = h.session('w', { status: 'waiting' }); const t = h.session('t', { entrypoint: 'cli' });
   h.start();

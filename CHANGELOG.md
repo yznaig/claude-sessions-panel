@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.51.1 — 2026-12-13
+**A session you put to sleep no longer drops off the panel when two windows are open.**
+- **Why it happened.** Each window writes the whole asleep list to VS Code's shared storage, and VS Code passes one window's writes to the other up to a minute late. A write the other window made before your sleep could land after it and remove the new record. With no record, the stopped session looked like one you had ended on purpose, and it left the panel 30 seconds later. On 12-13, six sleeps were lost this way between 23:06 and 23:37, the daily review among them, while sleeps made in one window a few seconds apart all held.
+- **The fix.** For ten minutes after a window puts a session to sleep, it puts that record back if it goes missing, and saves it again so the other window gets it too. The record is still dropped the usual way when the session wakes.
+- Seen in a two-window replay of the real saved state: the old code lost the row after 34 s with a 3 s delay and after 91 s with a 60 s one; the new code kept it both times. 222 tests; the new one fails on 0.51.0.
+
 ## 0.51.0 — 2026-12-13
 **A session the hive closes stays on the panel until you remove it** (decision e1213-110). Before, when a parent, a desk or a kit lead ran `hive.py close`, the row went straight into Removed, or left the panel if it was crew, so its ASKED and NOW could only be read after the fact.
 - It now keeps its row, red, `closed by <name>`. Its dot still opens ASKED and NOW, and the row survives a VS Code restart. **✕** removes it as usual: a crew one is cut, any other goes into Removed.
