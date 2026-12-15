@@ -61,8 +61,9 @@ SOCK = f'{RUN}/{UNIT}.sock'
 LOCK = f'{RUN}/{UNIT}.lock'
 STARTED_AS = f'{RUN}/{UNIT}.settings'  # the settings the running server was started with
 REGISTER = os.environ.get('CODEX_SHARED_REGISTER') or HOME + '/.claude/codex-sessions'
-# When VS Code last showed each session, for the panel's Alt+Q: <id>.json, {sessionId, shownAt} in ms. The bridge
-# writes it when VS Code opens a session or sends it a turn, the only sign a chat in Codex's own sidebar gives.
+# When VS Code last showed each session, for the panel's Alt+Q: <id>.json, {sessionId, shownAt, where, host} (ms; host
+# is the window's extension host, this bridge's parent). The bridge writes it when VS Code opens a session or sends
+# it a turn, the only sign a chat in Codex's own sidebar gives, and hiddenAt when VS Code lets go of one.
 TRAIL = os.environ.get('CODEX_SHARED_TRAIL') or HOME + '/.claude/codex-trail'
 RESTORED_S = 30  # what VS Code opens this soon after it starts the bridge is its tabs coming back, not a look
 REGISTER_LOCK = f'{RUN}/{UNIT}-register.lock'  # held by the register's one writer while it runs
@@ -588,17 +589,23 @@ class Register:
                 time.sleep(wait)
 
 
-def seen(tid):
-    """Notes that VS Code just showed this session; history goes without it if the note can't be written."""
+def seen(tid, shown=True):
+    """Notes that VS Code just showed this session, or let go of it; history goes without it if it can't be written."""
     if not tid:
         return
+    now = int(time.time() * 1000)
     try:
+        if shown:
+            rec = {'sessionId': tid, 'shownAt': now, 'where': 'vscode', 'host': os.getppid()}
+        else:
+            with open(f'{TRAIL}/{tid}.json') as f:
+                rec = {**json.load(f), 'hiddenAt': now}
         os.makedirs(TRAIL, exist_ok=True)
         tmp = f'{TRAIL}/{tid}.json.{os.getpid()}.tmp'
         with open(tmp, 'w') as f:
-            json.dump({'sessionId': tid, 'shownAt': int(time.time() * 1000)}, f)
+            json.dump(rec, f)
         os.replace(tmp, f'{TRAIL}/{tid}.json')
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -718,6 +725,12 @@ class Bridge:
     def from_vs_code(self, line):
         d = json.loads(line)
         method, i = d.get('method'), d.get('id')
+        if i is not None and method in ('turn/start', 'thread/resume', 'thread/unsubscribe'):
+            tid = (d.get('params') or {}).get('threadId') or ''
+            if method == 'turn/start' or (method == 'thread/resume' and time.time() - self.born > RESTORED_S):
+                seen(self.its(tid))
+            elif method == 'thread/unsubscribe':
+                seen(self.its(tid), shown=False)
         with self.gate:
             if method in ('initialize', 'initialized'):
                 self.hello.append(line)
@@ -728,8 +741,6 @@ class Bridge:
                 line = json.dumps({**d, 'id': asked[1]}).encode()
             elif i is not None:
                 params = d.get('params') or {}
-                if method == 'turn/start' or (method == 'thread/resume' and time.time() - self.born > RESTORED_S):
-                    seen(self.its(params.get('threadId') or ''))
                 if params.get('threadId') in self.slept and method not in QUIET | {'thread/resume', 'thread/unsubscribe'}:
                     return self.wake(params['threadId'], (i, method, params))
                 self.asked[i] = method, params

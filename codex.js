@@ -10,8 +10,10 @@
 //   register says so too
 //   codex.sleep(id) -> has VS Code let go of it, so the server frees it; resolves to '' once it has, else why not
 //
-//   seen(id) -> notes that this Codex session was just on screen, for Alt+Q's history
-//   readSeen() -> Map id -> { sessionId, shownAt } of the Codex sessions VS Code has shown, read fresh
+//   seen(id, where) -> notes that this Codex session was just on screen in this window, for Alt+Q's history;
+//   where is 'tab' or 'sidebar'
+//   hidden(id) -> notes that it left the screen (its tab closed)
+//   readSeen() -> Map id -> { sessionId, shownAt, where, host, hiddenAt } of the Codex sessions VS Code has shown
 //
 //   windowServer() -> which Codex server this VS Code window talks to: 'shared', 'private' (its own, which
 //   can't open these sessions) or null (none started yet)
@@ -37,9 +39,11 @@ const { FRESH, keepAsk, readOn } = require('./transcript');
 
 const AWAY_MS = 2 * 60e3;
 const registerDir = () => path.join(os.homedir(), '.claude', 'codex-sessions');
-// When each Codex session was last on screen: <id>.json, written by the panel (a tab shown, a row or Alt+Q opening
-// one) and by codex/codex-shared (VS Code opening one or sending it a turn, which is how a chat in Codex's own
-// sidebar shows itself). Claude sessions' are the session-trail mod's, in ~/.claude/session-trail.
+// When each Codex session was last on screen: <id>.json, written by the panel (a tab shown or closed, a row or Alt+Q
+// opening one) and by codex/codex-shared (VS Code opening one or sending it a turn, which is how a chat in Codex's
+// own sidebar shows itself, and letting go of one). `host` is the window's extension host, the bridge's parent:
+// a look in one window is not on screen in another. Claude sessions' are the session-trail mod's, in
+// ~/.claude/session-trail.
 const seenDir = () => path.join(os.homedir(), '.claude', 'codex-trail');
 const SEEN_KEEP_MS = 7 * 24 * 3600e3;
 // A message another session sent, as the hive hands it over.
@@ -68,6 +72,15 @@ function scanLine(entry, line) {
     const from = peer && (/from-name="([^"]+)"/.exec(peer[1]) || [])[1];
     keepAsk(entry, peer ? peer[2] : text, peer ? from || 'another session' : undefined);
   }
+}
+
+function writeSeen(id, rec) {
+  const file = path.join(seenDir(), id + '.json');
+  try {
+    fs.mkdirSync(seenDir(), { recursive: true });
+    fs.writeFileSync(file + '.tmp', JSON.stringify(rec));
+    fs.renameSync(file + '.tmp', file);
+  } catch { /* history goes without it */ }
 }
 
 class CodexSessions {
@@ -111,13 +124,11 @@ class CodexSessions {
   }
   has(id) { return this.recs.has(id); }
 
-  seen(id, at = Date.now()) {
-    const file = path.join(seenDir(), id + '.json');
-    try {
-      fs.mkdirSync(seenDir(), { recursive: true });
-      fs.writeFileSync(file + '.tmp', JSON.stringify({ sessionId: id, shownAt: at }));
-      fs.renameSync(file + '.tmp', file);
-    } catch { /* history goes without it */ }
+  seen(id, where) { writeSeen(id, { sessionId: id, shownAt: Date.now(), where, host: process.pid }); }
+
+  hidden(id) {
+    const t = this.readSeen().get(id);
+    if (t) writeSeen(id, { ...t, hiddenAt: Date.now() });
   }
 
   // A session gone from the register a week ago is dropped here, so the folder doesn't keep every one.

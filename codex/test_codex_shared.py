@@ -312,6 +312,14 @@ class Shared(unittest.TestCase):
              {'id': 3, 'method': 'thread/read', 'params': {'threadId': 'read'}})
         hear2(), hear2(), hear2()
         self.assertEqual(set(self.shown()), {'typed', 'looked'})
+        with open(self.dir.name + '/trail/typed.json') as f:
+            rec = json.load(f)
+        self.assertEqual((rec['host'], rec['where']), (os.getpid(), 'vscode'), 'the window is the bridge\'s parent')
+        say2({'id': 4, 'method': 'thread/unsubscribe', 'params': {'threadId': 'typed'}})
+        hear2()
+        with open(self.dir.name + '/trail/typed.json') as f:
+            rec = json.load(f)
+        self.assertGreaterEqual(rec['hiddenAt'], rec['shownAt'], 'VS Code let go of it')
 
     def test_a_server_lost_while_it_is_joined_is_one_more_lost(self):
         srv = self.serve()

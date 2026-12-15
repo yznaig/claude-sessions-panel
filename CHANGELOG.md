@@ -4,10 +4,12 @@
 **Alt+Q and Alt+Shift+Q walk Codex chats too**, mixed in with Claude sessions in the order you last looked at them.
 - **Why it was needed.** The history read only the session-trail mod's record of what VS Code shows, and that mod lives in Claude Code: a Codex chat never entered it, so Alt+Q skipped every one.
 - **How a Codex chat counts as seen.** Its tab coming to the front; a panel row or Alt+Q opening it; and, for a chat in Codex's own sidebar (which tells no one what it shows), the bridge noting when VS Code opens one or sends it a message you typed. Each writes `~/.claude/codex-trail/<id>.json`; one gone from the register for a week is dropped.
-- **Opening one** goes the way a click on its row does: the sidebar or its tab, and the reload offer in a window still on its own Codex server. Alt+A on a Codex chat says an aside is for Claude sessions.
+- **Opening one** goes the way a click on its row does: the sidebar or its tab. Alt+A still asks the Claude session on screen.
 - **Limit.** A sidebar chat you only glance at, already open and not written in, isn't counted until you type in it or open it from the panel.
 - **The bridge part needs each VS Code window reloaded once** (the same reload Codex sleep needs); the panel part works after Reload Panel.
-- **Tested:** 5 new panel tests and 1 bridge test; 233 panel and 59 bridge tests pass.
+- **What counts as on screen.** A Codex chat's tab at the front of its group; one with no tab only if its last look was in this window, not in a tab since closed, and VS Code hasn't let go of it since. A closed or let-go chat stays in the walk as history. A window still on its own Codex server leaves Codex chats out of its walk (it can't open them).
+- **Review** (fresh Opus reader): 5 findings, fixed with tests: a window on its own server got stuck offering a reload on the first Codex chat; a chat with no tab counted as on screen forever, so a closed one, or one seen in another window, took the place of the Claude session in front of you (and broke Alt+A); any tab change refreshed the front Codex tab's time; the bridge wrote its note while holding VS Code's traffic. Left as is: a chat begun and never used, re-created under a new id after a server restart, is not noted from its tab.
+- **Tested:** 7 new panel tests and 1 bridge test; 235 panel and 59 bridge tests pass.
 
 ## 0.52.0 and codex-shared — 2026-12-15
 **A Codex session can be put to sleep, like a Claude session.** Right-click it, **Put to sleep**; auto-close does it too after the same hours idle, and **Keep running** keeps it awake.

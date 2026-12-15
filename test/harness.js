@@ -52,12 +52,15 @@ const vscodeStub = {
   },
   commands: {
     registerCommand: (name, fn) => { current.commands.set(name, fn); return { dispose() {} }; },
-    executeCommand: async (...args) => { current.executed.push(args); },
+    executeCommand: async (...args) => {
+      current.executed.push(args);
+      if (args[0] === 'editor.action.clipboardCopyAction' && current.selection) current.clip = current.selection; // what's selected in a webview
+    },
   },
   Uri: { from: u => ({ ...u, toString: () => `${u.scheme}://${u.authority}${u.path}` }), file: p => ({ fsPath: p }), joinPath: (u, ...a) => ({ fsPath: path.join(u.fsPath, ...a) }) },
   ConfigurationTarget: { Global: 1 },
   ViewColumn: { Active: -1 },
-  env: { clipboard: { readText: async () => '', writeText: async () => {} }, uriScheme: 'vscode', openExternal: async uri => { current.links.push(String(uri)); return current.linkTaken; } },
+  env: { clipboard: { readText: async () => current.clip || '', writeText: async x => { current.clip = x; } }, uriScheme: 'vscode', openExternal: async uri => { current.links.push(String(uri)); return current.linkTaken; } },
 };
 const load = Module._load;
 Module._load = function (req, ...rest) { return req === 'vscode' ? vscodeStub : load.call(this, req, ...rest); };
@@ -383,13 +386,20 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
   tabsChanged() { for (const f of this.tabListeners) f({}); }
 
   // The Codex side of the trail: when VS Code last showed a Codex session.
-  codexSeen(name, shownAt) {
+  // By default a look in another window (no host): not on screen here, only in the order.
+  codexSeen(name, shownAt, extra = {}) {
     const dir = path.join(this.home, '.claude/codex-trail');
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, this.id(name) + '.json'), J({ sessionId: this.id(name), shownAt }));
+    fs.writeFileSync(path.join(dir, this.id(name) + '.json'), J({ sessionId: this.id(name), shownAt, ...extra }));
   }
-  codexSeenAt(name) {
-    try { return JSON.parse(fs.readFileSync(path.join(this.home, '.claude/codex-trail', this.id(name) + '.json'), 'utf8')).shownAt; } catch { return null; }
+  codexSeenRec(name) {
+    try { return JSON.parse(fs.readFileSync(path.join(this.home, '.claude/codex-trail', this.id(name) + '.json'), 'utf8')); } catch { return null; }
+  }
+  codexSeenAt(name) { const r = this.codexSeenRec(name); return r && r.shownAt; }
+
+  // A Codex chat's tab, as VS Code lists it; put it in tabGroups to have it open.
+  codexTab(id, isActive = true) {
+    return { input: { uri: { scheme: 'openai-codex', authority: 'route', path: `/local/${id}`, toString: () => `openai-codex://route/local/${id}` } }, isActive };
   }
 
   trail(name, t) {

@@ -882,8 +882,10 @@ withHarness('Alt+Q walks Codex sessions too, in the order they were last on scre
   h.start();
   await h.commands.get('claudeSessions.goBack')();
   const [cmd, uri, editor] = h.executed.at(-1);
-  same([cmd, String(uri), editor], ['vscode.openWith', `openai-codex://route/local/${c.id}`, 'chatgpt.conversationEditor'], 'the Codex one, not the other window\'s');
-  assert.ok(h.codexSeenAt('cx') >= t, 'what Alt+Q opens is the one on screen now');
+  same([cmd, String(uri), editor], ['vscode.openWith', `openai-codex://route/local/${c.id}`, 'chatgpt.conversationEditor'], 'the Codex one, not the other folder\'s');
+  eq(h.codexSeenAt('cx'), t, 'what Alt+Q opens is the one on screen now');
+  const tab = h.codexTab(c.id);
+  h.tabGroups = [{ viewColumn: 1, isActive: true, activeTab: tab, tabs: [tab] }]; // VS Code shows its tab
   await h.commands.get('claudeSessions.goBack')();
   eq(h.executed.at(-1)[1], a.id, 'on to the Claude one before it');
   h.trail('a', { shown: true, shownAt: h.now + 500 }); h.now += 1000; // the session-trail mod hears it shown
@@ -895,13 +897,16 @@ withHarness('Alt+Q walks Codex sessions too, in the order they were last on scre
 
 withHarness('a Codex chat in the sidebar walks the same way', async h => {
   const t = h.now;
-  h.session('a'); const c = h.codex('cx');
+  h.session('a'); const b = h.session('b'); const c = h.codex('cx');
   h.config.preferredLocation = 'sidebar'; h.linkTaken = true;
   h.trail('a', { shown: true, shownAt: t - 1000 }); h.codexSeen('cx', t - 5000);
+  h.trail('b', { shown: false, shownAt: t - 9000, hiddenAt: t - 8000 });
   h.start();
   await h.commands.get('claudeSessions.goBack')();
   same(h.links, [`vscode://openai.chatgpt/local/${c.id}`]);
-  assert.ok(h.codexSeenAt('cx') >= t);
+  eq(h.codexSeenRec('cx').where, 'sidebar');
+  await h.commands.get('claudeSessions.goBack')();
+  eq(h.executed.at(-1)[1], b.id, 'the walk goes on from the sidebar chat: it is the one on screen');
 });
 
 withHarness('a Codex chat brought to the front, or opened from its row, is the one Alt+Q goes back from', async h => {
@@ -909,39 +914,72 @@ withHarness('a Codex chat brought to the front, or opened from its row, is the o
   const a = h.session('a'); const c = h.codex('cx');
   h.trail('a', { shown: true, shownAt: t - 1000 });
   h.start();
-  const uri = { scheme: 'openai-codex', authority: 'route', path: `/local/${c.id}`, toString: () => `openai-codex://route/local/${c.id}` };
-  const tab = { input: { uri }, isActive: true };
+  const tab = h.codexTab(c.id);
   h.tabGroups = [{ viewColumn: 1, isActive: true, activeTab: tab, tabs: [tab] }];
   h.tabsChanged();
   eq(h.codexSeenAt('cx'), t, 'its tab came to the front');
-  h.now += 1000;
+  h.now += 1000; h.tabsChanged();
+  eq(h.codexSeenAt('cx'), t, 'a change to the tabs that brings nothing new to the front is no look');
   await h.commands.get('claudeSessions.goBack')();
   eq(h.executed.at(-1)[1], a.id, 'back from the Codex chat to the Claude one');
-  tab.isActive = false; h.tabGroups[0].activeTab = null; h.trail('a', { shown: true, shownAt: h.now });
+  tab.isActive = false; h.tabGroups[0].activeTab = null; h.tabsChanged(); h.trail('a', { shown: true, shownAt: h.now });
   h.now += 1000;
   await h.send({ type: 'focus', id: c.id });
   eq(h.codexSeenAt('cx'), h.now, 'opened from its row');
+  tab.isActive = true; h.tabGroups[0].activeTab = tab; h.tabsChanged();
+  await h.commands.get('claudeSessions.goBack')();
+  eq(h.executed.at(-1)[1], a.id, 'and Alt+Q goes back from it');
 });
 
-withHarness('Alt+Q into a Codex session from a window on its own Codex server offers the reload', async h => {
+withHarness('a Codex chat whose tab closed is history, not the one on screen', async h => {
   const t = h.now;
-  h.session('a'); h.codex('cx');
-  Object.assign(h.config, { cliExecutable: '/x/codex/codex-shared' });
-  h.trail('a', { shown: true, shownAt: t - 1000 }); h.codexSeen('cx', t - 5000);
+  const a = h.session('a'); const c = h.codex('cx');
+  h.trail('a', { shown: true, shownAt: t - 3000 });
+  h.start();
+  const tab = h.codexTab(c.id);
+  h.tabGroups = [{ viewColumn: 1, isActive: true, activeTab: tab, tabs: [tab] }]; h.tabsChanged();
+  h.now += 1000; h.tabGroups = []; h.tabListeners.forEach(f => f({ closed: [tab] }));
+  eq(h.codexSeenRec('cx').hiddenAt, h.now, 'closing its tab is noted');
+  await h.commands.get('claudeSessions.goBack')();
+  eq(String(h.executed.at(-1)[1]), `openai-codex://route/local/${c.id}`, 'back from the Claude one still on screen, to the closed chat');
+});
+
+withHarness('a Codex chat seen in another window is history here, not the one on screen', async h => {
+  const t = h.now;
+  const a = h.session('a'); const c = h.codex('there');
+  h.trail('a', { shown: true, shownAt: t - 3000 });
+  h.codexSeen('there', t - 500, { where: 'vscode', host: 1 });
+  h.start();
+  await h.commands.get('claudeSessions.goBack')();
+  eq(String(h.executed.at(-1)[1]), `openai-codex://route/local/${c.id}`);
+  h.codexSeen('there', h.now, { where: 'vscode', host: process.pid, hiddenAt: h.now }); // let go of, in this window
+  h.trail('a', { shown: true, shownAt: h.now - 100 });
+  const before = h.executed.length;
+  await h.commands.get('claudeSessions.goBack')();
+  eq(String(h.executed.at(-1)[1]), `openai-codex://route/local/${c.id}`, 'one VS Code let go of is not on screen either');
+  assert.ok(h.executed.length > before);
+});
+
+withHarness('a window on its own Codex server walks past Codex chats it cannot open', async h => {
+  const t = h.now;
+  const a = h.session('a'); h.session('b'); h.codex('cx');
+  h.trail('a', { shown: false, shownAt: t - 9000, hiddenAt: t - 8000 }); h.trail('b', { shown: true, shownAt: t - 1000 });
+  h.codexSeen('cx', t - 5000);
   h.start();
   const old = h.windowCodex('/ext/openai.chatgpt/bin/codex');
   await h.commands.get('claudeSessions.goBack')();
-  assert.ok(/Reload the window/.test(h.warned.at(-1)));
+  eq(h.executed.at(-1)[1], a.id);
   same(h.executed.filter(x => x[0] === 'vscode.openWith'), []);
   await old.end();
 });
 
-withHarness('an aside is for a Claude session: on a Codex chat it says so', async h => {
-  h.session('a'); h.codex('cx');
-  h.trail('a', { shown: true, shownAt: h.now - 1000 }); h.codexSeen('cx', h.now);
+withHarness('Alt+A still asks the Claude session on screen when a Codex chat was looked at since', async h => {
+  const a = h.session('a'); h.codex('cx');
+  h.trail('a', { shown: true, shownAt: h.now - 1000 }); h.codexSeen('cx', h.now, { where: 'vscode', host: process.pid });
   h.start();
+  h.selection = 'this line';
   await h.commands.get('claudeSessions.askAside')();
-  assert.ok(/Codex chat/.test(h.warned.at(-1)));
+  eq(JSON.parse(fs.readFileSync(path.join(h.home, '.claude/side-fork/inbox', a.id + '.json'), 'utf8')).text, 'this line');
 });
 
 withHarness('folders changed by another window: tabs and filing agree in the very next update', async h => {
