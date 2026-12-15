@@ -8,13 +8,17 @@
 //   codex.over(transcripts) -> the same reader, answering for Codex sessions too
 //   codex.stop(id) -> interrupts its turn and its subagents'; resolves to whether that worked, once the
 //   register says so too
+//   codex.sleep(id) -> has VS Code let go of it, so the server frees it; resolves to '' once it has, else why not
 //
 //   windowServer() -> which Codex server this VS Code window talks to: 'shared', 'private' (its own, which
 //   can't open these sessions) or null (none started yet)
 //
-// A Codex session has no process of its own: the server loads it when someone writes in it and lets go
-// of it later, which changes nothing for you, so it is idle either way and never asleep. That is also
-// why the panel has no process to stop: the X interrupts a turn, and auto-close leaves it alone.
+// A Codex session has no process of its own: the server holds it while someone has it open and frees it a
+// minute after the last one lets go. A VS Code window keeps every chat it has open, so the server never frees
+// those by itself. Put to sleep (by hand, or by auto-close like a Claude session), each window's bridge lets go of
+// it, and the panel shows it asleep once the server has freed it (`loaded` false); it wakes when VS Code opens it
+// or anyone writes in it. A session the server freed on its own, never put to sleep, reads idle. The X interrupts a
+// turn: there is no process to stop.
 //
 // Whether a turn finished is the session file's word (`unfinished` on its transcript), never guessed from
 // "no longer running": a stopped turn, or a server that went away, leaves no reply.
@@ -94,6 +98,7 @@ class CodexSessions {
     return [...this.recs.values()].map(r => ({
       sessionId: r.sessionId, cwd: r.cwd, name: r.name, status: r.status, waitingFor: r.waitingFor,
       statusUpdatedAt: r.statusUpdatedAt, startedAt: r.startedAt, kind: 'codex', entrypoint: 'codex', codex: true, unnamed: !r.named,
+      loaded: r.loaded !== false,
     }));
   }
   has(id) { return this.recs.has(id); }
@@ -127,6 +132,17 @@ class CodexSessions {
     const idle = () => { this.regs(); return !this.has(id) || this.recs.get(id).status === 'idle'; };
     for (let i = 0; done && i < 30 && !idle(); i++) await new Promise(res => setTimeout(res, 100));
     return done;
+  }
+
+  async sleep(id) {
+    const r = this.recs.get(id);
+    if (!r) return 'it is no longer in Codex\'s list';
+    return new Promise(resolve => {
+      try {
+        cp.execFile(r.tool, ['--sleep', id], { timeout: 150e3 }, (err, _out, errOut) =>
+          resolve(!err ? '' : String(errOut || '').replace(/^codex-shared: /, '').trim() || 'Codex did not let go of it'));
+      } catch (e) { resolve(String(e.message || e)); }
+    });
   }
 }
 

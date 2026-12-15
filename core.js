@@ -663,6 +663,8 @@ class Provider {
   // asleep, as auto-close does. Asks first if it is working or waiting for you.
   async sleep(id) {
     if (this.look) this.look();
+    const reg = this.list.reg(id);
+    if (reg && reg.codex) return this.sleepCodex(reg);
     const risk = this.list.stopRisk(id);
     if (risk) {
       const row = this.list.rows(true).find(r => r.id === id);
@@ -673,6 +675,23 @@ class Provider {
       if (pick !== PUT_TO_SLEEP) return;
     }
     this.list.act({ type: 'sleep', id });
+  }
+
+  // A Codex session sleeps once VS Code let go of it and its server freed it, about a minute later; until then its
+  // row reads as falling asleep. One at work is left alone: it can sleep once it is idle.
+  async sleepCodex(reg) {
+    const row = this.list.rows(true).find(r => r.id === reg.sessionId);
+    const name = row ? row.name : reg.sessionId;
+    if (this.list.stopRisk(reg.sessionId)) {
+      vscode.window.showInformationMessage(`Claude Sessions: "${name}" is at work or waiting on you. Put it to sleep once it is idle.`);
+      return;
+    }
+    const done = this.list.sleepCodex(reg);
+    this.push();
+    const why = await done;
+    if (why) vscode.window.showWarningMessage(`Claude Sessions: couldn't put "${name}" to sleep: ${why}. It stays awake.`);
+    if (this.look) this.look();
+    this.push();
   }
 
   toggleAll() {
@@ -977,7 +996,7 @@ function start(host) {
     removedClearMs: () => (cfg().get('removedClearHours') || 12) * 3600e3,
     autoCloseMs: () => { const h = cfg().get('autoCloseHours'); return (typeof h === 'number' && h >= 0 ? h : 4) * 3600e3; },
     live: running(), ended: () => readRegistry(true), parkedJob: jobs.parkedJob, failedSpent: jobs.failedSpent,
-    lineage: makeLineage(transcripts.transcriptFor),
+    lineage: makeLineage(transcripts.transcriptFor), codexSleep: id => codex.sleep(id),
   }, host.carried);
   // A look at the registry and the trail; plays the sounds the changes call for.
   const look = () => { for (const kind of list.observe(running(), readTrail())) playSound(kind); };

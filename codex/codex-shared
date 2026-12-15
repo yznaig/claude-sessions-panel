@@ -12,6 +12,8 @@ sessions live and any of them can type in one.
   codex-shared --stop ID              interrupt its turn and its subagents'; the session stays
   codex-shared --open ID              what it left running, its subagents' too, as JSON: [{tool, what, id}]
   codex-shared --archive ID           put it away: it leaves the panel and the hive, its file stays
+  codex-shared --sleep ID             VS Code lets go of it, so the server frees it a minute later; ends once it has.
+                                      It stays listed, and wakes when VS Code opens it or anyone writes in it
   codex-shared --status               the server's version, its guards and the sessions it holds, as JSON; only looks
   codex-shared --register             keep the register below (started with the server, as a user unit)
 
@@ -61,6 +63,8 @@ REGISTER = os.environ.get('CODEX_SHARED_REGISTER') or HOME + '/.claude/codex-ses
 REGISTER_LOCK = f'{RUN}/{UNIT}-register.lock'  # held by the register's one writer while it runs
 KEEP_DAYS = 30
 GONE_S = 60  # the register's writer ends when the server has been away this long
+SLEEP_DIR = f'{RUN}/{UNIT}-sleep'  # a file per session to let go of, named by its id; each bridge looks every second
+SLEEP_S = 100  # the server frees a session a minute after the last one holding it lets go
 PLACES = (HOME + '/.vscode-server/extensions/openai.chatgpt-*/bin/linux-x86_64/codex',
           HOME + '/.local/share/codex/[0-9]*/bin/codex')
 TOOLS = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'hive-tools')
@@ -612,6 +616,9 @@ def register():
         reg.unload(tid)
 
 
+OWN = 'codex-shared:'  # the bridge's own calls on VS Code's connection, by what each is for
+
+
 class Bridge:
     """VS Code's stdin and stdout, joined to the shared server until VS Code closes. VS Code knows one server that never
     ends, and gives its Codex up until a window reload when that one does. So when the shared server closes, the next
@@ -628,6 +635,9 @@ class Bridge:
         self.nth = 0         # servers number their calls alike; an answer meant for one must not reach the next
         self.alias = {}      # a session begun and not used yet is in no file, so the next server begins it anew, under
         #                      an id of its own: VS Code's id -> that one, as bytes
+        self.slept = {}      # the sessions it let go of to put them to sleep: id -> how it had opened each, with what
+        self.held = {}       # VS Code's calls on a slept session, held while it is opened again: id -> [(call id, method, params)]
+        self.born = time.time()
         self.join()  # the first time, the caller has another way if this fails
 
     def join(self):
@@ -639,6 +649,7 @@ class Bridge:
 
     def run(self):
         threading.Thread(target=self.up, daemon=True).start()
+        threading.Thread(target=self.sleeps, daemon=True).start()
         lost, why, joined = collections.deque(maxlen=self.LOST), 'again and again', True
         while len(lost) < self.LOST or time.time() - lost[0] > self.WITHIN:
             try:
@@ -698,10 +709,15 @@ class Bridge:
         d = json.loads(raw)
         method, i, params = d.get('method'), d.get('id'), d.get('params') or {}
         tid = params.get('threadId')
+        if method is None and isinstance(i, str) and i.startswith(OWN):
+            return self.answered(i[len(OWN):], d)
         if method is None:
             asked, given = self.asked.pop(i, ('', {}))
+            if 'error' in d and given.get('threadId') in self.slept and asked not in ('thread/resume', 'thread/unsubscribe'):
+                return self.wake(given['threadId'], i, asked, given)  # it was let go of: opened again, then asked again
             if asked in ('thread/start', 'thread/resume', 'thread/fork') and 'result' in d:
                 self.opened[d['result']['thread']['id']] = asked, given
+                self.slept.pop(d['result']['thread']['id'], None)
                 self.state(d['result'])
             elif asked == 'thread/unsubscribe':
                 self.forget(given.get('threadId'))
@@ -719,7 +735,10 @@ class Bridge:
             mine = self.name_for(params['requestId'])
             self.questions.pop(mine, None)
             raw = {**d, 'params': {**params, 'requestId': mine}}
-        elif method in ('thread/closed', 'thread/archived', 'thread/deleted'):
+        elif method == 'thread/closed':
+            self.opened.pop(tid, None)  # every connection hears it; a slept one is still VS Code's
+            self.turns.pop(tid, None)
+        elif method in ('thread/archived', 'thread/deleted'):
             self.forget(tid)
         self.tell(raw)
 
@@ -735,6 +754,76 @@ class Bridge:
     def forget(self, tid):
         self.opened.pop(tid, None)
         self.turns.pop(tid, None)
+        self.slept.pop(tid, None)
+
+    # ---- sleep: VS Code keeps a session open on the server for as long as its window has it, so the server never
+    # frees it. Put to sleep, the bridge lets go of it on VS Code's behalf; what VS Code asks of it later opens it again.
+    def sleeps(self):
+        seen = {}
+        while True:
+            time.sleep(1)
+            try:
+                asked = os.listdir(SLEEP_DIR)
+            except OSError:
+                continue
+            for tid in asked:
+                try:
+                    at = os.stat(f'{SLEEP_DIR}/{tid}').st_mtime
+                except OSError:
+                    continue
+                # one asked before this bridge began is not its own; one at work is tried again till the asker gives up
+                if seen.get(tid) != at and self.born <= at > time.time() - SLEEP_S and self.let_go(tid) is not None:
+                    seen[tid] = at
+
+    def let_go(self, tid):
+        """True once let go of, False when it isn't this window's to let go of, None while it is at work."""
+        with self.gate:
+            how = self.opened.get(tid, ('',))[0]
+            if not how or how == 'thread/start':  # not open here, or begun and not used: no file to open it again from
+                return False
+            if tid in self.turns or any(p.get('threadId') == tid for _, p in list(self.asked.values())):
+                return None  # a turn, or a call that may start one
+            self.slept[tid] = self.opened.pop(tid)
+            self.own_call('sleep:' + tid, 'thread/unsubscribe', {'threadId': self.its(tid)})
+            return True
+
+    def wake(self, tid, i, method, params):
+        """A call on a slept session: held while it is opened again, then sent as it was. Several may wait for one opening."""
+        first = tid not in self.held
+        self.held.setdefault(tid, []).append((i, method, params))
+        if first:
+            with self.gate:
+                how, given = self.slept[tid]
+                config = {'config': given['config']} if given.get('config') else {}
+                self.own_call('wake:' + tid, 'thread/resume', {'threadId': self.its(tid), 'excludeTurns': True, **config})
+
+    def answered(self, what, d):
+        kind, _, tid = what.partition(':')
+        if kind != 'wake':
+            return  # let go of: the server frees it once nobody else holds it
+        held = self.held.pop(tid, [])
+        opened = self.slept.pop(tid, None)
+        if 'error' in d:
+            for i, _, _ in held:  # VS Code tries again by itself
+                self.tell({'id': i, 'error': d['error']})
+            return
+        if opened:  # else VS Code opened it again itself meanwhile
+            self.opened[tid] = opened
+        self.state({**d['result'], 'thread': {**d['result']['thread'], 'id': tid}})
+        with self.gate:
+            for i, method, params in held:
+                self.asked[i] = method, params
+                line = json.dumps({'id': i, 'method': method, 'params': params}).encode()
+                for mine, its in self.alias.items():
+                    line = line.replace(mine, its)
+                self.wire.send(line)
+
+    def own_call(self, what, method, params):
+        """A call of the bridge's own, answered among VS Code's; the gate is held."""
+        try:
+            self.wire.send(json.dumps({'id': OWN + what, 'method': method, 'params': params}).encode())
+        except OSError:
+            pass  # `run` hears of it too
 
     def name_for(self, i):
         return f'{self.nth}:{i}' if self.nth else i
@@ -761,6 +850,10 @@ class Bridge:
                 answer = self.own(i)
                 if self.asked.pop(i, None):  # the one before closed on it
                     self.tell(answer)
+        for tid, held in list(self.held.items()):  # its opening was asked of the server that closed
+            for i, method, params in held:
+                self.asked[i] = method, params
+            self.held.pop(tid)
         for i in list(self.asked):
             self.tell({'id': i, 'error': {'code': -32000, 'message': (
                 'The Codex server was restarted. Try again.' if self.server != was else
@@ -946,6 +1039,32 @@ def stop(tid):
             c.call('turn/interrupt', {'threadId': t, 'turnId': turns[0]['id']})
 
 
+def sleep(tid):
+    """Asks each VS Code window's bridge to let go of it, then waits for the server to free it."""
+    os.makedirs(SLEEP_DIR, exist_ok=True)
+    for old in os.listdir(SLEEP_DIR):
+        try:
+            if time.time() - os.stat(f'{SLEEP_DIR}/{old}').st_mtime > 86400:
+                os.unlink(f'{SLEEP_DIR}/{old}')
+        except OSError:
+            pass
+    with open(f'{SLEEP_DIR}/{tid}', 'w') as f:
+        f.write(str(time.time()))
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(SOCK)
+    except (FileNotFoundError, ConnectionRefusedError):
+        return  # no server: nothing holds it
+    finally:
+        s.close()
+    c = Client()
+    until = time.time() + SLEEP_S
+    while tid in c.call('thread/loaded/list', {})['data']:
+        if time.time() > until:
+            raise Down('the server still holds it: something besides VS Code has it open')
+        time.sleep(1)
+
+
 def archive(tid):
     lock = ensure(unguarded=True)
     Client().call('thread/archive', {'threadId': tid})
@@ -984,6 +1103,8 @@ def main(args):
         print(json.dumps(still_open(args[1])))
     elif args[:1] == ['--archive'] and len(args) == 2:
         archive(args[1])
+    elif args[:1] == ['--sleep'] and len(args) == 2:
+        sleep(args[1])
     elif args[:1] == ['--register']:
         register()
     elif args[:1] == ['--status']:

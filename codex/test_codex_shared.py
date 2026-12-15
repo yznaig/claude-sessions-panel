@@ -100,6 +100,8 @@ class FakeServer:
                 if d['method'] == 'thread/loaded/list':
                     res = {'data': []}
                 res = self.answers.get(d['method'].replace('/', '_'), res)
+                if callable(res):  # an answer that depends on the call, or on what came before
+                    res = res(d)
                 if res is None:
                     continue
                 out = json.dumps({'id': d['id'], **({'error': {'message': res}} if isinstance(res, str) else {'result': res})}).encode()
@@ -360,6 +362,97 @@ class Shared(unittest.TestCase):
         say({'id': 4, 'method': 'x', 'params': {}})
         hear()
         self.assertEqual([d['params']['threadId'] for d in last.got if d.get('method') == 'thread/resume'], ['new-id'])
+
+    # ---- sleep ----
+    def ask_to_sleep(self, tid):
+        os.makedirs(self.m.SLEEP_DIR, exist_ok=True)
+        with open(f'{self.m.SLEEP_DIR}/{tid}', 'w') as f:
+            f.write('x')
+
+    def until(self, srv, found, wait=5):
+        t = self.m.time.time()
+        while not [d for d in srv.got if found(d)]:
+            self.assertLess(self.m.time.time() - t, wait, 'never came')
+            self.m.time.sleep(0.02)
+
+    def lets_go(self, d, tid='a'):
+        return d.get('method') == 'thread/unsubscribe' and d['params'] == {'threadId': tid}
+
+    def opened_here(self, srv, *tids):
+        _, say, hear = self.talk()
+        say(*self.HELLO)
+        hear()
+        for n, tid in enumerate(tids):
+            say({'id': 10 + n, 'method': 'thread/resume', 'params': {'threadId': tid, 'config': {'model': 'm'}}})
+            hear()
+        return say, hear
+
+    def test_a_slept_session_is_let_go_of_and_opened_again_when_vs_code_writes_in_it(self):
+        freed = []
+        srv = self.serve(turn_start=lambda d: 'thread not found: a' if freed and len(freed) < 2 else {'turn': {'id': 't'}},
+                         thread_resume=lambda d: freed.append(d['id']) or {'thread': {'id': 'a'}} if d['id'] == 'codex-shared:wake:a' else {'thread': {'id': d['params']['threadId']}},
+                         thread_unsubscribe=lambda d: freed.append(1) or {'status': 'unsubscribed'})
+        say, hear = self.opened_here(srv, 'a', 'b')
+        self.ask_to_sleep('a')
+        self.until(srv, self.lets_go)
+        self.assertEqual([d['id'] for d in srv.got if d.get('method') == 'thread/unsubscribe'], ['codex-shared:sleep:a'])
+        srv.say({'method': 'thread/closed', 'params': {'threadId': 'a'}})  # every connection hears it
+        self.assertEqual(hear()['method'], 'thread/closed')
+        say({'id': 3, 'method': 'turn/start', 'params': {'threadId': 'a', 'input': 'hi'}})
+        self.assertEqual(hear(), {'id': 3, 'result': {'turn': {'id': 't'}}})  # no error on the way
+        self.assertEqual([(d['id'], d['method']) for d in srv.got if d.get('params', {}).get('threadId') == 'a'][1:],
+                         [('codex-shared:sleep:a', 'thread/unsubscribe'), (3, 'turn/start'),
+                          ('codex-shared:wake:a', 'thread/resume'), (3, 'turn/start')])
+        self.assertEqual(srv.got[-2]['params'], {'threadId': 'a', 'excludeTurns': True, 'config': {'model': 'm'}})
+        say({'id': 4, 'method': 'turn/start', 'params': {'threadId': 'a'}})
+        self.assertEqual(hear()['id'], 4)  # awake: asked once
+        self.assertEqual(len([d for d in srv.got if d.get('id') == 4]), 1)
+
+    def test_a_session_at_work_is_let_go_of_once_its_turn_ends(self):
+        srv = self.serve()
+        say, hear = self.opened_here(srv, 'a')
+        srv.say({'method': 'turn/started', 'params': {'threadId': 'a', 'turn': {'id': 't', 'items': [], 'status': 'inProgress'}}})
+        hear()
+        self.ask_to_sleep('a')
+        self.m.time.sleep(1.5)
+        self.assertFalse([d for d in srv.got if self.lets_go(d)])
+        srv.say({'method': 'turn/completed', 'params': {'threadId': 'a', 'turn': {'id': 't', 'status': 'completed'}}})
+        hear()
+        self.until(srv, self.lets_go)
+
+    def test_only_a_session_this_window_has_open_is_let_go_of(self):
+        srv = self.serve(thread_start={'thread': {'id': 'new'}})
+        self.ask_to_sleep('old')  # asked before the bridge began
+        say, hear = self.opened_here(srv, 'old')
+        say({'id': 3, 'method': 'thread/start', 'params': {}})
+        hear()
+        self.ask_to_sleep('elsewhere')
+        self.ask_to_sleep('new')  # begun and not used: there is no file to open it again from
+        self.m.time.sleep(1.5)
+        self.assertFalse([d for d in srv.got if d.get('method') == 'thread/unsubscribe'])
+
+    def test_a_slept_session_vs_code_opens_itself_is_awake(self):
+        srv = self.serve()
+        say, hear = self.opened_here(srv, 'a')
+        self.ask_to_sleep('a')
+        self.until(srv, self.lets_go)
+        say({'id': 3, 'method': 'thread/resume', 'params': {'threadId': 'a'}})
+        hear()
+        srv.close()
+        new = self.serve()
+        self.until(new, lambda d: d.get('method') == 'thread/resume')  # opened on the next server, as any open one
+
+    def test_sleep_waits_for_the_server_to_free_it(self):
+        loaded = [['a', 'b'], ['a'], ['b']]
+        self.serve(thread_loaded_list=lambda d: {'data': loaded.pop(0) if len(loaded) > 1 else loaded[0]})
+        self.m.sleep('a')
+        self.assertTrue(os.path.exists(f'{self.m.SLEEP_DIR}/a'))
+        self.assertEqual(loaded, [['b']])
+        self.m.SLEEP_S = 1
+        with self.assertRaisesRegex(self.m.Down, 'something besides VS Code'):
+            self.m.sleep('b')
+        os.unlink(self.m.SOCK)
+        self.m.sleep('c')  # no server: nothing holds it
 
     def test_a_greeting_the_server_closed_on_is_answered_by_the_next(self):
         srv = self.serve()

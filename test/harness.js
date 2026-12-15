@@ -269,13 +269,16 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
   }
 
   // A Codex session: its register file, as codex-shared writes it (its writer is this test), and its
-  // session file. `stopWorks`: whether `codex-shared --stop` does.
-  // `--stop` leaves the register saying idle, and no word in the session file that the turn finished.
-  codex(name, { status = 'idle', cwd = this.proj, title = name, stopWorks = true } = {}) {
+  // session file. `stopWorks`, `sleepWorks`: whether `codex-shared --stop` and `--sleep` do.
+  // `--stop` leaves the register saying idle, and no word in the session file that the turn finished; `--sleep`
+  // leaves it not loaded.
+  codex(name, { status = 'idle', cwd = this.proj, title = name, stopWorks = true, sleepWorks = true } = {}) {
     const h = this, id = this.id(name), dir = path.join(this.home, '.claude/codex-sessions');
     const tool = path.join(this.home, 'fake-codex-shared');
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(tool, `#!/bin/sh\necho "$*" >> ${this.home}/codex-calls\n${stopWorks ? `sed -i -E 's/"status":"[a-z]+"/"status":"idle"/' ${dir}/$2.json` : 'exit 1'}\n`, { mode: 0o755 });
+    const stop = stopWorks ? `sed -i -E 's/"status":"[a-z]+"/"status":"idle"/' ${dir}/$2.json` : 'exit 1';
+    const sleep = sleepWorks ? `sed -i -E 's/"loaded":true/"loaded":false/' ${dir}/$2.json` : 'echo "codex-shared: the server still holds it: something besides VS Code has it open" >&2; exit 1';
+    fs.writeFileSync(tool, `#!/bin/sh\necho "$*" >> ${this.home}/codex-calls\nif [ "$1" = --sleep ]; then ${sleep}; else ${stop}; fi\n`, { mode: 0o755 });
     const rec = { sessionId: id, cwd, name: title, status, waitingFor: '', statusUpdatedAt: this.now, startedAt: this.now, loaded: true, ran: true, named: true,
       path: path.join(this.home, id + '.codex.jsonl'), pid: process.pid, procStart: procStart(process.pid), tool };
     const write = () => fs.writeFileSync(path.join(dir, id + '.json'), J(rec));

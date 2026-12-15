@@ -2953,10 +2953,61 @@ withHarness('a Codex session that could not be stopped stays listed', async h =>
 
 withHarness('a Codex reply stays green until you open it, through a restart and hours at its prompt', h => {
   const c = h.codex('cx', { status: 'busy' });
-  h.start(); c.set('idle', { loaded: false }); h.step(); h.step(6 * 3600e3);
-  eq(h.row('cx').attention, 'ready'); eq(h.row('cx').status, 'idle');
+  h.start(); c.set('idle', { loaded: false }); h.step();
+  eq(h.row('cx').status, 'idle', 'freed by its server alone: idle, not asleep');
+  h.step(6 * 3600e3); h.step();
+  eq(h.row('cx').attention, 'ready'); eq(h.row('cx').status, 'asleep', 'auto-close: asleep, like a Claude session');
+  same(c.calls(), [], 'already freed: nothing to ask of Codex');
   h.restart();
-  eq(h.row('cx').status, 'idle'); eq(h.row('cx').canStop, false);
+  eq(h.row('cx').status, 'asleep'); eq(h.row('cx').attention, 'ready'); eq(h.row('cx').canStop, false);
+});
+
+withHarness('a Codex session put to sleep falls asleep once its server frees it, and wakes when it is held again', async h => {
+  const c = h.codex('cx', { status: 'busy' }); c.asked('Audit the retry path');
+  h.start(); c.replied('Two gaps.'); c.set('idle'); h.step();
+  eq(h.row('cx').attention, 'ready');
+  await h.send({ type: 'sleep', id: c.id });
+  same(c.calls(), ['--sleep ' + c.id]);
+  h.step();
+  eq(h.row('cx').status, 'asleep'); eq(h.row('cx').stopping, false); eq(h.row('cx').attention, 'ready', 'still unread');
+  same(h.warned, []);
+  h.restart(); eq(h.row('cx').status, 'asleep', 'every window, and after a restart');
+  c.set('idle', { loaded: true }); h.step(); h.step();
+  eq(h.row('cx').status, 'idle'); eq(h.row('cx').stopping, false);
+  c.set('busy'); h.step(); eq(h.row('cx').status, 'busy');
+  c.set('idle'); h.step();
+  await h.send({ type: 'sleep', id: c.id }); h.step();
+  eq(h.row('cx').status, 'asleep', 'it sleeps again');
+});
+
+withHarness('a Codex session reads falling asleep until its server frees it, and stays awake if it never does', async h => {
+  const c = h.codex('cx', { sleepWorks: false });
+  h.start(); h.step();
+  const asked = h.send({ type: 'sleep', id: c.id });
+  h.step(); eq(h.row('cx').stopping, true);
+  await asked; h.step();
+  eq(h.row('cx').stopping, false); eq(h.row('cx').status, 'idle');
+  assert.match(h.warned.at(-1), /couldn't put "cx" to sleep: the server still holds it/);
+  c.set('idle', { loaded: false }); h.step(); eq(h.row('cx').status, 'idle', 'freed later by itself: not slept');
+});
+
+withHarness('a Codex session at work or waiting on you is not put to sleep, by hand or by auto-close', async h => {
+  const b = h.codex('b', { status: 'busy' }); const w = h.codex('w', { status: 'waiting' }); const k = h.codex('k');
+  h.start(); h.step();
+  await h.send({ type: 'sleep', id: b.id }); await h.send({ type: 'sleep', id: w.id });
+  same(b.calls(), []); assert.match(h.told.at(-1), /at work or waiting on you/);
+  await h.send({ type: 'keep', id: k.id }); eq(h.row('k').keep, true);
+  for (let i = 0; i < 6; i++) h.step(H);
+  await h.pause();
+  same(b.calls(), []); eq(h.row('b').status, 'busy'); eq(h.row('w').status, 'waiting'); eq(h.row('k').status, 'idle');
+});
+
+withHarness('auto-close puts a Codex session quiet for 4 hours to sleep', async h => {
+  const c = h.codex('cx'); const d = h.codex('d');
+  h.start();
+  h.step(3.9 * H); await h.pause(); same(c.calls(), []);
+  d.set('idle'); h.step(0.2 * H); await h.pause(400); h.step();
+  same(c.calls(), ['--sleep ' + c.id]); eq(h.row('cx').status, 'asleep'); eq(h.row('d').status, 'idle');
 });
 
 withHarness('a Codex session whose register has no writer left does not read as running', h => {

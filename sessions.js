@@ -59,6 +59,9 @@ const FILED_COPY_STALE_MS = 10 * 60e3;
 // A stopped session's process normally goes within seconds; one still there after this is taken as
 // not stopped, and left alone for STUCK_RETRY_MS before it is tried again.
 const STOP_GRACE_MS = 60e3;
+// A Codex session put to sleep is freed by its server a minute after VS Code lets go (codex.js); one still held
+// after this is taken as not put to sleep.
+const CODEX_SLEEP_MS = 3 * 60e3;
 const STUCK_RETRY_MS = 3600e3;
 // A session the hive closed counts as closed while its transcript was written no later than this after the close
 // (a stop can flush the last lines); a later write means it was opened again.
@@ -294,6 +297,8 @@ class Folders {
 // ---- Asleep: sessions whose process the panel stopped ----------------------------------------
 // Saved as [id, { pid, at, ready }]: the process it stopped, when, and whether a reply was waiting
 // to be read (it stays green while asleep). Shared by every window, so read fresh before each use.
+// A Codex session's is [id, { pid: 'codex', codex: true, at, down }]: it stays in the register while asleep, so
+// `down` (its server has freed it) says asleep, and its being held again says awake.
 class Asleep {
   // `mine`: the records this window wrote in the last OWN_ASLEEP_MS, put back if another window's late write
   // dropped them (carried through Reload Panel).
@@ -316,13 +321,14 @@ class Asleep {
   get(id) { return this.map.get(id); }
   has(id) { return this.map.has(id); }
   add(id, rec) { this.load(); this.map.set(id, rec); this.mine.set(id, rec); this.save(); }
+  drop(id) { this.load(); this.map.delete(id); this.mine.delete(id); this.save(); }
   clearReady(id) { this.load(); const a = this.map.get(id); if (a && a.ready) { a.ready = false; this.save(); } }
   // A window that saw the reply arrive marks it unread, whichever window did the stopping.
   markReady(id, pid) {
     if (!this.has(id)) return;
     this.load();
     const a = this.map.get(id);
-    if (a && a.pid === pid && !a.ready) { a.ready = true; this.save(); }
+    if (a && (a.pid === pid || a.codex) && !a.ready) { a.ready = true; this.save(); }
   }
   // Let go of sessions running again (a new process), stops that did not take, and sessions no
   // list holds any more (`held`). Returns the pids that did not stop.
@@ -335,7 +341,9 @@ class Asleep {
       const r = live.get(id);
       let drop;
       if (!r) drop = !held(id) && now - a.at > UNHELD_ASLEEP_MS;
-      else if (r.pid !== a.pid) drop = true;
+      else if (a.codex) {
+        if (!r.loaded && !a.down) { a.down = true; changed = true; } else drop = r.loaded && (a.down || now - a.at > CODEX_SLEEP_MS);
+      } else if (r.pid !== a.pid) drop = true;
       else if (now - a.at > STOP_GRACE_MS) { drop = true; stuck.push(r.pid); }
       if (drop) { this.map.delete(id); this.mine.delete(id); changed = true; }
     }
@@ -426,8 +434,10 @@ class CarriedOn {
 // ---- the list ---------------------------------------------------------------------------------
 
 class SessionList {
-  constructor({ store, transcripts, procs, hive, autoColors, noRemovedList, scope, now, removedClearMs, autoCloseMs, live, ended, parkedJob, failedSpent, lineage }, carried) {
+  constructor({ store, transcripts, procs, hive, autoColors, noRemovedList, scope, now, removedClearMs, autoCloseMs, live, ended, parkedJob, failedSpent, lineage, codexSleep }, carried) {
     this.hive = hive || null;
+    // Has VS Code let go of a Codex session (codex.js sleep); resolves to '' once its server freed it, else why not.
+    this.codexSleep = codexSleep || (() => Promise.resolve('no Codex here'));
     // A crash leftover (jobs.js, e1210-17 E): a failed job whose session went on as a newer job or was closed.
     this.failedSpent = failedSpent || (() => false);
     // Which live session carries on which stopped one (lineage.js); none: no rows are merged.
@@ -750,12 +760,28 @@ class SessionList {
   // Ends a session's process (procs.stop checks the pid is still that session's). It stays wherever
   // it is listed, as asleep.
   stop(r) {
+    if (r && r.codex) return this.sleepCodex(r);
     if (!r || !this.stoppable(r)) return false;
     const a = this.asleep.get(r.sessionId);
     if (a && a.pid === r.pid) return true; // already on its way out
     if (!this.procs.stop(r)) return false;
     this.asleep.add(r.sessionId, { pid: r.pid, at: this.now(), ready: this.attention.get(r.sessionId) === 'ready' });
     return true;
+  }
+
+  // A Codex session has no process: VS Code lets go of it and its server frees it a minute later, when the row
+  // turns asleep. Resolves to '' once it has, else why not. One working or waiting on you is left as it is.
+  sleepCodex(r) {
+    const id = r.sessionId;
+    if ((r.status || 'idle') !== 'idle' || this.attention.get(id) === 'waiting') return Promise.resolve('it is at work');
+    const a = this.asleep.get(id);
+    if (a && a.codex) return Promise.resolve('');
+    this.asleep.add(id, { pid: 'codex', codex: true, at: this.now(), down: !r.loaded, ready: this.attention.get(id) === 'ready' });
+    if (!r.loaded) return Promise.resolve('');
+    return this.codexSleep(id).then(why => {
+      if (why) { this.asleep.load(); const b = this.asleep.get(id); if (b && b.codex && !b.down) this.asleep.drop(id); }
+      return why;
+    });
   }
 
   // A ready session that reported to the Desk (or the session that started it) during its latest
@@ -799,6 +825,7 @@ class SessionList {
   // A session's state for search results: its live status, asleep, or null when not running.
   statusOf(id) {
     const r = this.reg(id);
+    if (r && r.codex && !r.loaded && (this.asleep.get(id) || {}).down) return 'asleep';
     if (r) return r.status || 'idle';
     return this.asleep.has(id) || this.parkedJob(id) ? 'asleep' : null;
   }
@@ -828,7 +855,7 @@ class SessionList {
     for (const r of this.regs) {
       const id = r.sessionId;
       if ((r.status || 'idle') !== 'idle' || this.attention.get(id) === 'waiting') continue;
-      if (kept.has(id) || this.asleep.has(id) || !this.stoppable(r)) continue;
+      if (kept.has(id) || this.asleep.has(id) || !(this.stoppable(r) || r.codex)) continue;
       if (this.hive && this.hive.keepsRow && this.hive.keepsRow(id)) continue;   // a sit-down waits for the user until its debrief
       if (leads(id)) continue; // others report to it (desk, kit lead, operator)
       if (now - (this.stuck.get(r.pid) || -Infinity) < STUCK_RETRY_MS) continue;
@@ -1000,7 +1027,9 @@ class SessionList {
     for (const r of this.regs) {
       const id = r.sessionId;
       const status = r.status || 'idle';
+      const slept = r.codex ? this.asleep.get(id) : null; // a Codex session put to sleep: asleep once its server freed it
       let attention = this.attention.get(id) || null;
+      if (!attention && slept && slept.down && !r.loaded && slept.ready) attention = 'ready'; // unread through a restart
       // No row is green while it runs (e1207-17): an unread reply shows running and is green again
       // when the turn ends.
       const unread = status === 'busy' && attention === 'ready';
@@ -1020,14 +1049,14 @@ class SessionList {
       const t = this.transcripts.readTranscript(r);
       rows.push({
         id, pid: r.pid, codex: !!r.codex, unnamed: !!r.unnamed, name: this.transcripts.displayName(r), cwd: r.cwd || '',
-        repo: path.basename(r.cwd || '') || '?', status, attention, dismissed, handle: r.name || '',
+        repo: path.basename(r.cwd || '') || '?', status: slept && slept.down && !r.loaded ? 'asleep' : status, attention, dismissed, handle: r.name || '',
         cutOff: status === 'idle' && !!t.unfinished, waitingFor: r.waitingFor || '', endedAsking: r.endedAsking || '', since, startedAt: r.startedAt || since,
         closed: status === 'idle' && t.closed, folder: this.folders.of(id),
         watchingFor: status === 'watching' ? this.transcripts.watchingFor(r) : '',
         cost: attention === 'ready' ? this.transcripts.replyCost(t.reply) : null,
         relayedTo: relayedTo || '', pausedFor: attention === 'paused' ? mark.what : '',
         answered: answered && (attention === 'closable' || attention === 'paused'),
-        keep: kept.has(id), stopping: !!(this.asleep.get(id) && this.asleep.get(id).pid === r.pid), canStop: this.stoppable(r),
+        keep: kept.has(id), stopping: slept ? !slept.down : !!(this.asleep.get(id) && this.asleep.get(id).pid === r.pid), canStop: this.stoppable(r),
         parked: marks.parked.has(id), ...this.dotColor(id, colors.get(id), [r.name, this.transcripts.displayName(r)]),
         note: marks.notes.get(id) || '', unread,
       });

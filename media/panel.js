@@ -38,7 +38,7 @@
   }
   function label(r) {
     if (r.closed) return '✓ closed';
-    if (r.stopping) return 'stopping…';
+    if (r.stopping) return r.codex ? 'falling asleep…' : 'stopping…';
     // Closed through the hive (its parent, a desk, a kit lead): kept until you remove it (e1213-110).
     if (r.closedBy && (r.status === 'asleep' || r.status === 'offline')) return 'closed by ' + r.closedBy;
     if (r.status === 'asleep' && r.attention === 'waiting') return (r.waitingFor ? 'needs you: ' + r.waitingFor : 'needs you') + ' · asleep';
@@ -164,10 +164,12 @@
     const items = [{ heading: 'Move to' }, { label: 'Main', current: !r.folder, run: () => post({ type: 'move', id: r.id, folder: '' }) }];
     for (const f of state.folders) items.push({ label: f, current: r.folder === f, run: () => post({ type: 'move', id: r.id, folder: f }) });
     items.push({ label: '+ New folder…', run: () => post({ type: 'newFolder', id: r.id }) });
-    if (r.canStop) {
+    if (r.canStop || r.codex) {
       items.push('-');
-      // Running in VS Code: stop it to free its memory; it stays here, asleep, until you click it.
-      if (r.status !== 'asleep' && !r.stopping) items.push({ label: 'Put to sleep (frees memory, stays listed)', run: () => post({ type: 'sleep', id: r.id }) });
+      // Running in VS Code: stop it to free its memory; it stays here, asleep, until you click it. A Codex session
+      // has no process: VS Code lets go of it and its server frees it, once it is idle.
+      const can = r.status !== 'asleep' && !r.stopping && (!r.codex || (r.status === 'idle' && r.attention !== 'waiting'));
+      if (can) items.push({ label: 'Put to sleep (frees memory, stays listed)', run: () => post({ type: 'sleep', id: r.id }) });
       items.push({ label: 'Keep running (never auto-close)', checked: !!r.keep, run: () => post({ type: 'keep', id: r.id }) });
     }
     items.push('-', { label: 'Parked (other sessions don\'t message it)', checked: !!r.parked, run: () => post({ type: 'park', id: r.id }) });
@@ -261,7 +263,7 @@
     // The name other sessions know it by (myapp-17), when it isn't just the title shown.
     const known = r.handle && r.handle !== r.name ? (offline || asleep ? 'Was ' : '') + r.handle + '\n' : '';
     d.title = known + r.cwd + '\n' + r.id + (r.closedBy ? '\nClosed by ' + r.closedBy + ' through the hive. It stays here until you remove it with ✕; clicking the row opens it again.' : '') + (offline ? '\nNot running: click to reopen' : '') +
-      (asleep && !r.closedBy ? (r.retired ? '\nAsleep: Claude Code stopped it after an hour ' + (r.retired === 'idle' ? 'idle' : 'waiting on you') + '. Click to open it; the conversation resumes. A message from another session wakes it.' : '\nAsleep: its process was stopped to free memory. Click to wake it; the conversation resumes.') : '') +
+      (asleep && !r.closedBy ? (r.retired ? '\nAsleep: Claude Code stopped it after an hour ' + (r.retired === 'idle' ? 'idle' : 'waiting on you') + '. Click to open it; the conversation resumes. A message from another session wakes it.' : r.codex ? '\nAsleep: VS Code let go of it and Codex freed it. Click to open it; writing in it wakes it, as does a message from another session.' : '\nAsleep: its process was stopped to free memory. Click to wake it; the conversation resumes.') : '') +
       (r.status === 'watching' ? '\nWatching' + (r.watchingFor ? ': ' + r.watchingFor : ' a background command') + '. It carries on by itself when that finishes.' : '');
     // The dot opens and closes the row's lines (ASKED, NOW, your note); it is the big dot while open.
     // Right-click it for its color. A click anywhere else on the row opens the session.
