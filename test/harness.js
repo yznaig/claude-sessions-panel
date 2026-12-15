@@ -277,7 +277,7 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
     const tool = path.join(this.home, 'fake-codex-shared');
     fs.mkdirSync(dir, { recursive: true });
     const stop = stopWorks ? `sed -i -E 's/"status":"[a-z]+"/"status":"idle"/' ${dir}/$2.json` : 'exit 1';
-    const sleep = sleepWorks ? `sed -i -E 's/"loaded":true/"loaded":false/' ${dir}/$2.json` : 'echo "codex-shared: the server still holds it: something besides VS Code has it open" >&2; exit 1';
+    const sleep = sleepWorks ? `sed -i -E 's/"loaded":true/"loaded":false/' ${dir}/$2.json` : 'echo "codex-shared: Codex still holds it: it was written in meanwhile, or something besides VS Code has it open" >&2; exit 1';
     fs.writeFileSync(tool, `#!/bin/sh\necho "$*" >> ${this.home}/codex-calls\nif [ "$1" = --sleep ]; then ${sleep}; else ${stop}; fi\n`, { mode: 0o755 });
     const rec = { sessionId: id, cwd, name: title, status, waitingFor: '', statusUpdatedAt: this.now, startedAt: this.now, loaded: true, ran: true, named: true,
       path: path.join(this.home, id + '.codex.jsonl'), pid: process.pid, procStart: procStart(process.pid), tool };

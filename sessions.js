@@ -342,7 +342,7 @@ class Asleep {
       let drop;
       if (!r) drop = !held(id) && now - a.at > UNHELD_ASLEEP_MS;
       else if (a.codex) {
-        if (!r.loaded && !a.down) { a.down = true; changed = true; } else drop = r.loaded && (a.down || now - a.at > CODEX_SLEEP_MS);
+        if (!r.loaded && !a.down) { a.down = true; changed = true; if (this.mine.has(id)) this.mine.set(id, a); } else drop = r.loaded && (a.down || now - a.at > CODEX_SLEEP_MS);
       } else if (r.pid !== a.pid) drop = true;
       else if (now - a.at > STOP_GRACE_MS) { drop = true; stuck.push(r.pid); }
       if (drop) { this.map.delete(id); this.mine.delete(id); changed = true; }
@@ -484,7 +484,7 @@ class SessionList {
     this.colors = new Colors(store);
     this.notes = new Notes(store);
     this.carriedOn = new CarriedOn(store);
-    this.stuck = new Map(); // pid -> when a stop of it did not take
+    this.stuck = new Map(); // pid (a Codex session's id) -> when a stop (a sleep) of it did not take
     this.saved = new Saved(store, scope, carried, upgrade, (id, cwd) => this.asleep.has(id) || !!this.parkedJob(id) || this.closedOff(id, cwd));
     this.folders = new Folders(store);
   }
@@ -774,12 +774,16 @@ class SessionList {
   sleepCodex(r) {
     const id = r.sessionId;
     if ((r.status || 'idle') !== 'idle' || this.attention.get(id) === 'waiting') return Promise.resolve('it is at work');
+    if (!r.ran) return Promise.resolve('nothing has been written in it yet, so Codex lets go of it by itself when its chat closes');
     const a = this.asleep.get(id);
     if (a && a.codex) return Promise.resolve('');
     this.asleep.add(id, { pid: 'codex', codex: true, at: this.now(), down: !r.loaded, ready: this.attention.get(id) === 'ready' });
     if (!r.loaded) return Promise.resolve('');
     return this.codexSleep(id).then(why => {
-      if (why) { this.asleep.load(); const b = this.asleep.get(id); if (b && b.codex && !b.down) this.asleep.drop(id); }
+      if (why) {
+        this.stuck.set(id, this.now()); // auto-close tries it again only after STUCK_RETRY_MS
+        this.asleep.load(); const b = this.asleep.get(id); if (b && b.codex && !b.down) this.asleep.drop(id);
+      }
       return why;
     });
   }
@@ -858,7 +862,8 @@ class SessionList {
       if (kept.has(id) || this.asleep.has(id) || !(this.stoppable(r) || r.codex)) continue;
       if (this.hive && this.hive.keepsRow && this.hive.keepsRow(id)) continue;   // a sit-down waits for the user until its debrief
       if (leads(id)) continue; // others report to it (desk, kit lead, operator)
-      if (now - (this.stuck.get(r.pid) || -Infinity) < STUCK_RETRY_MS) continue;
+      if (now - (this.stuck.get(r.codex ? id : r.pid) || -Infinity) < STUCK_RETRY_MS) continue;
+      if (r.codex && !r.ran) continue; // an unused chat: Codex lets go of it when VS Code closes it
       const t = trail.get(id);
       // On screen in some window: Claude Code would show an error banner in its place.
       if (t && t.shown) continue;
@@ -910,7 +915,7 @@ class SessionList {
         break;
       }
       // The X: off the list, and with `stop` its process ended too.
-      case 'dismiss': this.dismiss(a.id); if (a.stop) this.stop(this.reg(a.id)); break;
+      case 'dismiss': { this.dismiss(a.id); const r = this.reg(a.id); if (a.stop && r && !r.codex) this.stop(r); break; } // a Codex one's turn is stopped by core.js
       case 'restore': this.restore(a.id); break;
       case 'move': {
         this.folders.markMoved(a.id); // yours now: area folders leave it where you put it

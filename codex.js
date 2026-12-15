@@ -18,7 +18,7 @@
 // those by itself. Put to sleep (by hand, or by auto-close like a Claude session), each window's bridge lets go of
 // it, and the panel shows it asleep once the server has freed it (`loaded` false); it wakes when VS Code opens it
 // or anyone writes in it. A session the server freed on its own, never put to sleep, reads idle. The X interrupts a
-// turn: there is no process to stop.
+// working one's turn and puts none to sleep: there is no process to stop.
 //
 // Whether a turn finished is the session file's word (`unfinished` on its transcript), never guessed from
 // "no longer running": a stopped turn, or a server that went away, leaves no reply.
@@ -98,7 +98,7 @@ class CodexSessions {
     return [...this.recs.values()].map(r => ({
       sessionId: r.sessionId, cwd: r.cwd, name: r.name, status: r.status, waitingFor: r.waitingFor,
       statusUpdatedAt: r.statusUpdatedAt, startedAt: r.startedAt, kind: 'codex', entrypoint: 'codex', codex: true, unnamed: !r.named,
-      loaded: r.loaded !== false,
+      loaded: r.loaded !== false, ran: !!r.ran,
     }));
   }
   has(id) { return this.recs.has(id); }
@@ -139,7 +139,7 @@ class CodexSessions {
     if (!r) return 'it is no longer in Codex\'s list';
     return new Promise(resolve => {
       try {
-        cp.execFile(r.tool, ['--sleep', id], { timeout: 150e3 }, (err, _out, errOut) =>
+        cp.execFile(r.tool, ['--sleep', id], { timeout: 200e3 }, (err, _out, errOut) =>
           resolve(!err ? '' : String(errOut || '').replace(/^codex-shared: /, '').trim() || 'Codex did not let go of it'));
       } catch (e) { resolve(String(e.message || e)); }
     });

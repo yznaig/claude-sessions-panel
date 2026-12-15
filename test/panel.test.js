@@ -2987,7 +2987,7 @@ withHarness('a Codex session reads falling asleep until its server frees it, and
   h.step(); eq(h.row('cx').stopping, true);
   await asked; h.step();
   eq(h.row('cx').stopping, false); eq(h.row('cx').status, 'idle');
-  assert.match(h.warned.at(-1), /couldn't put "cx" to sleep: the server still holds it/);
+  assert.match(h.warned.at(-1), /couldn't put "cx" to sleep: Codex still holds it/);
   c.set('idle', { loaded: false }); h.step(); eq(h.row('cx').status, 'idle', 'freed later by itself: not slept');
 });
 
@@ -3000,6 +3000,26 @@ withHarness('a Codex session at work or waiting on you is not put to sleep, by h
   for (let i = 0; i < 6; i++) h.step(H);
   await h.pause();
   same(b.calls(), []); eq(h.row('b').status, 'busy'); eq(h.row('w').status, 'waiting'); eq(h.row('k').status, 'idle');
+});
+
+withHarness('auto-close tries a Codex session it could not put to sleep again only an hour later, and leaves an unused chat', async h => {
+  const u = h.codex('u'); u.set('idle', { ran: false }); const c = h.codex('cx', { sleepWorks: false }); // one fake tool for both: the last one's
+  h.start();
+  h.step(4.1 * H); await h.pause(400);
+  for (let i = 0; i < 5; i++) { h.step(60e3); await h.pause(100); }
+  same(c.calls(), ['--sleep ' + c.id], 'once, not on every look'); eq(h.row('cx').stopping, false); eq(h.row('cx').status, 'idle');
+  h.step(H); await h.pause(400);
+  eq(c.calls().length, 2);
+  eq(h.row('u').status, 'idle');
+  await h.send({ type: 'sleep', id: u.id });
+  assert.match(h.warned.at(-1), /nothing has been written in it yet/);
+});
+
+withHarness('the X on an idle Codex session removes it and puts nothing to sleep', async h => {
+  const c = h.codex('cx');
+  h.start(); h.step();
+  await h.send({ type: 'dismiss', id: c.id });
+  eq(h.row('cx').dismissed, true); same(c.calls(), []);
 });
 
 withHarness('auto-close puts a Codex session quiet for 4 hours to sleep', async h => {

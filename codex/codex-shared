@@ -48,6 +48,7 @@ import socket
 import struct
 import subprocess
 import sys
+import queue
 import tempfile
 import threading
 import time
@@ -64,7 +65,11 @@ REGISTER_LOCK = f'{RUN}/{UNIT}-register.lock'  # held by the register's one writ
 KEEP_DAYS = 30
 GONE_S = 60  # the register's writer ends when the server has been away this long
 SLEEP_DIR = f'{RUN}/{UNIT}-sleep'  # a file per session to let go of, named by its id; each bridge looks every second
-SLEEP_S = 100  # the server frees a session a minute after the last one holding it lets go
+LET_GO_S = 100  # a bridge tries this long to let go of a session at work; the server frees it a minute after that
+FREED_S = 70
+# VS Code's calls that work on a freed session and don't open it: anything else on a slept one opens it again first
+QUIET = {'thread/read', 'thread/turns/list', 'thread/items/list', 'thread/name/set', 'thread/metadata/update',
+         'thread/loaded/list'}
 PLACES = (HOME + '/.vscode-server/extensions/openai.chatgpt-*/bin/linux-x86_64/codex',
           HOME + '/.local/share/codex/[0-9]*/bin/codex')
 TOOLS = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'hive-tools')
@@ -637,6 +642,8 @@ class Bridge:
         #                      an id of its own: VS Code's id -> that one, as bytes
         self.slept = {}      # the sessions it let go of to put them to sleep: id -> how it had opened each, with what
         self.held = {}       # VS Code's calls on a slept session, held while it is opened again: id -> [(call id, method, params)]
+        self.outbox = queue.Queue()  # what the server's reader sends: it never waits for the gate, which `up` may hold
+        #                              while the server waits for the reader
         self.born = time.time()
         self.join()  # the first time, the caller has another way if this fails
 
@@ -650,6 +657,7 @@ class Bridge:
     def run(self):
         threading.Thread(target=self.up, daemon=True).start()
         threading.Thread(target=self.sleeps, daemon=True).start()
+        threading.Thread(target=self.sender, daemon=True).start()
         lost, why, joined = collections.deque(maxlen=self.LOST), 'again and again', True
         while len(lost) < self.LOST or time.time() - lost[0] > self.WITHIN:
             try:
@@ -695,7 +703,10 @@ class Bridge:
                     return  # the answer to a server that is gone
                 line = json.dumps({**d, 'id': asked[1]}).encode()
             elif i is not None:
-                self.asked[i] = method, d.get('params') or {}
+                params = d.get('params') or {}
+                if params.get('threadId') in self.slept and method not in QUIET | {'thread/resume', 'thread/unsubscribe'}:
+                    return self.wake(params['threadId'], (i, method, params))
+                self.asked[i] = method, params
             for mine, its in self.alias.items():
                 line = line.replace(mine, its)
             try:
@@ -713,8 +724,8 @@ class Bridge:
             return self.answered(i[len(OWN):], d)
         if method is None:
             asked, given = self.asked.pop(i, ('', {}))
-            if 'error' in d and given.get('threadId') in self.slept and asked not in ('thread/resume', 'thread/unsubscribe'):
-                return self.wake(given['threadId'], i, asked, given)  # it was let go of: opened again, then asked again
+            if asked == 'turn/start' and 'turn' in (d.get('result') or {}):
+                self.turns.setdefault(given.get('threadId'), d['result']['turn'])  # at work before turn/started says so
             if asked in ('thread/start', 'thread/resume', 'thread/fork') and 'result' in d:
                 self.opened[d['result']['thread']['id']] = asked, given
                 self.slept.pop(d['result']['thread']['id'], None)
@@ -735,6 +746,8 @@ class Bridge:
             mine = self.name_for(params['requestId'])
             self.questions.pop(mine, None)
             raw = {**d, 'params': {**params, 'requestId': mine}}
+        elif method == 'thread/status/changed' and tid in self.slept and params['status']['type'] == 'active':
+            self.outbox.put(self.wake(tid))  # another session wrote in it: VS Code is to see that turn
         elif method == 'thread/closed':
             self.opened.pop(tid, None)  # every connection hears it; a slept one is still VS Code's
             self.turns.pop(tid, None)
@@ -771,31 +784,41 @@ class Bridge:
                     at = os.stat(f'{SLEEP_DIR}/{tid}').st_mtime
                 except OSError:
                     continue
-                # one asked before this bridge began is not its own; one at work is tried again till the asker gives up
-                if seen.get(tid) != at and self.born <= at > time.time() - SLEEP_S and self.let_go(tid) is not None:
+                # one asked before this bridge began is not its own; one at work is tried again for a while
+                if seen.get(tid) != at and self.born <= at > time.time() - LET_GO_S and self.let_go(tid) is not None:
                     seen[tid] = at
 
-    def let_go(self, tid):
-        """True once let go of, False when it isn't this window's to let go of, None while it is at work."""
+    def let_go(self, its):
+        """True once let go of, False when it isn't this window's to let go of, None while it is at work. `its` is the
+        server's id, which differs from VS Code's for one begun again on a later server."""
         with self.gate:
+            tid = next((m.decode() for m, s in self.alias.items() if s.decode() == its), its)
             how = self.opened.get(tid, ('',))[0]
             if not how or how == 'thread/start':  # not open here, or begun and not used: no file to open it again from
                 return False
-            if tid in self.turns or any(p.get('threadId') == tid for _, p in list(self.asked.values())):
+            if tid in self.turns or tid in self.held or any(p.get('threadId') == tid for _, p in list(self.asked.values())):
                 return None  # a turn, or a call that may start one
             self.slept[tid] = self.opened.pop(tid)
             self.own_call('sleep:' + tid, 'thread/unsubscribe', {'threadId': self.its(tid)})
             return True
 
-    def wake(self, tid, i, method, params):
-        """A call on a slept session: held while it is opened again, then sent as it was. Several may wait for one opening."""
+    def wake(self, tid, call=None):
+        """Opens a slept session again, for VS Code: a call of VS Code's on it is held till then and sent as it was.
+        Several may wait for one opening. Returns the opening to send when there is one, else None; `up` sends it at
+        once, under the gate it holds."""
         first = tid not in self.held
-        self.held.setdefault(tid, []).append((i, method, params))
-        if first:
-            with self.gate:
-                how, given = self.slept[tid]
-                config = {'config': given['config']} if given.get('config') else {}
-                self.own_call('wake:' + tid, 'thread/resume', {'threadId': self.its(tid), 'excludeTurns': True, **config})
+        self.held.setdefault(tid, [])
+        if call:
+            self.held[tid].append(call)
+        if not first:
+            return None
+        how, given = self.slept[tid]
+        config = {'config': given['config']} if given.get('config') else {}
+        opening = ('own', 'wake:' + tid, 'thread/resume', {'threadId': self.its(tid), 'excludeTurns': True, **config})
+        if call:
+            self.send_out(opening)
+            return None
+        return opening
 
     def answered(self, what, d):
         kind, _, tid = what.partition(':')
@@ -810,20 +833,33 @@ class Bridge:
         if opened:  # else VS Code opened it again itself meanwhile
             self.opened[tid] = opened
         self.state({**d['result'], 'thread': {**d['result']['thread'], 'id': tid}})
-        with self.gate:
-            for i, method, params in held:
-                self.asked[i] = method, params
-                line = json.dumps({'id': i, 'method': method, 'params': params}).encode()
-                for mine, its in self.alias.items():
-                    line = line.replace(mine, its)
-                self.wire.send(line)
+        for i, method, params in held:
+            self.outbox.put(('vs', i, method, params))
 
-    def own_call(self, what, method, params):
-        """A call of the bridge's own, answered among VS Code's; the gate is held."""
+    def sender(self):
+        while True:
+            item = self.outbox.get()
+            if item:
+                with self.gate:
+                    self.send_out(item)
+
+    def send_out(self, item):
+        """A call of the bridge's own, answered among VS Code's, or one of VS Code's it held; the gate is held."""
+        kind, i, method, params = item
+        if kind == 'vs':
+            self.asked[i] = method, params  # lost on the way, `rejoin` tells VS Code so
+            line = json.dumps({'id': i, 'method': method, 'params': params}).encode()
+            for mine, its in self.alias.items():
+                line = line.replace(mine, its)
+        else:
+            line = json.dumps({'id': OWN + i, 'method': method, 'params': params}).encode()
         try:
-            self.wire.send(json.dumps({'id': OWN + what, 'method': method, 'params': params}).encode())
+            self.wire.send(line)
         except OSError:
             pass  # `run` hears of it too
+
+    def own_call(self, what, method, params):
+        self.send_out(('own', what, method, params))
 
     def name_for(self, i):
         return f'{self.nth}:{i}' if self.nth else i
@@ -1058,10 +1094,10 @@ def sleep(tid):
     finally:
         s.close()
     c = Client()
-    until = time.time() + SLEEP_S
+    until = time.time() + LET_GO_S + FREED_S
     while tid in c.call('thread/loaded/list', {})['data']:
         if time.time() > until:
-            raise Down('the server still holds it: something besides VS Code has it open')
+            raise Down('Codex still holds it: it was written in meanwhile, or something besides VS Code has it open')
         time.sleep(1)
 
 

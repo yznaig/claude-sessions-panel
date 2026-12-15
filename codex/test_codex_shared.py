@@ -387,26 +387,62 @@ class Shared(unittest.TestCase):
             hear()
         return say, hear
 
-    def test_a_slept_session_is_let_go_of_and_opened_again_when_vs_code_writes_in_it(self):
-        freed = []
-        srv = self.serve(turn_start=lambda d: 'thread not found: a' if freed and len(freed) < 2 else {'turn': {'id': 't'}},
-                         thread_resume=lambda d: freed.append(d['id']) or {'thread': {'id': 'a'}} if d['id'] == 'codex-shared:wake:a' else {'thread': {'id': d['params']['threadId']}},
-                         thread_unsubscribe=lambda d: freed.append(1) or {'status': 'unsubscribed'})
+    def test_a_slept_session_is_let_go_of_and_opened_again_before_vs_code_writes_in_it(self):
+        # a session let go of may still be held by the server for a minute: a turn there would reach nobody
+        srv = self.serve(turn_start={'turn': {'id': 't'}}, thread_unsubscribe={'status': 'unsubscribed'})
         say, hear = self.opened_here(srv, 'a', 'b')
         self.ask_to_sleep('a')
         self.until(srv, self.lets_go)
         self.assertEqual([d['id'] for d in srv.got if d.get('method') == 'thread/unsubscribe'], ['codex-shared:sleep:a'])
         srv.say({'method': 'thread/closed', 'params': {'threadId': 'a'}})  # every connection hears it
         self.assertEqual(hear()['method'], 'thread/closed')
+        say({'id': 5, 'method': 'thread/turns/list', 'params': {'threadId': 'a'}})  # only looks: stays asleep
+        self.assertEqual(hear()['id'], 5)
         say({'id': 3, 'method': 'turn/start', 'params': {'threadId': 'a', 'input': 'hi'}})
-        self.assertEqual(hear(), {'id': 3, 'result': {'turn': {'id': 't'}}})  # no error on the way
+        self.assertEqual(hear(), {'id': 3, 'result': {'turn': {'id': 't'}}})
         self.assertEqual([(d['id'], d['method']) for d in srv.got if d.get('params', {}).get('threadId') == 'a'][1:],
-                         [('codex-shared:sleep:a', 'thread/unsubscribe'), (3, 'turn/start'),
+                         [('codex-shared:sleep:a', 'thread/unsubscribe'), (5, 'thread/turns/list'),
                           ('codex-shared:wake:a', 'thread/resume'), (3, 'turn/start')])
         self.assertEqual(srv.got[-2]['params'], {'threadId': 'a', 'excludeTurns': True, 'config': {'model': 'm'}})
         say({'id': 4, 'method': 'turn/start', 'params': {'threadId': 'a'}})
         self.assertEqual(hear()['id'], 4)  # awake: asked once
         self.assertEqual(len([d for d in srv.got if d.get('id') == 4]), 1)
+
+    def test_a_slept_session_another_session_writes_in_is_followed_again(self):
+        srv = self.serve()
+        say, hear = self.opened_here(srv, 'a')
+        self.ask_to_sleep('a')
+        self.until(srv, self.lets_go)
+        srv.say({'method': 'thread/status/changed', 'params': {'threadId': 'a', 'status': {'type': 'active', 'activeFlags': []}}})
+        self.assertEqual(hear()['method'], 'thread/status/changed')
+        self.until(srv, lambda d: d.get('id') == 'codex-shared:wake:a')
+        say({'id': 3, 'method': 'turn/steer', 'params': {'threadId': 'a'}})
+        self.assertEqual(hear()['id'], 3)
+        self.assertEqual(len([d for d in srv.got if d.get('method') == 'thread/resume']), 2, 'opened again once')
+
+    def test_a_session_begun_again_on_a_later_server_is_let_go_of_by_its_new_id(self):
+        srv = self.serve(thread_start={'thread': {'id': 'old-id'}})
+        _, say, hear = self.talk()
+        say(*self.HELLO, {'id': 2, 'method': 'thread/start', 'params': {'cwd': '/w'}})
+        hear(), hear()
+        srv.close()
+        new = self.serve(thread_start={'thread': {'id': 'new-id'}}, thread_resume='no rollout found')
+        say({'id': 3, 'method': 'turn/start', 'params': {'threadId': 'old-id'}})
+        hear()
+        new.say({'method': 'turn/started', 'params': {'threadId': 'new-id', 'turn': {'id': 't', 'items': [], 'status': 'inProgress'}}})
+        new.say({'method': 'turn/completed', 'params': {'threadId': 'new-id', 'turn': {'id': 't', 'status': 'completed'}}})
+        hear(), hear()
+        self.ask_to_sleep('new-id')  # the register names it by the server's id
+        self.until(new, lambda d: self.lets_go(d, 'new-id'))
+
+    def test_a_turn_just_begun_is_not_let_go_of(self):
+        srv = self.serve(turn_start={'turn': {'id': 't', 'status': 'inProgress'}})
+        say, hear = self.opened_here(srv, 'a')
+        say({'id': 3, 'method': 'turn/start', 'params': {'threadId': 'a'}})
+        hear()  # answered; turn/started not heard yet
+        self.ask_to_sleep('a')
+        self.m.time.sleep(1.5)
+        self.assertFalse([d for d in srv.got if self.lets_go(d)])
 
     def test_a_session_at_work_is_let_go_of_once_its_turn_ends(self):
         srv = self.serve()
@@ -448,7 +484,7 @@ class Shared(unittest.TestCase):
         self.m.sleep('a')
         self.assertTrue(os.path.exists(f'{self.m.SLEEP_DIR}/a'))
         self.assertEqual(loaded, [['b']])
-        self.m.SLEEP_S = 1
+        self.m.LET_GO_S, self.m.FREED_S = 1, 0
         with self.assertRaisesRegex(self.m.Down, 'something besides VS Code'):
             self.m.sleep('b')
         os.unlink(self.m.SOCK)
