@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.54.0 — 2026-12-15
+**The ready sound rings only for a Desk and a sit-down** (decision e1215-16). Aaron: "I only get sound notifications from a ready Desk tier session, or a sitdown tier session"; "I also will still need a sound-effect on any sessions that need my approval prompt or a question answered".
+- **Who rings when green.** A session whose last hive role is `desk`, and a sit-down sub-session (children.json `kind: sit-down`), debriefed or not. Builders, errands, crew, and sessions you started yourself go green quietly. The rules that already kept a green quiet still hold (in a folder, recap at Desk, red or paused).
+- **Blue is unchanged**: a permission or a question rings for every session.
+- **Tag one the other way**: right-click → **Ready sound** (a tick when it rings; "set by you" when tagged). Tagging it back to its tier's default drops the tag. Shared by every window, carried to a session that continues it.
+- **Setting** `claudeSessions.sound.readyFrom`: `deskAndSitDowns` (default) or `all`.
+- **No sounds at all lately:** nothing in the code or settings turned sounds off (enabled, files present, the PowerShell path loads them from WSL). *Claude Sessions: Play Test Sounds* tells whether this window plays them.
+- **Tested:** 3 new tests; 238 panel and 59 bridge tests pass. ↻ Reload Panel picks up the code; the new setting's description shows after a window reload.
+
 ## 0.53.0 and codex-shared — 2026-12-15
 **Alt+Q and Alt+Shift+Q walk Codex chats too**, mixed in with Claude sessions in the order you last looked at them.
 - **Why it was needed.** The history read only the session-trail mod's record of what VS Code shows, and that mod lives in Claude Code: a Codex chat never entered it, so Alt+Q skipped every one.

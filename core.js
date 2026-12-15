@@ -343,7 +343,7 @@ class Provider {
         break;
       }
       case 'mark': this.back(); list.act({ type: m.type, id: m.id }); break;
-      case 'ack': case 'restore': case 'keep': case 'park': list.act({ type: m.type, id: m.id }); break;
+      case 'ack': case 'restore': case 'keep': case 'park': case 'readySound': list.act({ type: m.type, id: m.id }); break;
       case 'color': list.act({ type: 'color', id: m.id, color: m.color }); break;
       case 'note': list.act({ type: 'note', id: m.id, text: m.text }); break;
       case 'dismiss': await this.remove(m.id); break;
@@ -1022,6 +1022,7 @@ function start(host) {
     store: context.globalState, transcripts: readers, procs, scope, now: () => Date.now(),
     hive: new HiveLog(path.join(os.homedir(), '.claude', 'session-hive')),
     autoColors: () => cfg().get('autoColors'),
+    readyFrom: () => cfg().get('sound.readyFrom'),
     noRemovedList: () => cfg().get('noRemovedList'),
     removedClearMs: () => (cfg().get('removedClearHours') || 12) * 3600e3,
     autoCloseMs: () => { const h = cfg().get('autoCloseHours'); return (typeof h === 'number' && h >= 0 ? h : 4) * 3600e3; },

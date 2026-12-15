@@ -42,6 +42,46 @@ withHarness('a turn ending turns a session green with a sound; a click clears it
   eq(h.executed.at(-1)[0], 'claude-vscode.editor.open'); eq(h.executed.at(-1)[1], a.id);
 });
 
+// ---- ready sound tiers (e1215-16) ---------------------------------------------
+
+withHarness('by default only a Desk and a sit-down ring when a reply is ready; needing you rings for every session', async h => {
+  delete h.config['sound.readyFrom'];
+  const desk = h.session('desk', { status: 'busy' }), sit = h.session('sit', { status: 'busy' });
+  const builder = h.session('builder', { status: 'busy' }), mine = h.session('mine', { status: 'busy' });
+  h.hive({ dir: 'role', from: 'desk-1', fromId: desk.id, workspace: h.proj, area: 'hire', role: 'desk' });
+  h.hiveChild('sit-1', 'desk-1', { kind: 'sit-down', sessionId: sit.id });
+  h.hiveChild('builder-1', 'desk-1', { kind: 'errand', sessionId: builder.id });
+  h.start();
+  builder.set('idle'); mine.set('idle'); h.step();
+  same(h.takeSounds(), [], 'an errand and a session of your own go green quietly');
+  eq(h.row('builder').attention, 'ready'); eq(h.row('mine').attention, 'ready');
+  eq(h.row('builder').readySound, false);
+  desk.set('idle'); h.step(); same(h.takeSounds(), ['ready'], 'the Desk');
+  h.step(2000); sit.set('idle'); h.step(); same(h.takeSounds(), ['ready'], 'the sit-down');
+  eq(h.row('sit').readySound, true);
+  builder.set('waiting'); h.step(); same(h.takeSounds(), ['waiting'], 'a question for you rings whoever asks it');
+});
+
+withHarness('a row tagged from its menu rings the other way, kept until untagged', async h => {
+  delete h.config['sound.readyFrom'];
+  const mine = h.session('mine', { status: 'busy' }), desk = h.session('desk', { status: 'busy' });
+  h.hive({ dir: 'role', from: 'desk-1', fromId: desk.id, workspace: h.proj, area: 'hire', role: 'desk' });
+  h.start();
+  await h.send({ type: 'readySound', id: mine.id }); await h.send({ type: 'readySound', id: desk.id });
+  eq(h.row('mine').readySound, true); eq(h.row('mine').readySoundTagged, true);
+  eq(h.row('desk').readySound, false); eq(h.row('desk').readySoundTagged, true);
+  mine.set('idle'); h.step(); same(h.takeSounds(), ['ready']);
+  h.step(2000); desk.set('idle'); h.step(); same(h.takeSounds(), [], 'the Desk tagged quiet');
+  await h.send({ type: 'readySound', id: desk.id });
+  eq(h.row('desk').readySound, true); eq(h.row('desk').readySoundTagged, false, 'back to its tier: no tag kept');
+});
+
+withHarness('readyFrom "all" rings for every session', h => {
+  const a = h.session('a', { status: 'busy' });
+  h.start();
+  a.set('idle'); h.step(); same(h.takeSounds(), ['ready']); eq(h.row('a').readySound, true);
+});
+
 withHarness("another window's session: its turn ending or needing you makes no sound here", h => {
   // Its own window sounds for it; a headless run in a temp folder (claude -p) is in no window and stays silent.
   const far = h.session('far', { status: 'busy', cwd: h.other });

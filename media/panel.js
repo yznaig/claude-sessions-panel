@@ -173,6 +173,8 @@
       items.push({ label: 'Keep running (never auto-close)', checked: !!r.keep, run: () => post({ type: 'keep', id: r.id }) });
     }
     items.push('-', { label: 'Parked (other sessions don\'t message it)', checked: !!r.parked, run: () => post({ type: 'park', id: r.id }) });
+    // Off the list's own rows (a filed copy, a stopped one) it isn't known: no item.
+    if (r.readySound !== undefined) items.push({ label: r.readySoundTagged ? 'Ready sound (set by you)' : 'Ready sound', checked: !!r.readySound, run: () => post({ type: 'readySound', id: r.id }) });
     items.push({ label: 'Dot color…', run: () => colorMenu(r, x, y) });
     // A note of your own, typed in a box that opens under the row.
     if (r.note) items.push({ label: 'Edit note', run: () => editNote(r) }, { label: 'Remove note', run: () => post({ type: 'note', id: r.id, text: '' }) });

@@ -149,6 +149,7 @@ class Harness {
     this.config = {
       sessionsDir: path.join(this.home, '.claude/sessions'), removedClearHours: 12, autoCloseHours: 4,
       'sound.enabled': true, 'sound.ready': path.join(this.home, 'ready.wav'), 'sound.waiting': path.join(this.home, 'waiting.wav'),
+      'sound.readyFrom': 'all', // every session rings, as before tiers; the tier tests unset it to get the default
       focusCommand: 'claude-vscode.editor.open',
       searchFolders: [path.join(this.home, '.claude/projects')],
       askCommand: path.join(this.home, 'fake-claude'),

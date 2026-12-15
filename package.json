@@ -2,7 +2,7 @@
   "name": "claude-sessions-panel",
   "displayName": "Claude Sessions",
   "description": "A bottom-panel tab listing your live Claude Code and Codex sessions: running, response ready (green), needs an answer (blue). Click to focus the session. Plus a Usage view: the current usage windows of every Claude Code and Codex login on the machine.",
-  "version": "0.53.0",
+  "version": "0.54.0",
   "publisher": "yznaig",
   "license": "MIT",
   "author": "yznaig",
@@ -239,6 +239,13 @@
           "type": "boolean",
           "default": true,
           "description": "Play a sound when a session has a response ready or needs an answer."
+        },
+        "claudeSessions.sound.readyFrom": {
+          "type": "string",
+          "enum": ["deskAndSitDowns", "all"],
+          "enumDescriptions": ["A Desk and a sit-down sub-session ring when a reply is ready; the rest go green quietly. A row's menu (Ready sound) tags any one the other way.", "Every session rings when a reply is ready, as before 0.54.0."],
+          "default": "deskAndSitDowns",
+          "description": "Which sessions play the 'response ready' sound. The 'needs an answer' sound (a permission or a question for you) plays for every session either way."
         },
         "claudeSessions.sound.ready": {
           "type": "string",

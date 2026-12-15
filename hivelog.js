@@ -12,6 +12,8 @@
 //   const hive = new HiveLog(hiveDir)
 //   hive.reportedTo(sessionId, sinceMs) -> the Desk or parent it reported to at or after sinceMs, or null
 //   hive.keepsRow(sessionId) -> true for a sit-down sub-session that has not sent its final debrief
+//   hive.isSitDown(sessionId) -> true for a sit-down sub-session, debriefed or not
+//   hive.isDesk(sessionId) -> true when the role it last took is a desk
 //   hive.roleOf(sessionId) -> { area, role } it last took, or null
 //   hive.holdsLead(sessionId) -> true while it is the newest to take a lead role (LEAD_ROLES) in some area
 //   hive.areaOf(sessionId, name) -> { workspace, area } the session works in, or null: the area of the role
@@ -189,6 +191,17 @@ class HiveLog {
     const m = this.marks.get(sessionId);
     if (m && m.kind === 'done') return false;
     return this.sitDowns.some(k => (k.sessionId && k.sessionId === sessionId) || (k.bgId && sessionId.startsWith(k.bgId)));
+  }
+
+  isSitDown(sessionId) {
+    this.refresh();
+    return this.sitDowns.some(k => (k.sessionId && k.sessionId === sessionId) || (k.bgId && sessionId.startsWith(k.bgId)));
+  }
+
+  isDesk(sessionId) {
+    this.refresh();
+    const r = this.roles.get(sessionId);
+    return !!r && r.role === 'desk';
   }
 
   holdsLead(sessionId) {

@@ -43,6 +43,7 @@ const KEYS = {
   colors: 'claudeSessions.colors',
   notes: 'claudeSessions.notes',
   carriedOn: 'claudeSessions.carriedOn',
+  readySound: 'claudeSessions.readySound',
 };
 // A session of this window's folder that stops while VS Code keeps running was ended on purpose and
 // leaves the saved list after this long; when VS Code itself closes, the panel is gone well before.
@@ -367,6 +368,21 @@ class Marks {
   }
 }
 
+// ---- Ready sound: which sessions ring when a reply is ready (Aaron, e1215-16) ---------------------
+// By default a Desk (the role it last took) and a sit-down sub-session ring, and no other: builders, errands,
+// crew and the rest go green quietly. Setting claudeSessions.sound.readyFrom "all" rings for every one. A row's
+// menu tags one the other way; saved as [id, true | false], shared by every window. The waiting sound (a
+// permission or a question for you) is not this: it rings for every session.
+class ReadySound {
+  constructor(store) { this.store = store; }
+  map() { const s = this.store.get(KEYS.readySound, []); return new Map(Array.isArray(s) ? s.filter(x => Array.isArray(x) && typeof x[1] === 'boolean') : []); }
+  set(id, on, byDefault) {
+    const m = this.map();
+    if (on === byDefault) m.delete(id); else m.set(id, on);
+    void this.store.update(KEYS.readySound, [...m].slice(-300));
+  }
+}
+
 // ---- Colors: a dot color you chose per session, to tell sessions apart at a glance -------------
 // Saved as [id, '#rrggbb' | 'none'], shared by every window and kept through sleep, Removed and
 // restarts. 'none' is "No color", which also turns the automatic color off; no entry means automatic.
@@ -434,7 +450,7 @@ class CarriedOn {
 // ---- the list ---------------------------------------------------------------------------------
 
 class SessionList {
-  constructor({ store, transcripts, procs, hive, autoColors, noRemovedList, scope, now, removedClearMs, autoCloseMs, live, ended, parkedJob, failedSpent, lineage, codexSleep }, carried) {
+  constructor({ store, transcripts, procs, hive, autoColors, noRemovedList, readyFrom, scope, now, removedClearMs, autoCloseMs, live, ended, parkedJob, failedSpent, lineage, codexSleep }, carried) {
     this.hive = hive || null;
     // Has VS Code let go of a Codex session (codex.js sleep); resolves to '' once its server freed it, else why not.
     this.codexSleep = codexSleep || (() => Promise.resolve('no Codex here'));
@@ -445,6 +461,8 @@ class SessionList {
     // A background session Claude Code retired after an hour at its prompt (jobs.js): kept, as asleep.
     this.parkedJob = parkedJob || (() => null);
     this.autoColors = autoColors || (() => undefined);
+    // claudeSessions.sound.readyFrom: 'deskAndSitDowns' (default) or 'all' (ReadySound).
+    this.readyFrom = readyFrom || (() => undefined);
     this.noRemovedList = noRemovedList || (() => undefined);
     this.store = store;
     this.transcripts = transcripts;
@@ -480,6 +498,7 @@ class SessionList {
     };
     this.asleep = new Asleep(store, this.now, carried);
     this.kept = new Marks(store, KEYS.kept);
+    this.readySound = new ReadySound(store);
     this.parked = new Marks(store, KEYS.parked);
     this.colors = new Colors(store);
     this.notes = new Notes(store);
@@ -611,7 +630,7 @@ class SessionList {
         // ready to close or paused, is quiet too, unless it is answering your own prompt. One already
         // green from its watch doesn't sound again when the watch ends.
         const mark = this.markOf(r);
-        if (was !== 'ready' && !this.folders.of(id) && this.scope.shows(r.cwd) && !this.relayOf(r) && (!mark || this.answersYou(r, mark))) sounds.push('ready');
+        if (was !== 'ready' && !this.folders.of(id) && this.scope.shows(r.cwd) && !this.relayOf(r) && (!mark || this.answersYou(r, mark)) && this.rings(id)) sounds.push('ready');
       }
       this.prevStatus.set(id, status);
     }
@@ -703,6 +722,8 @@ class SessionList {
     const note = this.notes.get(from);
     if (note && !this.notes.get(to)) this.notes.set(to, note);
     for (const m of [this.kept, this.parked]) { const s = m.ids(); if (s.has(from) && !s.has(to)) m.toggle(to); }
+    const tags = this.readySound.map();
+    if (tags.has(from) && !tags.has(to)) this.readySound.set(to, tags.get(from), this.ringsByDefault(to));
     this.folders.load();
     const folder = this.folders.of(from);
     if (folder && !this.folders.of(to)) this.folders.file(to, folder, this.saved.entry(to) || this.entryOf(r, now));
@@ -794,6 +815,13 @@ class SessionList {
     if (!this.hive) return null;
     return this.hive.reportedTo(r.sessionId, this.transcripts.readTranscript(r).turnAt);
   }
+
+  // Whether its ready reply rings: the row's own tag, else its tier (ReadySound).
+  ringsByDefault(id) {
+    if (this.readyFrom() === 'all') return true;
+    return !!this.hive && !!((this.hive.isDesk && this.hive.isDesk(id)) || (this.hive.isSitDown && this.hive.isSitDown(id)));
+  }
+  rings(id, tags = this.readySound.map()) { return tags.has(id) ? tags.get(id) : this.ringsByDefault(id); }
 
   // A sub-session's ready-to-close or paused mark (hivelog.js markOf), while one holds: set by a final
   // debrief that passed the hive's open-task check, `hive.py done` or the paused form; cleared by new
@@ -900,6 +928,7 @@ class SessionList {
     switch (a.type) {
       case 'ack': this.attention.delete(a.id); this.asleep.clearReady(a.id); break;
       case 'keep': this.kept.toggle(a.id); break;
+      case 'readySound': this.readySound.set(a.id, !this.rings(a.id), this.ringsByDefault(a.id)); break;
       case 'park': this.parked.toggle(a.id); break;
       case 'sleep': this.stop(this.reg(a.id)); break;
       case 'color': this.colors.set(a.id, a.color); break;
@@ -1012,7 +1041,7 @@ class SessionList {
     const shown = cwd => showAll || this.scope.shows(cwd);
     const kept = this.kept.ids();
     const colors = this.colors.map();
-    const marks = { kept, parked: this.parked.ids(), colors, notes: this.notes.map() };
+    const marks = { kept, parked: this.parked.ids(), colors, notes: this.notes.map(), readySound: this.readySound.map() };
     this.asleep.load();
     const rows = [];
     // Carried on by a session resumed under a new id: that one's row stands for it.
@@ -1062,6 +1091,7 @@ class SessionList {
         relayedTo: relayedTo || '', pausedFor: attention === 'paused' ? mark.what : '',
         answered: answered && (attention === 'closable' || attention === 'paused'),
         keep: kept.has(id), stopping: slept ? !slept.down : !!(this.asleep.get(id) && this.asleep.get(id).pid === r.pid), canStop: this.stoppable(r),
+        readySound: this.rings(id, marks.readySound), readySoundTagged: marks.readySound.has(id),
         parked: marks.parked.has(id), ...this.dotColor(id, colors.get(id), [r.name, this.transcripts.displayName(r)]),
         note: marks.notes.get(id) || '', unread,
       });
