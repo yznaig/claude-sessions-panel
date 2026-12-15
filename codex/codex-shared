@@ -61,6 +61,10 @@ SOCK = f'{RUN}/{UNIT}.sock'
 LOCK = f'{RUN}/{UNIT}.lock'
 STARTED_AS = f'{RUN}/{UNIT}.settings'  # the settings the running server was started with
 REGISTER = os.environ.get('CODEX_SHARED_REGISTER') or HOME + '/.claude/codex-sessions'
+# When VS Code last showed each session, for the panel's Alt+Q: <id>.json, {sessionId, shownAt} in ms. The bridge
+# writes it when VS Code opens a session or sends it a turn, the only sign a chat in Codex's own sidebar gives.
+TRAIL = os.environ.get('CODEX_SHARED_TRAIL') or HOME + '/.claude/codex-trail'
+RESTORED_S = 30  # what VS Code opens this soon after it starts the bridge is its tabs coming back, not a look
 REGISTER_LOCK = f'{RUN}/{UNIT}-register.lock'  # held by the register's one writer while it runs
 KEEP_DAYS = 30
 GONE_S = 60  # the register's writer ends when the server has been away this long
@@ -584,6 +588,20 @@ class Register:
                 time.sleep(wait)
 
 
+def seen(tid):
+    """Notes that VS Code just showed this session; history goes without it if the note can't be written."""
+    if not tid:
+        return
+    try:
+        os.makedirs(TRAIL, exist_ok=True)
+        tmp = f'{TRAIL}/{tid}.json.{os.getpid()}.tmp'
+        with open(tmp, 'w') as f:
+            json.dump({'sessionId': tid, 'shownAt': int(time.time() * 1000)}, f)
+        os.replace(tmp, f'{TRAIL}/{tid}.json')
+    except OSError:
+        pass
+
+
 def version_stamp():
     return f'{os.path.realpath(__file__)} {os.stat(__file__).st_mtime_ns}'
 
@@ -710,6 +728,8 @@ class Bridge:
                 line = json.dumps({**d, 'id': asked[1]}).encode()
             elif i is not None:
                 params = d.get('params') or {}
+                if method == 'turn/start' or (method == 'thread/resume' and time.time() - self.born > RESTORED_S):
+                    seen(self.its(params.get('threadId') or ''))
                 if params.get('threadId') in self.slept and method not in QUIET | {'thread/resume', 'thread/unsubscribe'}:
                     return self.wake(params['threadId'], (i, method, params))
                 self.asked[i] = method, params

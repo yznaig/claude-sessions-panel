@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.53.0 and codex-shared — 2026-12-15
+**Alt+Q and Alt+Shift+Q walk Codex chats too**, mixed in with Claude sessions in the order you last looked at them.
+- **Why it was needed.** The history read only the session-trail mod's record of what VS Code shows, and that mod lives in Claude Code: a Codex chat never entered it, so Alt+Q skipped every one.
+- **How a Codex chat counts as seen.** Its tab coming to the front; a panel row or Alt+Q opening it; and, for a chat in Codex's own sidebar (which tells no one what it shows), the bridge noting when VS Code opens one or sends it a message you typed. Each writes `~/.claude/codex-trail/<id>.json`; one gone from the register for a week is dropped.
+- **Opening one** goes the way a click on its row does: the sidebar or its tab, and the reload offer in a window still on its own Codex server. Alt+A on a Codex chat says an aside is for Claude sessions.
+- **Limit.** A sidebar chat you only glance at, already open and not written in, isn't counted until you type in it or open it from the panel.
+- **The bridge part needs each VS Code window reloaded once** (the same reload Codex sleep needs); the panel part works after Reload Panel.
+- **Tested:** 5 new panel tests and 1 bridge test; 233 panel and 59 bridge tests pass.
+
 ## 0.52.0 and codex-shared — 2026-12-15
 **A Codex session can be put to sleep, like a Claude session.** Right-click it, **Put to sleep**; auto-close does it too after the same hours idle, and **Keep running** keeps it awake.
 - **Why it was needed.** A Codex session has no process: the one Codex server holds it while anyone has it open, and frees it a minute after the last one lets go. A VS Code window keeps every Codex chat it has open, so those were never freed (Laravel Rust: held 14 hours after its last turn).

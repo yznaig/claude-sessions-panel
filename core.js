@@ -437,7 +437,7 @@ class Provider {
       return null;
     }
     const reg = this.list.reg(id);
-    if (reg && reg.codex) { await openCodex(id); return null; }
+    if (reg && reg.codex) { await openCodex(id, this.codex); return null; }
     if (!reg) return this.wakeIn(id);
     if (reg.kind !== 'bg') return id;
     const job = reg.jobId || String(reg.sessionId).slice(0, 8);
@@ -787,15 +787,19 @@ function openSession(id) {
 // to allow that, and a no there opens nothing. A tab is the fallback when the link can't be handed over.
 const CODEX = 'openai.chatgpt';
 const RELOAD_WINDOW = 'Reload Window';
-async function openCodex(id) {
+// What it opens counts as seen, for Alt+Q.
+async function openCodex(id, codex) {
   const uri = vscode.Uri.from({ scheme: 'openai-codex', authority: 'route', path: `/local/${id}` });
   const open = vscode.window.tabGroups.all.find(g => g.tabs.some(t => t.input && t.input.uri && t.input.uri.toString() === uri.toString()));
   if (!open && vscode.workspace.getConfiguration('claudeCode').get('preferredLocation') === 'sidebar') {
     const link = vscode.Uri.from({ scheme: vscode.env.uriScheme, authority: CODEX, path: `/local/${id}` });
-    try { if (await vscode.env.openExternal(link)) return; } catch { /* a tab, then */ }
+    let taken = false;
+    try { taken = await vscode.env.openExternal(link); } catch { /* a tab, then */ }
+    if (taken) { codex.seen(id); return; }
   }
   await vscode.commands.executeCommand('vscode.openWith', uri, 'chatgpt.conversationEditor',
     { viewColumn: open ? open.viewColumn : vscode.ViewColumn.Active, preserveFocus: false, preview: false });
+  codex.seen(id);
 }
 
 // This window's Codex is on a private server: on another login it answers "no rollout found" for every
@@ -860,8 +864,9 @@ function html(webview, rootUri) {
 // ---- session history (Alt+Q / Alt+Shift+Q) ------------------------------------
 //
 // The session-trail mod writes ~/.claude/session-trail/<id>.json each time VS Code
-// shows or hides a session. Going back walks a snapshot of this window's live
-// sessions, most recently shown first. The walk continues while you are still on
+// shows or hides a Claude session; a Codex session's last time on screen is in
+// ~/.claude/codex-trail (codex.js, seen). Going back walks a snapshot of this window's
+// live sessions of both kinds, most recently shown first. The walk continues while you are still on
 // the session it last took you to; look at any other session and the next press
 // starts a fresh walk from there, so one press always means "the one before this".
 
@@ -880,19 +885,40 @@ function readTrail() {
   return out;
 }
 
+// A Codex chat's editor tab, and the session it shows; null for any other tab.
+function codexTabId(tab) {
+  const uri = tab && tab.input && tab.input.uri;
+  const m = uri && uri.scheme === 'openai-codex' && /^\/local\/([^/]+)$/.exec(uri.path || '');
+  return m ? m[1] : null;
+}
+
+// Whether a Codex session is on screen. Its tab says so; a chat in Codex's own sidebar has no word for it,
+// so one with no tab counts as on screen and the newest time it was seen decides.
+function codexShown(id) {
+  let tabbed = false;
+  for (const g of vscode.window.tabGroups.all) {
+    for (const t of g.tabs) if (codexTabId(t) === id) { if (t.isActive) return true; tabbed = true; }
+  }
+  return !tabbed;
+}
+
 class History {
-  constructor(look, list, scope) { this.look = look; this.list = list; this.scope = scope; this.walk = null; }
+  constructor(look, list, scope, codex) { this.look = look; this.list = list; this.scope = scope; this.codex = codex; this.walk = null; }
 
   // This window's live sessions that VS Code has shown, most recently shown first.
   ordered() {
     this.look();
     const live = new Map(this.list.running().map(s => [s.sessionId, s]));
-    const trail = readTrail();
     const rows = [];
-    for (const [id, t] of trail) {
+    for (const [id, t] of readTrail()) {
       const s = live.get(id);
-      if (!s || !this.scope.shows(s.cwd || t.cwd)) continue;
+      if (!s || s.codex || !this.scope.shows(s.cwd || t.cwd)) continue;
       rows.push({ id, name: displayName(s), shown: !!t.shown, shownAt: t.shownAt });
+    }
+    for (const [id, t] of this.codex.readSeen()) {
+      const s = live.get(id);
+      if (!s || !s.codex || !this.scope.shows(s.cwd)) continue;
+      rows.push({ id, name: s.name || String(id).slice(0, 8), codex: true, shown: codexShown(id), shownAt: t.shownAt });
     }
     rows.sort((a, b) => b.shownAt - a.shownAt);
     return rows;
@@ -917,11 +943,13 @@ class History {
       vscode.window.setStatusBarMessage(`Claude Sessions: no ${dir < 0 ? 'earlier' : 'later'} session`, 2500);
       return;
     }
-    this.walk.at = next;
     const target = this.walk.list[next];
+    if (target.codex && windowServer() === 'private') { await offerReload(); return; }
+    this.walk.at = next;
     try {
-      await openSession(target.id);
-      vscode.window.setStatusBarMessage(`Claude: ${target.name}  (${next + 1}/${this.walk.list.length})`, 2500);
+      if (target.codex) await openCodex(target.id, this.codex);
+      else await openSession(target.id);
+      vscode.window.setStatusBarMessage(`${target.codex ? 'Codex' : 'Claude'}: ${target.name}  (${next + 1}/${this.walk.list.length})`, 2500);
     } catch (e) {
       vscode.window.showWarningMessage(`Claude Sessions: could not open that session (${e.message}).`);
     }
@@ -944,6 +972,10 @@ async function askAside(history) {
   const cur = history.current(rows);
   if (!cur) {
     vscode.window.showWarningMessage('Claude Sessions: no Claude session is on screen in this window yet. Show one (sessions need the session-trail and side-fork mods loaded), then try again.');
+    return;
+  }
+  if (rows.find(r => r.id === cur).codex) {
+    vscode.window.showWarningMessage('Claude Sessions: an aside opens in a Claude session; the one on screen is a Codex chat.');
     return;
   }
   const clip = vscode.env.clipboard;
@@ -1013,7 +1045,15 @@ function start(host) {
   provider.recaps = recaps;
   provider.index = new SearchIndex({ roots: searchRoots, cacheFile: path.join(snapshotDir(), 'search-index.json'), now: () => Date.now() });
   void provider.index.update(); // build in the background, so the first search is quick
-  const history = new History(look, list, scope);
+  const history = new History(look, list, scope, codex);
+  // A Codex tab coming to the front, however it got there, is a Codex session seen.
+  const codexTabSeen = () => {
+    const id = codexTabId(vscode.window.tabGroups.activeTabGroup && vscode.window.tabGroups.activeTabGroup.activeTab);
+    if (id && codex.has(id)) codex.seen(id);
+  };
+  if (vscode.window.tabGroups.onDidChangeTabs) {
+    subs.push(vscode.window.tabGroups.onDidChangeTabs(codexTabSeen), vscode.window.tabGroups.onDidChangeTabGroups(codexTabSeen));
+  }
   subs.push({ dispose: () => provider.detach() });
 
   let timer = null;

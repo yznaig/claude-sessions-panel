@@ -44,7 +44,10 @@ const vscodeStub = {
     showQuickPick: async (items, o) => { current.quickPicks.push({ items, o }); return current.quickPick ? current.quickPick(items, o) : undefined; },
     showTextDocument: async doc => { current.opened.push(doc); },
     createTerminal: o => { const t = { ...o, sent: [], show() {}, sendText(x) { t.sent.push(x); } }; current.terminals.push(t); return t; },
-    get tabGroups() { return { all: current.tabGroups }; },
+    get tabGroups() {
+      const on = f => { current.tabListeners.push(f); return { dispose() {} }; };
+      return { all: current.tabGroups, activeTabGroup: current.tabGroups.find(g => g.isActive) || current.tabGroups[0], onDidChangeTabs: on, onDidChangeTabGroups: on };
+    },
     createQuickPick() { throw new Error('not in tests'); },
   },
   commands: {
@@ -202,7 +205,8 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
     this.quickPick = null;
     this.quickPicks = [];
     this.terminals = [];
-    this.tabGroups = []; // open editor tabs: [{ viewColumn, tabs: [{ input: { uri } }] }]
+    this.tabGroups = []; // open editor tabs: [{ viewColumn, isActive, activeTab, tabs: [{ input: { uri }, isActive }] }]
+    this.tabListeners = []; // tabGroups.onDidChangeTabs / onDidChangeTabGroups; tabsChanged() calls them
     this.bgStopWorks = true;
     this.confirm = 'Delete';
     this.sounds = [];
@@ -373,6 +377,19 @@ let input = ''; process.stdin.on('data', d => input += d).on('end', () => {
     kids.push({ name, bgId: 'b' + name, parent, parentId: 'p', unattended: false, at: this.now / 1000, cwd: this.proj, ...extra });
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, J(kids));
+  }
+
+  // VS Code says the tabs changed (after a test sets tabGroups).
+  tabsChanged() { for (const f of this.tabListeners) f({}); }
+
+  // The Codex side of the trail: when VS Code last showed a Codex session.
+  codexSeen(name, shownAt) {
+    const dir = path.join(this.home, '.claude/codex-trail');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, this.id(name) + '.json'), J({ sessionId: this.id(name), shownAt }));
+  }
+  codexSeenAt(name) {
+    try { return JSON.parse(fs.readFileSync(path.join(this.home, '.claude/codex-trail', this.id(name) + '.json'), 'utf8')).shownAt; } catch { return null; }
   }
 
   trail(name, t) {

@@ -116,9 +116,9 @@ class Shared(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.env = {k: os.environ.get(k) for k in ('XDG_RUNTIME_DIR', 'CODEX_SHARED_UNIT', 'CODEX_SHARED_HOME',
-                                                   'CODEX_SHARED_REGISTER')}
+                                                   'CODEX_SHARED_REGISTER', 'CODEX_SHARED_TRAIL')}
         os.environ.update(XDG_RUNTIME_DIR=self.dir.name, CODEX_SHARED_UNIT='t', CODEX_SHARED_HOME=self.dir.name,
-                          CODEX_SHARED_REGISTER=self.dir.name + '/register')
+                          CODEX_SHARED_REGISTER=self.dir.name + '/register', CODEX_SHARED_TRAIL=self.dir.name + '/trail')
         self.addCleanup(lambda: [os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
                                  for k, v in self.env.items()])
         self.m = load()
@@ -258,7 +258,7 @@ class Shared(unittest.TestCase):
         self.m.ensure()
         self.assertEqual(len(calls), 1)
 
-    def vs_code(self):
+    def vs_code(self, restored_s=None):
         """The bridge as VS Code runs it. Whoever starts a server from it only waits for the test's next one."""
         code = (f'import importlib.machinery as a, importlib.util as b, sys, time, os\n'
                 f'sys.dont_write_bytecode = True\n'
@@ -270,14 +270,15 @@ class Shared(unittest.TestCase):
                 f'        time.sleep(0.05)\n'
                 f'    raise m.Down("no server came")\n'
                 f'm.launch = launch\n'
-                f'm.main(["app-server", "--analytics-default-enabled"])')
+                + (f'm.RESTORED_S = {restored_s!r}\n' if restored_s is not None else '')
+                + f'm.main(["app-server", "--analytics-default-enabled"])')
         p = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: [p.kill(), p.wait(), p.stdin.close(), p.stdout.close(), p.stderr.close()])
         return p
 
-    def talk(self):
-        p = self.vs_code()
+    def talk(self, restored_s=None):
+        p = self.vs_code(restored_s)
 
         def say(*msgs):
             for m in msgs:
@@ -289,6 +290,28 @@ class Shared(unittest.TestCase):
         return FakeServer(self.m.SOCK, '0.177.3', guards='trusted', **answers)
 
     HELLO = ({'id': 1, 'method': 'initialize', 'params': {}}, {'method': 'initialized'})
+
+    def shown(self):
+        trail = self.dir.name + '/trail'
+        out = {}
+        for f in os.listdir(trail) if os.path.isdir(trail) else []:
+            with open(f'{trail}/{f}') as fh:
+                out[f[:-5]] = json.load(fh)['shownAt']
+        return out
+
+    def test_a_session_vs_code_writes_in_or_opens_counts_as_shown(self):
+        self.serve()
+        p, say, hear = self.talk()
+        say(*self.HELLO, {'id': 2, 'method': 'thread/resume', 'params': {'threadId': 'tab'}},
+            {'id': 3, 'method': 'turn/start', 'params': {'threadId': 'typed', 'input': []}})
+        hear(), hear(), hear()
+        self.assertEqual(set(self.shown()), {'typed'}, 'what VS Code opens as it starts is its tabs coming back')
+        self.assertLess(abs(self.shown()['typed'] - self.m.time.time() * 1000), 5000)
+        p2, say2, hear2 = self.talk(restored_s=0)
+        say2(*self.HELLO, {'id': 2, 'method': 'thread/resume', 'params': {'threadId': 'looked'}},
+             {'id': 3, 'method': 'thread/read', 'params': {'threadId': 'read'}})
+        hear2(), hear2(), hear2()
+        self.assertEqual(set(self.shown()), {'typed', 'looked'})
 
     def test_a_server_lost_while_it_is_joined_is_one_more_lost(self):
         srv = self.serve()
