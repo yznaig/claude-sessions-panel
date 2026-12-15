@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.55.0 — 2026-12-15
+- **A Desk's or sit-down's ready reply rings in a folder too** (decision e1215-18: "a ready reply in folders I would still want to make a sound"). So does one you tagged on. Other filed sessions stay quiet, as before.
+- **A sound that fails says why.** The player ran with its output thrown away, so a broken one was silent about it; Aaron heard nothing for weeks and *Play Test Sounds* played nothing with no word (12-15). Now a failure shows a warning with the player's own error, once until a sound plays again, and *Play Test Sounds* always ends with a message: the error for each sound, or "Windows says it played both", which points at the Volume Mixer or output device when nothing was heard.
+- **Tested:** 2 new tests; 240 panel and 59 bridge tests pass.
+
 ## 0.54.0 — 2026-12-15
 **The ready sound rings only for a Desk and a sit-down** (decision e1215-16). Aaron: "I only get sound notifications from a ready Desk tier session, or a sitdown tier session"; "I also will still need a sound-effect on any sessions that need my approval prompt or a question answered".
 - **Who rings when green.** A session whose last hive role is `desk`, and a sit-down sub-session (children.json `kind: sit-down`), debriefed or not. Builders, errands, crew, and sessions you started yourself go green quietly. The rules that already kept a green quiet still hold (in a folder, recap at Desk, red or paused).

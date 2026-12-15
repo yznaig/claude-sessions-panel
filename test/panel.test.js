@@ -76,6 +76,31 @@ withHarness('a row tagged from its menu rings the other way, kept until untagged
   eq(h.row('desk').readySound, true); eq(h.row('desk').readySoundTagged, false, 'back to its tier: no tag kept');
 });
 
+withHarness('a Desk or sit-down rings in a folder too; another filed session stays quiet', async h => {
+  delete h.config['sound.readyFrom'];
+  const desk = h.session('desk', { status: 'busy' }), other = h.session('other', { status: 'busy' });
+  h.hive({ dir: 'role', from: 'desk-1', fromId: desk.id, workspace: h.proj, area: 'hire', role: 'desk' });
+  h.start();
+  h.answers.push('F'); await h.send({ type: 'newFolder', id: desk.id });
+  await h.send({ type: 'move', id: other.id, folder: 'F' });
+  eq(h.row('desk').folder, 'F'); eq(h.row('other').folder, 'F');
+  await h.send({ type: 'readySound', id: other.id }); await h.send({ type: 'readySound', id: other.id }); // on, then back to its tier
+  other.set('idle'); h.step(); same(h.takeSounds(), []);
+  h.step(2000); desk.set('idle'); h.step(); same(h.takeSounds(), ['ready']);
+});
+
+withHarness('a sound that does not play says why, once, and the test command says what happened', async h => {
+  h.start();
+  h.soundExit = 1; h.soundErr = '#< CLIXML\r\n<Objs><S S="Error">Exception calling "PlaySync": Sound API only supports playing PCM wave files._x000D__x000A_</S></Objs>';
+  await h.commands.get('claudeSessions.testSounds')();
+  assert.ok(/a sound didn't play \(Exception calling "PlaySync": Sound API only supports playing PCM wave files\.\)/.test(h.warned[0]), h.warned[0]);
+  assert.ok(/test sounds failed\. Ready: Exception/.test(h.warned.at(-1)));
+  eq(h.warned.filter(w => /a sound didn't play/.test(w)).length, 1, 'said once');
+  h.soundExit = 0; h.soundErr = '';
+  await h.commands.get('claudeSessions.testSounds')();
+  assert.ok(/Windows says it played both/.test(h.told.at(-1)));
+});
+
 withHarness('readyFrom "all" rings for every session', h => {
   const a = h.session('a', { status: 'busy' });
   h.start();

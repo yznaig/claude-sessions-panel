@@ -78,7 +78,11 @@ cp.spawn = (cmd, args, opts) => {
   const enc = /-EncodedCommand (\S+)/.exec(text);
   if (enc) text += Buffer.from(enc[1], 'base64').toString('utf16le');
   current.sounds.push(/ready\.wav/.test(text) ? 'ready' : /waiting\.wav/.test(text) ? 'waiting' : text);
-  return { unref() {} };
+  // The player: ends with current.soundExit (0 by default) and says current.soundErr on its error stream.
+  const h = current, on = {};
+  const child = { stderr: { on: (e, f) => { if (e === 'data') on.data = f; } }, on: (e, f) => { on[e] = f; return child; }, unref() {} };
+  setTimeout(() => { if (on.data && h.soundErr) on.data(Buffer.from(h.soundErr)); if (on.close) on.close(h.soundExit || 0); }, 5);
+  return child;
 };
 const realExecFileSync = cp.execFileSync;
 cp.execFileSync = (cmd, args, opts) => (cmd === 'wslpath' ? args[args.length - 1] : realExecFileSync(cmd, args, opts));

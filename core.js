@@ -121,34 +121,57 @@ function toWindowsPath(p) {
   return w;
 }
 
+// Resolves to '' once the player says it played the file, else why not. A sound that fails says so (once until
+// one plays again), so a broken player is never silent about being broken.
+let soundFailed = false;
 function playFile(file) {
-  try {
-    const opts = { detached: true, stdio: 'ignore' };
-    if (isWsl()) {
-      // WSL: route through cmd.exe with the script base64-encoded, cwd on the Windows side.
-      const win = toWindowsPath(file);
-      const ps = `(New-Object Media.SoundPlayer '${win.replace(/'/g, "''")}').PlaySync()`;
-      const enc = Buffer.from(ps, 'utf16le').toString('base64');
-      spawn('/mnt/c/Windows/System32/cmd.exe', ['/c', `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${enc}`], { ...opts, cwd: '/mnt/c' }).unref();
-    } else if (process.platform === 'win32') {
-      spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(New-Object Media.SoundPlayer '${file.replace(/'/g, "''")}').PlaySync()`], opts).unref();
-    } else if (process.platform === 'darwin') {
-      spawn('afplay', [file], opts).unref();
-    } else {
-      spawn('paplay', [file], opts).unref();
-    }
-  } catch { /* sound is best-effort */ }
+  return new Promise(resolve => {
+    const done = why => {
+      if (why && !soundFailed) vscode.window.showWarningMessage(`Claude Sessions: a sound didn't play (${why}). Run "Claude Sessions: Play Test Sounds" to try again.`);
+      soundFailed = !!why;
+      resolve(why);
+    };
+    try {
+      const opts = { detached: true, stdio: ['ignore', 'ignore', 'pipe'] };
+      let child;
+      if (isWsl()) {
+        // WSL: route through cmd.exe with the script base64-encoded, cwd on the Windows side.
+        const win = toWindowsPath(file);
+        const ps = `$ErrorActionPreference = 'Stop'; (New-Object Media.SoundPlayer '${win.replace(/'/g, "''")}').PlaySync()`;
+        const enc = Buffer.from(ps, 'utf16le').toString('base64');
+        child = spawn('/mnt/c/Windows/System32/cmd.exe', ['/c', `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${enc}`], { ...opts, cwd: '/mnt/c' });
+      } else if (process.platform === 'win32') {
+        child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference = 'Stop'; (New-Object Media.SoundPlayer '${file.replace(/'/g, "''")}').PlaySync()`], opts);
+      } else if (process.platform === 'darwin') {
+        child = spawn('afplay', [file], opts);
+      } else {
+        child = spawn('paplay', [file], opts);
+      }
+      let err = '';
+      if (child.stderr) child.stderr.on('data', d => { err += d; });
+      child.on('error', e => done(e.message || String(e)));
+      child.on('close', code => // after its error stream is read
+         done(code === 0 ? '' : (cleanErr(err) || `the player ended with code ${code}`)));
+      child.unref();
+    } catch (e) { done(e.message || String(e)); }
+  });
+}
+// PowerShell's error stream from a non-interactive run comes as CLIXML: keep the words.
+function cleanErr(s) {
+  const words = [...String(s).matchAll(/<S S="Error">([^<]*)<\/S>/g)].map(m => m[1].replace(/_x000D__x000A_/g, ' ')).join(' ');
+  return (words || String(s).replace(/#< CLIXML|<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim().slice(0, 300);
 }
 
 let lastSoundAt = 0;
 function playSound(kind, force) {
-  if (!force && !cfg().get('sound.enabled')) return;
-  const file = resolveSound(cfg().get(kind === 'ready' ? 'sound.ready' : 'sound.waiting'));
-  if (!file) return;
+  if (!force && !cfg().get('sound.enabled')) return Promise.resolve('sounds are off');
+  const value = cfg().get(kind === 'ready' ? 'sound.ready' : 'sound.waiting');
+  const file = resolveSound(value);
+  if (!file) return Promise.resolve(`no sound file for "${value}"`);
   const now = Date.now();
-  if (!force && now - lastSoundAt < 1500) return; // several sessions flipping at once = one sound
+  if (!force && now - lastSoundAt < 1500) return Promise.resolve(''); // several sessions flipping at once = one sound
   lastSoundAt = now;
-  playFile(file);
+  return playFile(file);
 }
 
 async function pickSound(kind) {
@@ -1109,9 +1132,11 @@ function start(host) {
       vscode.window.setStatusBarMessage(`Claude Sessions: sounds ${on ? 'on' : 'off'}`, 2500);
       provider.push();
     }),
-    vscode.commands.registerCommand('claudeSessions.testSounds', () => {
-      playSound('ready', true);
-      setTimeout(() => playSound('waiting', true), 1800);
+    vscode.commands.registerCommand('claudeSessions.testSounds', async () => {
+      const ready = await playSound('ready', true);
+      const waiting = await playSound('waiting', true);
+      if (!ready && !waiting) vscode.window.showInformationMessage('Claude Sessions: Windows says it played both test sounds. Heard nothing? Check the Volume Mixer (Windows PowerShell may be muted there) and the output device.');
+      else vscode.window.showWarningMessage(`Claude Sessions: test sounds failed. Ready: ${ready || 'played'}. Waiting: ${waiting || 'played'}.`);
     }),
     vscode.commands.registerCommand('claudeSessions.pickReadySound', () => pickSound('ready')),
     vscode.commands.registerCommand('claudeSessions.pickWaitingSound', () => pickSound('waiting')),

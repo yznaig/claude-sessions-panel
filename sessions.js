@@ -630,7 +630,10 @@ class SessionList {
         // ready to close or paused, is quiet too, unless it is answering your own prompt. One already
         // green from its watch doesn't sound again when the watch ends.
         const mark = this.markOf(r);
-        if (was !== 'ready' && !this.folders.of(id) && this.scope.shows(r.cwd) && !this.relayOf(r) && (!mark || this.answersYou(r, mark)) && this.rings(id)) sounds.push('ready');
+        // A Desk's or sit-down's (or one you tagged) rings in a folder too (e1215-18).
+        const tags = this.readySound.map();
+        const filedRings = !this.folders.of(id) || tags.get(id) === true || (!tags.has(id) && this.tier(id));
+        if (was !== 'ready' && filedRings && this.scope.shows(r.cwd) && !this.relayOf(r) && (!mark || this.answersYou(r, mark)) && this.rings(id, tags)) sounds.push('ready');
       }
       this.prevStatus.set(id, status);
     }
@@ -817,10 +820,8 @@ class SessionList {
   }
 
   // Whether its ready reply rings: the row's own tag, else its tier (ReadySound).
-  ringsByDefault(id) {
-    if (this.readyFrom() === 'all') return true;
-    return !!this.hive && !!((this.hive.isDesk && this.hive.isDesk(id)) || (this.hive.isSitDown && this.hive.isSitDown(id)));
-  }
+  ringsByDefault(id) { return this.readyFrom() === 'all' || this.tier(id); }
+  tier(id) { return !!this.hive && !!((this.hive.isDesk && this.hive.isDesk(id)) || (this.hive.isSitDown && this.hive.isSitDown(id))); }
   rings(id, tags = this.readySound.map()) { return tags.has(id) ? tags.get(id) : this.ringsByDefault(id); }
 
   // A sub-session's ready-to-close or paused mark (hivelog.js markOf), while one holds: set by a final
