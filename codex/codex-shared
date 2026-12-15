@@ -65,6 +65,7 @@ REGISTER_LOCK = f'{RUN}/{UNIT}-register.lock'  # held by the register's one writ
 KEEP_DAYS = 30
 GONE_S = 60  # the register's writer ends when the server has been away this long
 SLEEP_DIR = f'{RUN}/{UNIT}-sleep'  # a file per session to let go of, named by its id; each bridge looks every second
+BRIDGES = f'{RUN}/{UNIT}-bridges'  # a file per bridge that lets go of sessions to sleep, named by its pid
 LET_GO_S = 100  # a bridge tries this long to let go of a session at work; the server frees it a minute after that
 FREED_S = 70
 # VS Code's calls that work on a freed session and don't open it: anything else on a slept one opens it again first
@@ -645,6 +646,11 @@ class Bridge:
         self.outbox = queue.Queue()  # what the server's reader sends: it never waits for the gate, which `up` may hold
         #                              while the server waits for the reader
         self.born = time.time()
+        try:
+            os.makedirs(BRIDGES, exist_ok=True)
+            open(f'{BRIDGES}/{os.getpid()}', 'w').close()
+        except OSError:
+            pass
         self.join()  # the first time, the caller has another way if this fails
 
     def join(self):
@@ -1097,8 +1103,26 @@ def sleep(tid):
     until = time.time() + LET_GO_S + FREED_S
     while tid in c.call('thread/loaded/list', {})['data']:
         if time.time() > until:
+            if older_bridges():
+                raise Down('a VS Code window opened before Codex sessions could sleep still holds it: reload that window once')
             raise Down('Codex still holds it: it was written in meanwhile, or something besides VS Code has it open')
         time.sleep(1)
+
+
+def older_bridges():
+    """VS Code's bridges started before they could let go of a session: they ignore a sleep."""
+    out = []
+    for pid in filter(str.isdigit, os.listdir('/proc')):
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                args = f.read().decode(errors='replace').split('\0')[:-1]
+        except OSError:
+            continue
+        bridge = any(a.endswith('/codex-shared') for a in args) and is_private_server(args[next(
+            n for n, a in enumerate(args) if a.endswith('/codex-shared')) + 1:])
+        if bridge and not os.path.exists(f'{BRIDGES}/{pid}'):
+            out.append(int(pid))
+    return out
 
 
 def archive(tid):

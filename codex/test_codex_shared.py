@@ -485,10 +485,27 @@ class Shared(unittest.TestCase):
         self.assertTrue(os.path.exists(f'{self.m.SLEEP_DIR}/a'))
         self.assertEqual(loaded, [['b']])
         self.m.LET_GO_S, self.m.FREED_S = 1, 0
+        self.m.older_bridges = lambda: []  # this machine's own VS Code may have some
         with self.assertRaisesRegex(self.m.Down, 'something besides VS Code'):
+            self.m.sleep('b')
+        self.m.older_bridges = lambda: [1]
+        with self.assertRaisesRegex(self.m.Down, 'reload that window once'):
             self.m.sleep('b')
         os.unlink(self.m.SOCK)
         self.m.sleep('c')  # no server: nothing holds it
+
+    def test_a_bridge_from_before_sleep_is_told_apart(self):
+        fake = self.dir.name + '/codex-shared'
+        with open(fake, 'w') as f:
+            f.write('import time\ntime.sleep(30)\n')
+        old = subprocess.Popen([sys.executable, '-I', fake, 'app-server', '--analytics-default-enabled'])
+        other = subprocess.Popen([sys.executable, '-I', fake, '--register'])
+        self.addCleanup(lambda: (old.kill(), other.kill(), old.wait(), other.wait()))
+        self.assertIn(old.pid, self.m.older_bridges())
+        self.assertNotIn(other.pid, self.m.older_bridges())
+        os.makedirs(self.m.BRIDGES, exist_ok=True)
+        open(f'{self.m.BRIDGES}/{old.pid}', 'w').close()  # what a bridge that can let go writes
+        self.assertNotIn(old.pid, self.m.older_bridges())
 
     def test_a_greeting_the_server_closed_on_is_answered_by_the_next(self):
         srv = self.serve()

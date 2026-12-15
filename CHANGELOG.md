@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.52.0 and codex-shared — 2026-12-15
+**A Codex session can be put to sleep, like a Claude session.** Right-click it, **Put to sleep**; auto-close does it too after the same hours idle, and **Keep running** keeps it awake.
+- **Why it was needed.** A Codex session has no process: the one Codex server holds it while anyone has it open, and frees it a minute after the last one lets go. A VS Code window keeps every Codex chat it has open, so those were never freed (Laravel Rust: held 14 hours after its last turn).
+- **How.** `codex-shared --sleep ID` asks each window's bridge to let go of it on VS Code's behalf; the server frees it a minute later and the row turns asleep. It reads *falling asleep…* meanwhile. An unread reply stays green while it sleeps.
+- **Waking.** Opening it in VS Code, writing in it, or a message from another session. The bridge opens it again before passing on what VS Code asks of it, so a message you type goes through as usual; and when another session writes in it, the bridge follows it again so the chat shows that turn.
+- **Left alone:** one working or waiting on you, and a new chat nothing was written in yet (Codex lets go of that one when its chat closes). A sleep that does not take is tried again by auto-close only an hour later. The **✕** on an idle Codex session still only removes it.
+- **Needs each VS Code window reloaded once**, so its bridge has the new code. Until then a sleep from that window fails and says so.
+- **Tested:** live on a separate Codex server, as VS Code talks to it: freed 64 s after the sleep; a message typed after that woke it and was answered; one typed before the server had freed it was answered and shown. 228 panel and 58 bridge tests.
+- **Review** (fresh Opus reader): 11 findings, all fixed with tests. Worst: a session let go of is still held by the server for a minute, and a turn written in it then (or by another session) reached nobody; the bridge now opens it again before any call that could start a turn. Auto-close also retried a failed sleep on every look.
+
 ## 0.51.1 — 2026-12-13
 **A session you put to sleep no longer drops off the panel when two windows are open.**
 - **Why it happened.** Each window writes the whole asleep list to VS Code's shared storage, and VS Code passes one window's writes to the other up to a minute late. A write the other window made before your sleep could land after it and remove the new record. With no record, the stopped session looked like one you had ended on purpose, and it left the panel 30 seconds later. On 12-13, six sleeps were lost this way between 23:06 and 23:37, the daily review among them, while sleeps made in one window a few seconds apart all held.
