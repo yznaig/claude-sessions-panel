@@ -791,6 +791,49 @@ for line in sys.stdin:
         reg.take(self.client, {'method': 'thread/archived', 'params': {'threadId': 'a'}})
         self.assertIsNone(self.on_disk('a'))
 
+    def test_a_question_asked_without_a_status_shows_until_it_is_answered(self):
+        reg = self.register()
+        path = self.dir.name + '/a.jsonl'
+        reg.take(self.client, {'method': 'thread/started', 'params': {'thread': self.thread('a', path=path)}})
+
+        def write(*items, partial=''):
+            with open(path, 'a') as f:
+                for kind, payload in items:
+                    f.write(json.dumps({'timestamp': 't', 'ordinal': 1, 'type': kind, 'payload': payload}) + '\n')
+                f.write(partial)
+
+        def ask(call):
+            return ('response_item', {'type': 'function_call', 'id': 'fc_' + 'x' * 50, 'name': 'request_user_input_async',
+                                      'arguments': '{"questions":[{"title":"May I?"}]}', 'call_id': call})
+
+        def said(text):
+            return ('response_item', {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': text}]})
+
+        def now():
+            reg.tick()
+            rec = self.on_disk('a')
+            return rec['status'], rec['waitingFor']
+
+        self.assertEqual(self.status(reg, 'a', 'active'), ('busy', ''))
+        write(ask('call_1'), ('response_item', {'type': 'function_call_output', 'call_id': 'call_1', 'output': '{"accepted":true}'}))
+        self.assertEqual(now(), ('waiting', 'your answer'))  # its turn goes on working
+        write(said('<cross-session-message from-name="desk">a note</cross-session-message>'),
+              said('[session hive] From another session: a note'))
+        self.assertEqual(now(), ('waiting', 'your answer'))  # another session's words answer nothing
+        write(said('<send_user_message_question_reply>\n[{"questionItemId":"[\\"request_user_input_async\\",\\"call_1\\",0]"}]'))
+        self.assertEqual(now(), ('busy', ''))
+
+        write(ask('call_2'), partial='{"timestamp":"t","type":"response_item","payload":{"type":"message","role":"us')
+        self.assertEqual(self.status(reg, 'a', 'idle'), ('waiting', 'your answer'))  # its turn ended asking
+        write(partial='er","content":[{"type":"input_text","text":"go with your recommendation"}]}}\n')
+        self.assertEqual(now(), ('idle', ''))  # what the user typed answers it
+
+        write(ask('call_3'))
+        self.assertEqual(now(), ('waiting', 'your answer'))
+        reg.take(self.client, {'method': 'thread/closed', 'params': {'threadId': 'a'}})
+        self.assertEqual((self.on_disk('a')['status'], self.on_disk('a')['loaded']), ('idle', False))
+        self.assertEqual(now(), ('idle', ''))  # one the server let go of is not read
+
     def test_one_opened_only_to_read_leaves_when_it_is_closed(self):
         reg = self.register()
         reg.take(self.client, {'method': 'thread/started', 'params': {'thread': self.thread('old')}})

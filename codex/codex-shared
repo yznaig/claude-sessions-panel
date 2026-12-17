@@ -33,7 +33,11 @@ The register is ~/.claude/codex-sessions/<id>.json, one file per session, what ~
 Code's: the panel and the hive read it and never ask the server (whose full list takes seconds: the runner's
 thousands of sessions are on the same login). Its one writer hears every session's status from the server. A
 session opened only to read leaves it when it is closed; one that did a turn stays until it is archived, deleted,
-or quiet for KEEP_DAYS. Subagents and throwaway sessions are never in it."""
+or quiet for KEEP_DAYS. Subagents and throwaway sessions are never in it.
+
+A question Codex asks without stopping its turn (request_user_input_async) gives the server no status: the turn
+goes on working, or ends, while the question waits. The register reads those from the session's own file, and a
+session holding one reads `waiting` until the question is answered or the user writes in it."""
 import base64
 import collections
 import fcntl
@@ -69,6 +73,7 @@ RESTORED_S = 30  # what VS Code opens this soon after it starts the bridge is it
 REGISTER_LOCK = f'{RUN}/{UNIT}-register.lock'  # held by the register's one writer while it runs
 KEEP_DAYS = 30
 GONE_S = 60  # the register's writer ends when the server has been away this long
+ASKS_EVERY_S = 2  # how often the register reads the session files of loaded sessions for questions without a status
 SLEEP_DIR = f'{RUN}/{UNIT}-sleep'  # a file per session to let go of, named by its id; each bridge looks every second
 BRIDGES = f'{RUN}/{UNIT}-bridges'  # a file per bridge that lets go of sessions to sleep, named by its pid
 LET_GO_S = 100  # a bridge tries this long to let go of a session at work; the server frees it a minute after that
@@ -446,8 +451,53 @@ def start_register():
                     sys.executable, '-I', os.path.realpath(__file__), '--register'], capture_output=True)
 
 
+class Questions:
+    """The questions a session's file holds open: asked with request_user_input_async, not yet answered. A reply
+    names its question; a message the user typed answers every one before it. A message from another session, or
+    one Codex adds itself (it starts with a tag), answers none."""
+    KEPT = re.compile(r'"name":\s*"request_user_input_async"|"role":\s*"user"')
+    NOT_THE_USER = ('<', '[session hive]', '# AGENTS.md')
+
+    def __init__(self, path):
+        self.path, self.pos, self.rest, self.open = path, 0, b'', {}
+
+    def read(self):
+        """Reads what was added since last time; returns whether a question is open."""
+        try:
+            with open(self.path, 'rb') as f:
+                if os.fstat(f.fileno()).st_size < self.pos:  # written anew
+                    self.pos, self.rest, self.open = 0, b'', {}
+                f.seek(self.pos)
+                data = f.read()
+        except (OSError, TypeError):
+            return bool(self.open)
+        self.pos += len(data)
+        *lines, self.rest = (self.rest + data).split(b'\n')
+        for line in lines:
+            if self.KEPT.search(line[:400].decode('utf-8', 'replace')):
+                self.take(line)
+        return bool(self.open)
+
+    def take(self, line):
+        try:
+            p = json.loads(line).get('payload') or {}
+        except ValueError:
+            return
+        if p.get('type') == 'function_call' and p.get('name') == 'request_user_input_async':
+            self.open[p.get('call_id')] = True
+        elif p.get('type') == 'message' and p.get('role') == 'user' and self.open:
+            text = ''.join(c.get('text', '') for c in p.get('content') or [] if isinstance(c, dict)).lstrip()
+            if text.startswith('<send_user_message_question_reply>'):
+                for i in list(self.open):
+                    if i and i in text:
+                        del self.open[i]
+            elif not text.startswith(self.NOT_THE_USER):
+                self.open.clear()
+
+
 class Register:
-    """One JSON file per session, rewritten when something about it changes."""
+    """One JSON file per session, rewritten when something about it changes. Its methods hold `lock`: the server's
+    events and the reads of session files come on two threads."""
 
     def __init__(self):
         os.makedirs(REGISTER, exist_ok=True)
@@ -458,6 +508,8 @@ class Register:
         self.recs, self.skip, self.swept = {}, set(), time.time()
         self.parent = {}  # subagent -> the session that started it
         self.said = {}    # id, subagents' too -> (working, what it asks of the user)
+        self.questions = {}  # id -> its Questions, read while it is loaded
+        self.lock = threading.RLock()
         for p in glob.glob(REGISTER + '/*.json'):
             try:
                 with open(p) as f:
@@ -517,9 +569,25 @@ class Register:
             return
         working, asks = self.said.get(tid) or (rec.get('status') in ('busy', 'waiting'), '')
         asks = asks or next((a for t, (_, a) in self.said.items() if a and self.root(t) == tid), '')
+        asks = asks or ('your answer' if self.asking(tid) else '')
         now = 'waiting' if asks else 'busy' if working else 'idle'
         at = rec['statusUpdatedAt'] if rec.get('status') == now else int(time.time() * 1000)
         self.put(tid, status=now, waitingFor=asks, statusUpdatedAt=at, loaded=True, ran=rec.get('ran') or now != 'idle')
+
+    def asking(self, tid):
+        """Whether its file holds a question it asked without a status."""
+        path = self.recs.get(tid, {}).get('path')
+        q = self.questions.get(tid)
+        if not q or q.path != path:
+            q = self.questions[tid] = Questions(path)
+        return q.read()
+
+    def tick(self):
+        """A question asked or answered in a loaded session's file shows, with no event from the server."""
+        with self.lock:
+            for tid, rec in list(self.recs.items()):
+                if rec.get('loaded') and tid in self.said:
+                    self.show(tid)
 
     def unload(self, tid):
         self.said.pop(tid, None)
@@ -536,6 +604,10 @@ class Register:
     def catch_up(self, client):
         """What changed while nobody wrote: the server's sessions as they are, every other one not loaded."""
         threads = client.sessions()
+        with self.lock:
+            self.caught_up(threads)
+
+    def caught_up(self, threads):
         here = {t['id'] for t in threads}
         for tid in (set(self.recs) | set(self.said)) - here:
             self.unload(tid)
@@ -556,6 +628,10 @@ class Register:
                 self.drop(tid)
 
     def take(self, client, event):
+        with self.lock:
+            self.taken(client, event)
+
+    def taken(self, client, event):
         if time.time() - self.swept > 86400:
             self.sweep()
         method, p = event.get('method', ''), event.get('params') or {}
@@ -628,6 +704,17 @@ def register():
     lock.write(version_stamp())
     lock.flush()
     reg, last = Register(), time.time()
+
+    done = threading.Event()
+
+    def ticks():
+        while not done.wait(ASKS_EVERY_S):
+            try:
+                reg.tick()
+            except Exception:  # a read that failed is tried on the next tick
+                pass
+    ticker = threading.Thread(target=ticks, daemon=True)
+    ticker.start()
     while time.time() - last < GONE_S:
         try:
             c = Client('codex_register')
@@ -643,6 +730,8 @@ def register():
         # A lost connection says nothing about the sessions; the next one does.
         last = time.time()
         time.sleep(0.2)
+    done.set()
+    ticker.join()
     for tid in list(reg.recs):
         reg.unload(tid)
 
