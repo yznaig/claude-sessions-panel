@@ -2177,6 +2177,21 @@ withHarness('headless runs: a session in the panel\'s folder is in no window, ev
   same(h.takeSounds(), ['ready']);
 });
 
+withHarness('headless runs: never kept on the saved list, and one left there by an older version is cleared (12-17)', h => {
+  const own = path.join(h.home, '.claude', 'sessions-panel', 'headless');
+  fs.mkdirSync(own, { recursive: true });
+  const saved = () => h.globalState.get(OPEN_KEY, []).map(e => e.name);
+  h.globalState.update(OPEN_KEY, [{ id: 'f0000000-0000-4000-8000-000000000000', cwd: own, name: 'old-run', since: h.now, startedAt: h.now }]);
+  const run = h.session('run', { status: 'busy', cwd: own });
+  const a = h.session('a', { status: 'busy' });
+  h.start();
+  same(saved(), ['a'], 'a running headless run is not saved, and the older one is gone');
+  run.set('idle'); h.step();
+  same(saved(), ['a']);
+  h.restart();
+  same(saved(), ['a']); assert.ok(h.row('a'));
+});
+
 // ---- put to sleep from the menu --------------------------------------------------
 
 withHarness('put to sleep: stops an idle session at once; it stays where it is, asleep, through a restart', async h => {

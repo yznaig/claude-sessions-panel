@@ -31,6 +31,7 @@
 const path = require('path');
 const { autoColor } = require('./autocolor');
 const { areaKey } = require('./hivelog');
+const { headlessDir } = require('./headless');
 
 const KEYS = {
   removed: 'claudeSessions.dismissed',
@@ -146,17 +147,20 @@ class Saved {
   endedHere(id, cwd, liveIds) { return this.ranHere.has(id) && !liveIds.has(id) && this.scope.owns(cwd) && !this.isAsleep(id, cwd); }
 
   // Rebuild after a look at the registry. `live`: [{ entry, keep }] for each running session.
+  // The panel's own headless runs (headless.js) are never rows, so they are never saved: up to 0.55.0
+  // they were, and made up 1,682 of the 2,047 entries (12-17), rewritten in full on every save.
   rebuild({ live, liveIds, isRemoved, isClosed, isGhost = () => false, now }) {
+    const headless = headlessDir();
     const stored = new Map((this.store.get(KEYS.saved) || []).filter(e => e && e.id).map(e => [e.id, e]));
     const next = new Map();
     for (const { entry, keep } of live) {
       this.known.set(entry.id, entry);
       this.ranHere.add(entry.id);
       this.goneAt.delete(entry.id);
-      if (keep) next.set(entry.id, entry);
+      if (keep && entry.cwd !== headless) next.set(entry.id, entry);
     }
     const carry = (id, e) => {
-      if (liveIds.has(id) || isRemoved(id)) return;
+      if (liveIds.has(id) || isRemoved(id) || e.cwd === headless) return;
       if (this.endedHere(id, e.cwd, liveIds)) {
         if (!this.goneAt.has(id)) this.goneAt.set(id, now);
         if (now - this.goneAt.get(id) > ENDED_GRACE_MS) return;

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.56.0 — 2026-12-17
+- **The panel's own background runs are no longer saved on its session list.** The recap and Ask Claude runs (headless.js) never show as rows, but each was saved while it ran: 1,682 of the 2,047 saved entries on 12-17, about 450 KB of the panel's 600 KB of state, rewritten in full to both windows on every save (about 20,000 saves by 10:47 that day). They are no longer added, and the ones already saved are cleared on the first look after Reload Panel. Rows, recaps and Ask Claude are unchanged.
+- **Tested:** 1 new test; 241 panel tests and the bridge tests pass.
+
 ## Codex register — 2026-12-16
 - **A Codex question that doesn't stop its turn now shows as "needs you".** Codex can ask with a question card and keep working (`request_user_input_async`). The server gives no status for that, so the row read busy, or plain idle once the turn ended. Aaron found out by accident that Ariadnes Thread MASTER session needed him: its question waited 17 minutes on 12-16 under "busy". The register now reads each loaded session's own file every 2 s. A question stays open until its card is answered or Aaron types in the chat. Another session's message doesn't close it. The row reads "needs you: your answer" and the waiting sound rings, the same as for an approval.
 - **Tested:** 1 new test; 60 bridge tests pass. Replayed on the real Ariadnes Thread file: open from the question (01:57) until the reply (02:14).
