@@ -1,5 +1,9 @@
 # Changelog
 
+## Codex register — 2026-12-16
+- **A Codex question that doesn't stop its turn now shows as "needs you".** Codex can ask with a question card and keep working (`request_user_input_async`). The server gives no status for that, so the row read busy, or plain idle once the turn ended. Aaron found out by accident that Ariadnes Thread MASTER session needed him: its question waited 17 minutes on 12-16 under "busy". The register now reads each loaded session's own file every 2 s. A question stays open until its card is answered or Aaron types in the chat. Another session's message doesn't close it. The row reads "needs you: your answer" and the waiting sound rings, the same as for an approval.
+- **Tested:** 1 new test; 60 bridge tests pass. Replayed on the real Ariadnes Thread file: open from the question (01:57) until the reply (02:14).
+
 ## 0.55.0 — 2026-12-15
 - **A Desk's or sit-down's ready reply rings in a folder too** (decision e1215-18: "a ready reply in folders I would still want to make a sound"). So does one you tagged on. Other filed sessions stay quiet, as before.
 - **A sound that fails says why.** The player ran with its output thrown away, so a broken one was silent about it; Aaron heard nothing for weeks and *Play Test Sounds* played nothing with no word (12-15). Now a failure shows a warning with the player's own error, once until a sound plays again, and *Play Test Sounds* always ends with a message: the error for each sound, or "Windows says it played both", which points at the Volume Mixer or output device when nothing was heard.
