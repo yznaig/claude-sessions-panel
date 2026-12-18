@@ -298,11 +298,14 @@ class Codex(unittest.TestCase):
         self.assertIn('Closed leak-hunt', self.run_hive('close', '--name', 'leak-hunt', self_id=CODEX))
         self.assertEqual(self.calls()[-1], ['--archive', CHILD])
 
-    def test_a_codex_sub_session_starts_none_of_its_own(self):
+    def test_a_codex_sub_session_starts_its_own_which_debriefs_it(self):
+        """e1217-34: any session may start a sub-session, a Codex one too."""
         self.spawn('--kind', 'errand', '--name', 'leak-hunt', '--on', 'codex')
+        self.assertNotIn('cannot start sub-sessions', self.calls()[-1][-1])
         self.codex(CHILD, 'leak-hunt')
-        p = self.spawn('--kind', 'errand', '--name', 'more', self_id=CHILD, ok=False)
-        self.assertIn('is itself a sub-session', json.loads(p.stdout)['reason'])
+        v = json.loads(self.spawn('--kind', 'errand', '--name', 'more', self_id=CHILD).stdout)
+        self.assertEqual(v['action'], 'started')
+        self.assertIn('with SendMessage to leak-hunt', self.spawns()[-1]['argv'][-1])
 
     def test_codex_starts_claude_and_is_sent_its_debrief(self):
         v = json.loads(self.spawn('--kind', 'errand', '--name', 'fixer', self_id=CODEX).stdout)

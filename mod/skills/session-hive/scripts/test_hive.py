@@ -392,7 +392,7 @@ class Hive(unittest.TestCase):
         self.assertIn("When the brief's end goal is done (its check passes, or the user says they are done)", header)
         self.assertIn('Debrief from sub-session prototypes', header)
         self.assertIn('time without the user is no reason to fold back', header)
-        self.assertIn('You cannot start sub-sessions of your own', header)
+        self.assertNotIn('cannot start sub-sessions', header, 'any session may start its own (e1217-34)')
         self.assertEqual(self.children_file()[0]['kind'], 'sit-down')
         spawned = [json.loads(l) for l in open(os.path.join(self.home, '.claude', 'session-hive', 'log.ndjson'))
                    if '"spawn"' in l]
@@ -760,11 +760,22 @@ class Hive(unittest.TestCase):
     def test_a_taken_name_gets_a_number(self):
         self.assertEqual(self.spawn('work-bb')['name'], 'work-bb-2')
 
-    def test_a_sub_session_cannot_start_its_own(self):
+    def test_a_plain_sub_session_starts_its_own_and_its_debrief_comes_back_to_it(self):
+        """e1217-34: any session may start a sub-session, not only the Desk, the kit lead and successors."""
         self.make_peer_a_child()
         r = self.spawn('deeper', who='peer-0002')
-        self.assertEqual(r['action'], 'refused')
-        self.assertIn('cannot start their own unless they hold a desk role', r['reason'])
+        self.assertEqual(r['action'], 'started')
+        kid = [k for k in self.children_file() if k['name'] == 'deeper'][0]
+        self.assertEqual((kid['parent'], kid['parentId'], kid['route']), ('work-bb', 'peer-0002', None))
+        header = self.spawns()[0]['argv'][4].split('## Brief')[0]
+        self.assertIn("an errand sub-session that work-bb started with the user's yes", header)
+        self.assertIn('send a one-line debrief with SendMessage to work-bb.', header)
+        self.assertNotIn('cannot start sub-sessions', header)
+        p = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.register(p.pid, 'abcd1234-deep', 'deeper', '/work/repo')
+        self.assertEqual(self.run_hive('debrief', self_id='abcd1234-deep').strip(), 'work-bb  (your parent)')
+        self.assertNotIn('cannot start its own', self.run_hive('peers', self_id='peer-0002'))
 
     DESK_ROLE = ('--workspace', '/work/repo', '--area', 'hire', '--role', 'desk')
 
@@ -781,9 +792,9 @@ class Hive(unittest.TestCase):
         self.assertEqual((kid['parent'], kid['parentId']), ('work-bb', 'peer-0002'), "the successor's children are its own")
         self.assertEqual(kid['route'], {'workspace': '/work/repo', 'area': 'hire', 'role': 'desk'})
         header = self.spawns()[0]['argv'][4].split('## Brief')[0]
-        self.assertIn('You cannot start sub-sessions of your own, except a successor', header, 'still one level of children per Desk')
+        self.assertNotIn('cannot start sub-sessions', header, 'any session may start its own (e1217-34)')
 
-    def test_a_desk_roles_child_still_cannot_start_its_own(self):
+    def test_a_desk_roles_child_starts_its_own_which_debriefs_it_by_name(self):
         self.make_peer_a_child()
         self.run_hive('role', *self.DESK_ROLE, self_id='peer-0002')
         self.spawn('builder', who='peer-0002')
@@ -791,13 +802,15 @@ class Hive(unittest.TestCase):
         self.addCleanup(lambda: (p.kill(), p.wait()))
         self.register(p.pid, 'kid-0005', 'builder', '/work/repo')
         r = self.spawn('deeper', who='kid-0005')
-        self.assertEqual(r['action'], 'refused')
-        self.assertIn('cannot start their own', r['reason'])
+        self.assertEqual(r['action'], 'started')
+        kid = [k for k in self.children_file() if k['name'] == 'deeper'][0]
+        self.assertEqual((kid['parent'], kid['parentId'], kid['route']), ('builder', 'kid-0005', None),
+                         'the builder holds no role: its own errand debriefs it, not the Desk')
 
-    def test_a_role_other_than_desk_does_not_lift_the_limit(self):
+    def test_a_sub_session_holding_any_role_starts_its_own(self):
         self.make_peer_a_child()
         self.run_hive('role', '--workspace', '/work/repo', '--area', 'runner', '--role', 'builder', self_id='peer-0002')
-        self.assertEqual(self.spawn('deeper', who='peer-0002')['action'], 'refused')
+        self.assertEqual(self.spawn('deeper', who='peer-0002')['action'], 'started')
 
     # --- HIRE's kit lead (e1125-07): a lead role on LEAD_ROLES lifts the limit as a desk role does ---
 
@@ -808,7 +821,7 @@ class Hive(unittest.TestCase):
         self.make_peer_a_child()
         self.run_hive('role', *self.kit_lead_role(), self_id='peer-0002')
         told = self.run_hive('peers', self_id='peer-0002')
-        self.assertIn('you hold the kit-lead role for runner: you may start sub-sessions of your own, one level deep '
+        self.assertIn('you hold the kit-lead role for runner: you may start crew sub-sessions of your own '
                       '(they debrief whoever holds that role)', told)
         self.assertIn('When your brief is done', told, 'the kit lead still owes the Desk what its brief asks')
         self.assertIn('That successor owes work-aa no debrief, so send the debrief your brief asks for before you hand '
@@ -821,13 +834,14 @@ class Hive(unittest.TestCase):
         self.assertEqual(kid['route'], {'workspace': os.path.join(self.home, 'hire'), 'area': 'runner', 'role': 'kit-lead'})
         header = self.spawns()[0]['argv'][4].split('## Brief')[0]
         self.assertIn('to whoever holds the kit-lead role for runner when you finish', header)
-        self.assertIn('You cannot start sub-sessions of your own, except a successor', header, 'its crew is one level')
+        self.assertNotIn('cannot start sub-sessions', header)
         p = subprocess.Popen(['sleep', '60'])
         self.addCleanup(lambda: (p.kill(), p.wait()))
         self.register(p.pid, 'kid-0005', 'kit-builder-a', '/work/repo')
         r = self.spawn('deeper', who='kid-0005')
-        self.assertEqual(r['action'], 'refused', "a kit builder can't start its own")
-        self.assertIn('cannot start their own unless they hold a desk role or the kit-lead role', r['reason'])
+        self.assertEqual(r['action'], 'started', 'a kit builder may start its own (e1217-34)')
+        kid = [k for k in self.children_file() if k['name'] == 'deeper'][0]
+        self.assertEqual((kid['parent'], kid['route']), ('kit-builder-a', None), 'it debriefs the builder, not the kit lead')
 
     # --- sessions past the hand-off ceiling (1129-e05) ---
 
@@ -923,13 +937,19 @@ class Hive(unittest.TestCase):
         self.run_hive('role', '--workspace', '/work/repo', '--area', 'hire', '--role', 'desk', self_id='peer-0002')
         self.assertEqual(self.run_hive('crew', self_id='peer-0002'), '', "the kit lead's crew is not the Desk's")
 
-    def test_a_kit_lead_role_anywhere_else_and_other_roles_do_not_lift_the_limit(self):
+    def unrouted(self, name, who):
+        """`name`, started by `who` (any session may, e1217-34), debriefs `who` by name: no role routes it."""
+        r = self.spawn(name, who=who)
+        self.assertEqual(r['action'], 'started')
+        kid = [k for k in self.children_file() if k['name'] == r['name']][0]
+        return kid['route']
+
+    def test_a_kit_lead_role_anywhere_else_and_other_roles_are_not_the_kit_lead(self):
         self.make_peer_a_child()
         for role in (self.kit_lead_role(area='hire'), self.kit_lead_role(workspace='/work/repo'),
                      self.kit_lead_role(role='triage'), self.kit_lead_role(role='builder')):
             self.run_hive('role', *role, self_id='peer-0002')
-            r = self.spawn('deeper', who='peer-0002')
-            self.assertEqual(r['action'], 'refused', role)
+            self.assertEqual(self.spawn('deeper', who='peer-0002')['action'], 'started', role)
             self.assertNotIn('kit-lead role for', self.run_hive('peers', self_id='peer-0002'), role)
 
     def test_a_kit_leads_successor_takes_the_role_and_starts_the_crew(self):
@@ -950,7 +970,7 @@ class Hive(unittest.TestCase):
         self.register(p.pid, 'next-0006', 'kit-lead-2', '/work/repo')
         self.assertIn('You are the successor **work-bb** started for its kit-lead role for runner',
                       self.run_hive('peers', self_id='next-0006'))
-        self.assertEqual(self.spawn('too-soon', who='next-0006')['action'], 'refused', 'not before it takes the role')
+        self.assertIsNone(self.unrouted('too-soon', 'next-0006'), 'not the role\'s crew before it takes the role')
         took = self.run_hive('role', *self.kit_lead_role(), self_id='next-0006', full=True)
         self.assertEqual(took.stderr, '', 'the planned handoff does not warn that the old kit lead is still live')
         self.assertIn('you hold the kit-lead role for runner: you owe it no debrief',
@@ -959,7 +979,7 @@ class Hive(unittest.TestCase):
         owes = self.run_hive('debrief', self_id='next-0006', ok=False, full=True)
         self.assertEqual(owes.returncode, 1)
         self.assertIn("kit-lead-2 is work-bb's successor, so it owes work-bb no debrief", owes.stderr)
-        self.assertEqual(self.spawn('late', who='peer-0002')['action'], 'refused', 'the lift went with the role')
+        self.assertIsNone(self.unrouted('late', 'peer-0002'), 'the route went with the role')
 
     # --- a lean start (e1130-84): the kit's crew starts without the tools and connectors it never uses ---
 
@@ -1064,11 +1084,11 @@ class Hive(unittest.TestCase):
         self.assertIn("to carry on runner-builder-a240's brief, which ran out of room", argv[-1])
         self.assertEqual(r['lean'], 'crew')
 
-    def test_a_desk_role_handed_on_takes_the_lift_with_it(self):
+    def test_a_desk_role_handed_on_takes_the_route_with_it(self):
         self.make_peer_a_child()
         self.run_hive('role', *self.DESK_ROLE, self_id='peer-0002')
         self.run_hive('role', *self.DESK_ROLE)   # work-aa takes the desk back
-        self.assertEqual(self.spawn('deeper', who='peer-0002')['action'], 'refused')
+        self.assertIsNone(self.unrouted('deeper', 'peer-0002'))
 
     def test_a_desk_starts_its_successor_who_takes_the_role_and_starts_its_own(self):
         self.run_hive('role', *self.DESK_ROLE)
@@ -1092,7 +1112,7 @@ class Hive(unittest.TestCase):
         self.assertIn('You are the successor **work-aa** started for its desk role for hire', before)
         self.assertNotIn('When your brief is done', before)
         self.assertIn('successor of work-aa', self.run_hive('peers'))
-        self.assertEqual(self.spawn('too-soon', who='next-0006')['action'], 'refused', 'not before it takes the role')
+        self.assertIsNone(self.unrouted('too-soon', 'next-0006'), "not the Desk's sub-session before it takes the role")
         self.run_hive('role', *self.DESK_ROLE, self_id='next-0006')
         after = self.run_hive('peers', self_id='next-0006')
         self.assertIn('you hold the desk role for hire: you owe it no debrief', after)
@@ -1108,7 +1128,7 @@ class Hive(unittest.TestCase):
         handed = self.run_hive('peers', self_id='next-0006')
         self.assertIn('have handed its desk role for hire on to desk-after: leave the role there', handed)
         self.assertNotIn('Take it first', handed)
-        self.assertEqual(self.spawn('late', who='next-0006')['action'], 'refused', 'the lift went with the role')
+        self.assertIsNone(self.unrouted('late', 'next-0006'), 'the route went with the role')
         self.assertIn('you hold the desk role for hire', self.run_hive('peers', self_id='after-0007'))
 
     def test_taking_a_role_from_a_live_holder_still_warns_outside_a_planned_handoff(self):
@@ -1138,7 +1158,7 @@ class Hive(unittest.TestCase):
         self.run_hive('role', *self.DESK_ROLE)
         self.spawn('desk-next', '--successor', '--unattended')
         header = self.spawns()[0]['argv'][4].split('## Brief')[0]
-        self.assertIn('to take over its desk role for hire, while the user is away, without their yes: carry on only '
+        self.assertIn("to take over its desk role for hire, without the user's yes: carry on only "
                       'with the work the user already approved for this role', header)
         self.assertNotIn("your parent's run", header)
 
@@ -1161,12 +1181,24 @@ class Hive(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn('kid-cc holds the desk role for hire, so it owes work-aa no debrief', p.stderr)
 
-    def test_unattended_only_while_away_and_no_count_cap(self):
-        self.assertIn('not away', self.spawn('a', '--unattended')['reason'])
-        self.set_away()
-        for n in 'abcde':   # no cap on how many while away (Aaron, HIRE e1116-01)
+    def test_unattended_starts_with_the_moon_off_and_says_take_on_no_new_job(self):
+        """e1217-32: --unattended no longer needs the panel's moon; its brief still says approved work only."""
+        r = self.spawn('night-builder', '--unattended')
+        self.assertEqual(r['action'], 'started', 'the moon is off, and it starts')
+        header = self.spawns()[0]['argv'][4].split('## Brief')[0]
+        self.assertIn("an errand sub-session that work-aa started without the user's yes. Carry on only with work the "
+                      "user already approved for your parent's run; take on no new job", header)
+        self.assertNotIn('while the user is away', header)
+        self.assertTrue(self.children_file()[0]['unattended'])
+        self.assertIn('started sub-session night-builder: unattended: errand:', self.run_hive('log'))
+
+    def test_unattended_has_no_count_cap_moon_or_not(self):
+        for n in 'abc':   # no cap on how many (Aaron, HIRE e1116-01)
             self.assertEqual(self.spawn(n, '--unattended')['action'], 'started')
-        self.assertIn('take on no new job', self.spawns()[0]['argv'][4])
+        self.set_away()
+        for n in 'de':
+            self.assertEqual(self.spawn(n, '--unattended')['action'], 'started')
+        self.assertIn('take on no new job', self.spawns()[4]['argv'][4])
         self.assertEqual(self.spawn('f')['action'], 'started')
 
     def test_a_keep_going_or_new_job_note_wakes_a_long_session(self):
@@ -1798,6 +1830,38 @@ class Hive(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertEqual(p.stdout, '')
         self.assertIn('old-desk, the last desk for hire, is gone; old-parent, your parent, is gone', p.stderr)
+
+    def chain(self, mid_route=None):
+        """kid-cc (live), started by mid, which work-aa started; mid has closed."""
+        p = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.register(p.pid, 'kid-0004', 'kid-cc', '/work/repo')
+        os.makedirs(os.path.join(self.home, '.claude', 'session-hive'), exist_ok=True)
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json'), 'w') as f:
+            json.dump([{'name': 'mid', 'parent': 'work-aa', 'parentId': 'me-0001', 'at': time.time() - 60,
+                        'route': mid_route, 'bgId': 'mid00003', 'kind': 'errand'},
+                       {'name': 'kid-cc', 'parent': 'mid', 'parentId': 'mid00003-0000', 'at': time.time(),
+                        'route': None, 'kind': 'errand'}], f)
+
+    def test_a_debrief_whose_parent_closed_goes_on_up_the_chain(self):
+        """e1217-34: a sub-session's own sub-session debriefs it, or on up the chain once it closed."""
+        self.chain()
+        self.assertEqual(self.debrief().strip(), 'work-aa  (it started mid; up the chain: mid, your parent, is gone)')
+        self.run_hive('role', *self.DESK, self_id='peer-0002')
+        self.chain({'workspace': '/work/repo', 'area': 'hire', 'role': 'desk'})
+        self.assertEqual(self.debrief().strip(), 'work-bb  (holds desk for hire; up the chain: mid, your parent, is gone)',
+                         "mid was the Desk's sub-session: the role's holder now")
+
+    def test_a_debrief_with_the_whole_chain_gone_says_so(self):
+        self.chain()
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json')) as f:
+            kids = json.load(f)
+        kids[0]['parentId'], kids[0]['parent'] = 'gone-0009', 'old-top'
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json'), 'w') as f:
+            json.dump(kids, f)
+        p = self.debrief(ok=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('mid, your parent, is gone; old-top, it started mid, is gone', p.stderr)
         self.assertIn("Put it in the area's files", p.stderr)
 
     def test_debrief_from_a_session_that_is_not_a_sub_session_fails(self):
@@ -2415,7 +2479,7 @@ class Hive(unittest.TestCase):
         self.assertIn('Debrief from sub-session kid-next', header)
         self.assertIn('falls back to work-aa', header)
         self.assertIn('successor of kid-cc: errand: Finish the notices.', self.run_hive('log'))
-        self.assertEqual(self.spawn('side', who='kid-0004')['action'], 'refused', 'still one level deep')
+        self.assertEqual(self.spawn('side', who='kid-0004')['action'], 'started', 'any session may start its own (e1217-34)')
 
     def at_tokens(self, tokens, *flags):
         self.transcript('me-0001', '/work/repo', [{'type': 'assistant', 'message': {'usage': {
@@ -2611,6 +2675,34 @@ class Hive(unittest.TestCase):
         closed = [x for x in self.log() if x.get('dir') == 'closed']
         self.assertEqual((closed[0]['to'], closed[0]['as']), ('kid-cc', 'its parent'))
         self.assertIn('closed work-aa closed kid-cc, which was ready to close', self.run_hive('since', self_id='peer-0002'))
+
+    def test_ready_to_close_waits_while_a_sub_session_of_its_own_is_live(self):
+        """e1217-34: no debrief lands on a closed session, so a session with a live sub-session isn't ready to close."""
+        self.ready_kid()
+        self.assertEqual(self.spawn('grand', who='kid-0004')['action'], 'started')
+        g = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(lambda: (g.kill(), g.wait()))
+        self.register(g.pid, 'abcd1234-g', 'grand', '/work/repo')
+        v = json.loads(self.run_hive('check', '--to', 'work-aa', stdin='Debrief from sub-session kid-cc: done',
+                                     self_id='kid-0004'))
+        self.assertEqual(v['action'], 'refuse')
+        self.assertIn('1 sub-session you started is still live: grand (e1217-34)', v['message'])
+        self.assertIn('Paused from sub-session kid-cc: waiting on', v['message'])
+        done = self.run_hive('done', self_id='kid-0004', ok=False, full=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('Not marked', done.stderr)
+        self.assertIn('still live: grand', done.stderr)
+        # A mark from before it started one still doesn't let its parent close it while that one is live.
+        self.add_log({'at': time.time(), 'dir': 'done', 'from': 'kid-cc', 'fromId': 'kid-0004',
+                      'workspace': '/work/repo', 'how': 'final debrief'})
+        shut = self.run_hive('close', '--name', 'kid-cc', ok=False, full=True)
+        self.assertEqual(shut.returncode, 1)
+        self.assertIn('kid-cc still has its sub-session grand live (e1217-34)', shut.stderr)
+        g.kill()
+        g.wait()
+        self.assertEqual(json.loads(self.run_hive('check', '--to', 'work-aa', stdin='Debrief from sub-session kid-cc: '
+                                                  'done', self_id='kid-0004'))['action'], 'allow', 'once it is gone')
+        self.assertIn('kid-cc is marked ready to close', self.run_hive('done', self_id='kid-0004'))
 
     def test_close_refuses_a_busy_or_reopened_sub_session(self):
         self.ready_kid(status='busy')
@@ -4138,6 +4230,21 @@ class CrewPileup(unittest.TestCase):
         self.assertIn('Closed runner-triage-t1', self.run_hive('close', '--name', 'runner-triage-t1'))
         self.procs['runner-triage-t1'].wait(10)   # reaped: a stopped session leaves the registry
         self.assertEqual(self.spawn('runner-builder-c7')['action'], 'started', 'the close freed its place')
+
+    def test_with_any_session_free_to_start_its_own_the_kit_leads_seventh_is_still_refused(self):
+        """e1217-34 lets any session start a sub-session and keeps the kit lead's cap of 6 live crew."""
+        self.kid('work-aa', parent='work-bb', parentId='peer-0002', route=None, sessionId='me-0001')   # a sub-session lead
+        for i in range(6):
+            self.live_crew(f'runner-builder-c{i}')
+        r = self.spawn('runner-builder-c7')
+        self.assertEqual(r['action'], 'refused')
+        self.assertIn('runs at most 6 live crew sessions at once (e1210-16', r['reason'])
+        r = self.spawn('helper', who='runner-builder-c0-sid')
+        self.assertEqual(r['action'], 'started', "a crew session's own errand starts")
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json')) as f:
+            helper = [k for k in json.load(f) if k['name'] == 'helper'][0]
+        self.assertEqual((helper['parent'], helper['route']), ('runner-builder-c0', None), 'it is not the lead\'s crew')
+        self.assertEqual(self.spawn('runner-builder-c8')['action'], 'refused', 'still six, the errand not counted')
 
     def test_the_cap_never_stops_the_leads_successor_and_a_hand_off_keeps_its_place_until_its_successor_runs(self):
         for i in range(6):

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.57.0 — 2026-12-18
+**Starting sub-sessions, as Aaron decided on 12-17** (e1217-32, e1217-33, e1217-34; drafts 1–3 of HIRE's hand-off and permissions map). Aaron: "yes to both your recommendations (… drop the away-moon requirement for spawn --unattended)" and "#1 go with your recommendation (… let any session start a side session, Draft 3)".
+- **`spawn --unattended` no longer needs the panel's moon** (e1217-32). It always starts, for work the user already approved, at any hour, and its brief always says to take on no new job. The moon still decides only whether a sit-down opens in a tab.
+- **The side-threads house rule** (e1217-33): work the user already approved gets a sub-session and a one-line note to them; new work is proposed in one line and started on their yes; either way a brief.
+- **Any session may start a sub-session** (e1217-34), not only the Desk, the kit lead and successors. Its debrief goes to the session that started it, or on up the chain once that one closed or handed off (`debrief` names who). A session isn't ready to close while a sub-session of its own is live: its final debrief and `done` are refused naming it, and `close` refuses it. Kept: the kit lead's cap of 6 live crew (a crew session's own errand isn't its crew), new work waiting for the user's yes, and the wake limits.
+- **Tested:** 8 new tests, 13 updated to the new rules; 428 hive, 26 Codex, 241 panel and 85 bridge tests pass.
+
 ## 0.56.0 — 2026-12-17
 - **The panel's own background runs are no longer saved on its session list.** The recap and Ask Claude runs (headless.js) never show as rows, but each was saved while it ran: 1,682 of the 2,047 saved entries on 12-17, about 450 KB of the panel's 600 KB of state, rewritten in full to both windows on every save (about 20,000 saves by 10:47 that day). They are no longer added, and the ones already saved are cleared on the first look after Reload Panel. Rows, recaps and Ask Claude are unchanged.
 - **Tested:** 1 new test; 241 panel tests and the bridge tests pass.
