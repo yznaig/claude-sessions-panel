@@ -258,7 +258,7 @@ class Shared(unittest.TestCase):
         self.m.ensure()
         self.assertEqual(len(calls), 1)
 
-    def vs_code(self, restored_s=None):
+    def vs_code(self, restored_s=None, startup=""):
         """The bridge as VS Code runs it. Whoever starts a server from it only waits for the test's next one."""
         code = (f'import importlib.machinery as a, importlib.util as b, sys, time, os\n'
                 f'sys.dont_write_bytecode = True\n'
@@ -271,6 +271,7 @@ class Shared(unittest.TestCase):
                 f'    raise m.Down("no server came")\n'
                 f'm.launch = launch\n'
                 + (f'm.RESTORED_S = {restored_s!r}\n' if restored_s is not None else '')
+                + startup
                 + f'm.main(["app-server", "--analytics-default-enabled"])')
         p = subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True)
@@ -619,6 +620,32 @@ class Shared(unittest.TestCase):
         p.stdin.close()
         self.assertEqual(p.wait(10), 0)
         self.assertIn({'id': 7, 'method': 'hello', 'params': {'a': 1}}, srv.got)
+
+    def test_two_early_windows_wait_for_the_same_user_server(self):
+        import select
+        run = self.dir.name + '/runtime'
+        os.environ['XDG_RUNTIME_DIR'] = run
+        startup = ('m.USER_RUNTIME = m.RUN\n'
+                   'm.SYSTEMD = True\n'
+                   'mkdirs = os.makedirs; os.makedirs = lambda *a, **kw: os.path.exists(m.RUN) and mkdirs(*a, **kw)\n'
+                   'm.guarded = lambda binary: sys.exit("fell back to private")\n')
+        windows = [self.vs_code(startup=startup) for _ in range(2)]
+        for p in windows:
+            p.stdin.write(json.dumps(self.HELLO[0]) + '\n')
+            p.stdin.flush()
+        for p in windows:
+            self.assertTrue(select.select([p.stderr], [], [], 5)[0])
+            self.assertIn('waiting', p.stderr.readline())
+        self.assertFalse(os.path.exists(run))
+        os.mkdir(run)
+        with open(run + '/t.settings', 'w') as f:
+            json.dump(self.m.FEATURES, f)
+        srv = FakeServer(run + '/t.sock', '0.177.3', guards='trusted')
+        open(run + '/bus', 'w').close()
+        for p in windows:
+            self.assertTrue(select.select([p.stdout], [], [], 5)[0])
+            self.assertEqual(json.loads(p.stdout.readline())['id'], 1)
+        self.assertEqual(srv.got.count(self.HELLO[0]), 2)
 
     def test_a_shared_server_that_cannot_start_leaves_vs_code_its_own(self):
         ran = []
