@@ -2015,6 +2015,72 @@ test('recap: the answer is read leniently and cut to one short line', () => {
   eq(readRecap(JSON.stringify({ asked: 'a'.repeat(300), now: 'b' })).asked.length, 120);
 });
 
+// ---- claude.ai connectors that failed to load (0.58.0, e1220-47) -----------------
+// Real transcripts, cut to their mcp_instructions_delta lines and one turn time a minute
+// (test/fixtures/connectors): desk-169 (d6b1f1dc, lost all at its VS Code move 22:26:21, back after a
+// restart 23:01:26), a fresh VS Code session (60a5842f), a moved session that lost only claude-artifacts
+// (866f35b5), one that lost all and got them back 12 s later (fee9b85e), and one that lost two for 7 s (caadc7fb).
+const CONNECTORS = path.join(__dirname, 'fixtures', 'connectors');
+const fixture = name => fs.readFileSync(path.join(CONNECTORS, name + '.jsonl'), 'utf8').trim().split('\n');
+const stampOf = l => Date.parse(JSON.parse(l).timestamp);
+const LOST_TOLD = /^Claude Sessions: "desk": connectors failed to load; reopen to retry\./;
+const DESK169_LOST = Date.parse('2026-12-20T22:26:21.135Z'), DESK169_BACK = Date.parse('2026-12-20T23:01:26.956Z');
+
+withHarness('desk-169: its connectors failed to load, so its row says so and one warning tells how to reopen it, until they load again', { now: DESK169_LOST - 40e3 }, async h => {
+  const ls = fixture('desk-169-lost');
+  const desk = h.session('desk', { transcript: ls.filter(l => stampOf(l) < DESK169_LOST) });
+  h.start();
+  eq(h.row('desk').connectorsLost, 0, 'loaded at first');
+  h.transcript('desk', ls.filter(l => stampOf(l) >= DESK169_LOST && stampOf(l) <= DESK169_LOST + 10e3));
+  h.advance(10e3 + 40e3); h.refresh();
+  eq(h.row('desk').connectorsLost, 0, 'not within 30 s of the removal: one that reconnects comes back by then');
+  h.advance(25e3); h.refresh();
+  eq(h.row('desk').connectorsLost, DESK169_LOST);
+  eq(h.warned.filter(w => LOST_TOLD.test(w)).length, 1);
+  assert.ok(/Put it to sleep, then click it to wake it\./.test(h.warned.find(w => LOST_TOLD.test(w))));
+  h.transcript('desk', ls.filter(l => stampOf(l) > DESK169_LOST + 10e3 && stampOf(l) < DESK169_BACK));
+  h.advance(DESK169_BACK - 1e3 - h.now); h.refresh();
+  eq(h.row('desk').connectorsLost, DESK169_LOST, 'still lost through 35 minutes of work');
+  eq(h.warned.filter(w => LOST_TOLD.test(w)).length, 1, 'told once');
+  h.restart(); h.refresh();
+  eq(h.warned.filter(w => LOST_TOLD.test(w)).length, 1, 'not told again after a restart');
+  desk.set('idle', { startedAt: DESK169_BACK - 30e3 }); // put to sleep and opened again: a new process
+  h.transcript('desk', ls.filter(l => stampOf(l) >= DESK169_BACK));
+  h.advance(60e3); h.refresh();
+  eq(h.row('desk').connectorsLost, 0, 'loaded again');
+});
+
+withHarness('a reopened session whose new process also has no connectors is marked once it has worked 30 s without them', { now: DESK169_LOST - 40e3 }, h => {
+  const ls = fixture('desk-169-lost');
+  const desk = h.session('desk', { transcript: ls.filter(l => stampOf(l) <= DESK169_LOST) });
+  h.advance(5 * 60e3); h.start();
+  eq(h.row('desk').connectorsLost, DESK169_LOST);
+  desk.set('idle', { startedAt: h.now }); h.step();
+  eq(h.row('desk').connectorsLost, 0, 'a new process fetched them again: not yet known');
+  h.transcript('desk', [L.stamped('first turn', h.now + 10e3)]); h.step(15e3);
+  eq(h.row('desk').connectorsLost, 0, 'its first turns are still in time to load them');
+  h.transcript('desk', [L.stamped('working', h.now + 30e3)]); h.step(35e3);
+  eq(h.row('desk').connectorsLost, DESK169_LOST, 'worked 30 s and none came back');
+});
+
+withHarness('connectors that loaded, a move that lost only claude-artifacts, and ones back within seconds are never marked', { now: Date.parse('2026-12-13T00:00:00Z') }, h => {
+  const names = ['fresh-healthy', 'moved-artifacts-only', 'lost-and-back-in-12s', 'some-lost-and-back'];
+  for (const n of names) h.session(n, { transcript: fixture(n) }); // each process started before its transcript's lines
+  h.advance(Date.parse('2026-12-21T00:00:00Z') - h.now); h.start(); h.step(60e3);
+  for (const n of names) eq(h.row(n).connectorsLost, 0, n);
+  same(h.warned, []);
+});
+
+withHarness('a session that lost them all is not marked during the 12 s before they came back', { now: Date.parse('2026-12-19T17:57:00Z') }, h => {
+  const ls = fixture('lost-and-back-in-12s'), lost = Date.parse('2026-12-19T19:13:59.007Z');
+  h.session('s', { transcript: ls.filter(l => stampOf(l) <= lost) }); // its process started 17:57
+  h.advance(lost + 1e3 - h.now); h.start(); h.step(10e3);
+  eq(h.row('s').connectorsLost, 0);
+  h.transcript('s', ls.filter(l => stampOf(l) > lost)); h.step(60e3);
+  eq(h.row('s').connectorsLost, 0);
+  same(h.warned, []);
+});
+
 // ---- usage view ---------------------------------------------------------------
 
 test('usage: a 429 reads as rate limited, not failed, for Claude and Codex logins', async () => {

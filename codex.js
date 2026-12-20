@@ -161,6 +161,7 @@ class CodexSessions {
       transcriptFor: r => this.recs.get(r.sessionId).path,
       lastWrite: r => { try { return fs.statSync(this.recs.get(r.sessionId).path).mtimeMs; } catch { return 0; } },
       watchingFor: () => '',
+      connectorsLost: () => 0, // claude.ai connectors are Claude Code's
       dialogOpen: () => null, // the server's word: it says so itself when one is open
     };
     const both = { ...claude };

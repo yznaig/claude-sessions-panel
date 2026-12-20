@@ -232,3 +232,5 @@ h4 { margin: 10px 0 4px; font-weight: 600; color: var(--vscode-descriptionForegr
 .row .name { display: flex; align-items: center; min-width: 0; }
 .row .name .ntext { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .name .tag { flex: none;  font-size: 0.75em; letter-spacing: .05em; text-transform: uppercase; color: var(--vscode-descriptionForeground); border: 1px solid var(--vscode-panel-border); border-radius: 3px; padding: 0 4px; margin-left: 6px; font-weight: 400; vertical-align: 1px; }
+/* Its claude.ai connectors failed to load (0.58.0): the tag in the editor's warning color. */
+.name .tag.warn { color: var(--vscode-editorWarning-foreground); border-color: var(--vscode-editorWarning-foreground); }

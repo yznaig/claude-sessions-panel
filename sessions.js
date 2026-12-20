@@ -1092,6 +1092,7 @@ class SessionList {
         cutOff: status === 'idle' && !!t.unfinished, waitingFor: r.waitingFor || '', endedAsking: r.endedAsking || '', since, startedAt: r.startedAt || since,
         closed: status === 'idle' && t.closed, folder: this.folders.of(id),
         watchingFor: status === 'watching' ? this.transcripts.watchingFor(r) : '',
+        connectorsLost: r.codex || !this.transcripts.connectorsLost ? 0 : this.transcripts.connectorsLost(r),
         cost: attention === 'ready' ? this.transcripts.replyCost(t.reply) : null,
         relayedTo: relayedTo || '', pausedFor: attention === 'paused' ? mark.what : '',
         answered: answered && (attention === 'closable' || attention === 'paused'),

@@ -257,6 +257,7 @@
 
   // `crewRow`: drawn under the Crew line, a step quieter, by its short name. `lifted`: crew that needs
   // you, drawn among yours with a "crew" tag.
+  const CONNECTORS_LOST = 'Connectors failed to load; reopen to retry. Its claude.ai connectors (Slack, Gmail, Google Drive, ...) didn\'t load when its process started, and Claude Code doesn\'t try again.';
   function row(r, { crewRow = false, lifted = false } = {}) {
     const kind = r.closed ? 'closed' : (r.attention || r.status);
     const offline = r.status === 'offline';
@@ -294,7 +295,13 @@
     if (r.codex) d.title = 'A Codex session\n' + d.title + (r.cutOff ? '\nIts last turn stopped before it finished. Open it and ask it to carry on.' : '');
     if (crewRow && nm.textContent !== r.name) d.title = r.name + '\n' + d.title;
     // The tag stays in sight when a long name is cut short.
-    nm.replaceChildren(el('span', 'ntext', nm.textContent), ...(lifted ? [el('span', 'tag', 'crew')] : []));
+    // Its claude.ai connectors (Slack, Gmail, Drive, ...) failed to load in this process: reopening fetches them again.
+    const lost = r.connectorsLost ? el('span', 'tag warn', 'connectors') : null;
+    if (lost) {
+      lost.title = CONNECTORS_LOST + (r.canStop ? '\nPut it to sleep (⋯), then click it to wake it.' : '\nClose its tab and open it again from here.');
+      d.title += '\n' + CONNECTORS_LOST;
+    }
+    nm.replaceChildren(el('span', 'ntext', nm.textContent), ...(lifted ? [el('span', 'tag', 'crew')] : []), ...(lost ? [lost] : []));
     d.appendChild(nm);
     const repo = el('span', 'repo', clip(r.repo, REPO_LABEL_MAX));
     if (r.repo.length > REPO_LABEL_MAX) repo.title = r.repo + '\n' + d.title;

@@ -1,0 +1,47 @@
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-20T21:53:55.911Z","entrypoint":"cli","version":"2.1.353","attachment":{"type":"mcp_instructions_delta","addedNames":["claude-artifacts","claude.ai Claude Docs","claude.ai Gmail","claude.ai Google Docs","claude.ai Google Drive","claude.ai Google Sheets","claude.ai Google Slides","deal-finder"],"removedNames":[]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T21:54:05.174Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-20T21:54:07.736Z","entrypoint":"cli","version":"2.1.353","attachment":{"type":"mcp_instructions_delta","addedNames":["claude.ai Slack"],"removedNames":[]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T21:55:01.899Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T21:56:01.699Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T21:57:04.800Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T21:58:04.368Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T21:59:02.530Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:00:36.549Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:01:04.425Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:03:24.076Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:07:07.057Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:09:04.154Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:10:00.927Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:13:20.861Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:18:44.444Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:22:04.192Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:23:02.089Z","entrypoint":"cli","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:26:09.759Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-20T22:26:21.135Z","entrypoint":"claude-vscode","version":"2.1.326","attachment":{"type":"mcp_instructions_delta","addedNames":[],"removedNames":["claude-artifacts","claude.ai Claude Docs","claude.ai Gmail","claude.ai Google Docs","claude.ai Google Drive","claude.ai Google Sheets","claude.ai Google Slides","claude.ai Slack"]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:27:28.425Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:28:07.196Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:34:54.999Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:35:00.097Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:36:02.583Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:38:31.086Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:39:06.466Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:44:27.233Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:45:30.837Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:46:36.991Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:47:02.499Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:48:52.929Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:49:00.339Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:50:20.427Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:51:07.651Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:52:33.020Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:54:47.062Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:55:02.252Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:56:18.859Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T22:57:03.466Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"attachment","isSidechain":false,"timestamp":"2026-12-20T23:01:26.956Z","entrypoint":"claude-vscode","version":"2.1.326","attachment":{"type":"mcp_instructions_delta","addedNames":["claude.ai Claude Docs","claude.ai Gmail","claude.ai Google Docs","claude.ai Google Drive","claude.ai Google Sheets","claude.ai Google Slides","claude.ai Slack"],"removedNames":[]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T23:01:33.214Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T23:02:06.214Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T23:03:08.567Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T23:04:07.608Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T23:05:00.015Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}
+{"type":"assistant","isSidechain":false,"timestamp":"2026-12-20T23:06:06.923Z","entrypoint":"claude-vscode","message":{"content":[{"type":"text","text":"(turn)"}]}}

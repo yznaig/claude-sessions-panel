@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.58.0 — 2026-12-20
+**A session whose claude.ai connectors failed to load says so** (e1220-47). Aaron: "#3 sure", answering whether the panel should warn "connectors failed to load; reopen to retry".
+- **Why it was needed.** Each Claude process fetches the claude.ai connectors (Slack, Gmail, Google Drive, Docs, Sheets, Slides, Calendar, Claude Docs) once at start. When that fails (three timeouts in about 5 s) it never asks again, so the session has none until its process restarts: about 7% of starts (35 of 498 fetches in the VS Code logs). desk-169 lost them all at its move into VS Code on 12-20 and worked 35 minutes without Slack or Gmail before anyone noticed (HIRE pass-off `progress/vscode-mcp-connectors-2026-12-20.md`).
+- **What it reads.** The transcript's `mcp_instructions_delta` lines: once every `claude.ai` server has been removed and none is back 30 s later, the row gets a **connectors** tag in the warning color: *connectors failed to load; reopen to retry*, with how to reopen it in its tooltip. A process started after the loss (woken, reopened, moved) counts once it has worked 30 s without them; one that loaded them writes them back, which clears the mark.
+- **One warning**, once per loss, in the window that first claims it (a mark in `~/.claude/sessions-panel/connectors-told/`, cleared after 14 days), not for the crew, with **Put to sleep** when the panel can stop it; clicking the row then wakes it in a new process.
+- **Not marked:** losing only `claude-artifacts` (VS Code's older bundled Claude Code, 80 of the last 600 transcripts), or a few connectors, or all of them, that come back within seconds (8 and 1 cases).
+- **Tested:** 4 new tests on real transcripts cut to their connector lines (`test/fixtures/connectors`): desk-169 marked 30 s after its loss, told once, cleared by its restart; a reopened process that also fails; a fresh session, an artifacts-only move, and two that came back are never marked. The rule replayed on the whole transcripts gives the same answers. On the live machine at release it marks one session, catalyst-outlook (lost at 22:27:45). 245 panel tests pass.
+
 ## 0.57.0 — 2026-12-18
 **Starting sub-sessions, as Aaron decided on 12-17** (e1217-32, e1217-33, e1217-34; drafts 1–3 of HIRE's hand-off and permissions map). Aaron: "yes to both your recommendations (… drop the away-moon requirement for spawn --unattended)" and "#1 go with your recommendation (… let any session start a side session, Draft 3)".
 - **`spawn --unattended` no longer needs the panel's moon** (e1217-32). It always starts, for work the user already approved, at any hour, and its brief always says to take on no new job. The moon still decides only whether a sit-down opens in a tab.

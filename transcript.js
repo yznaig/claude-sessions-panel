@@ -34,10 +34,17 @@ const os = require('os');
 // (AskUserQuestion), a plan to approve. A turn that simply ended on a question in words has none
 // (decision e1207-21: needs you is only a dialog).
 //
+// Connectors. Each Claude process fetches the claude.ai connectors (Slack, Gmail, Drive, ...) once at
+// start; when that fetch fails it never asks again, so the process has none until it restarts. The
+// transcript shows it as an mcp_instructions_delta that removes every `claude.ai *` server. `cai` is the
+// claude.ai servers the transcript says are loaded now; `caiLostAt` when the last of them was removed
+// (0 once any is added again). Losing only claude-artifacts (VS Code's older bundled CLI) or a few
+// connectors that come back is not this fault.
+//
 // Each transcript is read once, then only the bytes added since.
 
 const transcriptCache = new Map(); // sessionId -> entry
-const FRESH = { offset: 0, tail: '', custom: null, ai: null, checking: false, closed: false, closedAt: 0, reply: '', pending: null, open: null, turnAt: 0, turnByPeer: false, first: '', asks: null };
+const FRESH = { offset: 0, tail: '', custom: null, ai: null, checking: false, closed: false, closedAt: 0, reply: '', pending: null, open: null, turnAt: 0, turnByPeer: false, first: '', asks: null, cai: null, caiLostAt: 0, lastAt: 0 };
 
 // Your time for a reply: reading at WORDS_PER_MIN, plus MIN_PER_DECISION for each numbered item.
 const WORDS_PER_MIN = 230;
@@ -155,10 +162,28 @@ function noteAnswers(entry, line) {
   for (const m of line.matchAll(ANSWER)) entry.open.delete(m[1]);
 }
 
+const CLAUDE_AI = /^claude\.ai /;
+const STAMP = /"timestamp":"([^"]+)"/;
+function noteConnectors(entry, line) {
+  let r;
+  try { r = JSON.parse(line); } catch { return; }
+  const a = r && r.attachment;
+  if (!a || a.type !== 'mcp_instructions_delta' || r.isSidechain) return;
+  const cai = entry.cai || (entry.cai = new Set());
+  const removed = (a.removedNames || []).filter(n => CLAUDE_AI.test(n));
+  const added = (a.addedNames || []).filter(n => CLAUDE_AI.test(n));
+  for (const n of removed) cai.delete(n);
+  for (const n of added) cai.add(n);
+  if (added.length) entry.caiLostAt = 0;
+  else if (removed.length && !cai.size) entry.caiLostAt = Date.parse(r.timestamp) || Date.now();
+}
+
 function scanLine(entry, line) {
+  if (line.indexOf('"mcp_instructions_delta"') >= 0) { noteConnectors(entry, line); return; }
   const isUser = line.indexOf('"type":"user"') >= 0;
   const isAssistant = line.indexOf('"type":"assistant"') >= 0;
   if (line.indexOf('-title"') < 0 && !isUser && !isAssistant) return;
+  if (isAssistant && line.indexOf('"isSidechain":true') < 0) { const m = STAMP.exec(line); if (m) entry.lastAt = Date.parse(m[1]) || entry.lastAt; }
   if (isAssistant) noteCalls(entry, line);
   if (isUser && line.indexOf('"tool_result"') >= 0) { noteAnswers(entry, line); dropUnstarted(entry, line); return; } // tool output, not a prompt
   const launch = isAssistant && (line.indexOf('"run_in_background":true') >= 0 || line.indexOf('"name":"Monitor"') >= 0);
@@ -280,9 +305,24 @@ function dialogOpen(rec) {
   return t.open && t.open.size ? [...t.open.values()].at(-1) : '';
 }
 
+// When this session's claude.ai connectors were lost, or 0: none removed, one added back since, or too
+// soon to tell. A removal stands once CONNECTORS_GRACE_MS has passed without one coming back (a connector
+// that reconnects comes back within seconds). A process started after the removal (reopened, woken,
+// moved) fetched them again: it counts only once it has worked CONNECTORS_GRACE_MS without them, since a
+// process that loaded them writes them back in its first turns.
+const CONNECTORS_GRACE_MS = 30e3;
+function connectorsLost(rec, now = Date.now()) {
+  const t = readTranscript(rec);
+  const lost = t.caiLostAt;
+  if (!lost || now - lost < CONNECTORS_GRACE_MS) return 0;
+  const started = Number(rec.startedAt) || 0;
+  if (started > lost && t.lastAt < started + CONNECTORS_GRACE_MS) return 0;
+  return lost;
+}
+
 function displayName(rec) {
   const t = readTranscript(rec);
   return t.custom || t.ai || rec.name || String(rec.sessionId).slice(0, 8);
 }
 
-module.exports = { readTranscript, displayName, replyCost, lastWrite, watchingFor, transcriptFor, dialogOpen, FRESH, keepAsk, readOn };
+module.exports = { readTranscript, connectorsLost, CONNECTORS_GRACE_MS, displayName, replyCost, lastWrite, watchingFor, transcriptFor, dialogOpen, FRESH, keepAsk, readOn };

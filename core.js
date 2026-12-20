@@ -717,6 +717,24 @@ class Provider {
     this.push();
   }
 
+  // A session whose claude.ai connectors failed to load (0.58.0) is marked on its row; it also gets one
+  // warning, in the one window that first writes its mark under connectors-told, with how to reopen it.
+  // Crew are marked on their row only.
+  tellConnectors(rows) {
+    const told = this.toldConnectors || (this.toldConnectors = new Set());
+    for (const r of rows) {
+      if (!r.connectorsLost || r.crew || r.closed) continue;
+      const key = `${r.id}.${r.connectorsLost}`;
+      if (told.has(key)) continue;
+      told.add(key);
+      if (!claimConnectorsTold(key)) continue;
+      const how = r.canStop ? 'Put it to sleep, then click it to wake it.' : 'Close its tab and open it again from the panel.';
+      void Promise.resolve(vscode.window.showWarningMessage(
+        `Claude Sessions: "${r.name}": connectors failed to load; reopen to retry. Its claude.ai connectors (Slack, Gmail, Google Drive, ...) didn't load when its process started, and Claude Code doesn't try again. ${how}`,
+        ...(r.canStop ? [PUT_TO_SLEEP] : []))).then(pick => (pick === PUT_TO_SLEEP ? this.sleep(r.id) : undefined));
+    }
+  }
+
   toggleAll() {
     this.showAll = !this.showAll;
     void this.context.globalState.update(SHOW_ALL_KEY, this.showAll);
@@ -733,6 +751,7 @@ class Provider {
     });
     const live = rows.filter(r => !r.dismissed);
     writeSnapshot(live, this.showAll);
+    this.tellConnectors(live);
     // A filed session counts only when it needs you; its ready shows as a dot on its folder's tab.
     // One that reported to the Desk is answered there, so it doesn't count either. A red (ready to
     // close) or paused one answering your own prompt counts like green. The kit's crew counts only
@@ -843,6 +862,26 @@ async function offerReload() {
 // plugin's sessions skill). One file per window, keyed by its folders.
 
 function snapshotDir() { return path.join(os.homedir(), '.claude', 'sessions-panel'); }
+
+// One mark per lost-connectors warning, shared by every window: the first to write it shows the warning.
+// Marks older than CONNECTORS_TOLD_KEEP_MS are cleared on the first look.
+const CONNECTORS_TOLD_KEEP_MS = 14 * 86400e3;
+let connectorsToldPruned = false;
+function claimConnectorsTold(key) {
+  const dir = path.join(snapshotDir(), 'connectors-told');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    if (!connectorsToldPruned) {
+      connectorsToldPruned = true;
+      for (const f of fs.readdirSync(dir)) {
+        try { if (Date.now() - fs.statSync(path.join(dir, f)).mtimeMs > CONNECTORS_TOLD_KEEP_MS) fs.unlinkSync(path.join(dir, f)); } catch { /* gone */ }
+      }
+    }
+    fs.writeFileSync(path.join(dir, key), '', { flag: 'wx' });
+    try { fs.utimesSync(path.join(dir, key), Date.now() / 1000, Date.now() / 1000); } catch { /* kept at the file's own time */ }
+    return true;
+  } catch (e) { return e.code !== 'EEXIST'; }
+}
 let lastSnapshot = '';
 function writeSnapshot(rows, showAll) {
   const folders = (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath);
