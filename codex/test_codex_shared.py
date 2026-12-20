@@ -647,6 +647,21 @@ class Shared(unittest.TestCase):
             self.assertEqual(json.loads(p.stdout.readline())['id'], 1)
         self.assertEqual(srv.got.count(self.HELLO[0]), 2)
 
+    def test_boot_wait_covers_six_minutes_but_still_has_a_fallback(self):
+        from unittest.mock import Mock
+        self.m.USER_RUNTIME = self.m.RUN
+        self.m.SYSTEMD = True
+        clock = self.m.time = Mock()
+        clock.monotonic.side_effect = [0, 360, 600]
+        with self.assertRaisesRegex(self.m.Down, '10 minutes'):
+            self.m.wait_for_login()
+        clock.sleep.assert_called_once()
+        open(self.m.RUN + '/bus', 'w').close()
+        clock.monotonic.side_effect = None
+        clock.monotonic.return_value = 0
+        clock.sleep.side_effect = AssertionError('already ready')
+        self.m.wait_for_login()
+
     def test_a_shared_server_that_cannot_start_leaves_vs_code_its_own(self):
         ran = []
         self.m.launch = lambda: (_ for _ in ()).throw(self.m.Down('no systemd'))

@@ -59,7 +59,9 @@ import time
 
 HOME = os.path.expanduser('~')
 CODEX_HOME_DIR = os.environ.get('CODEX_SHARED_HOME') or HOME + '/.codex-hire'
-RUN = os.environ.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')  # systemd-run needs it too
+USER_RUNTIME = f'/run/user/{os.getuid()}'
+SYSTEMD = os.path.isdir('/run/systemd/system')
+RUN = os.environ.setdefault('XDG_RUNTIME_DIR', USER_RUNTIME)  # systemd-run needs it too
 UNIT = os.environ.get('CODEX_SHARED_UNIT') or 'codex-shared'
 SOCK = f'{RUN}/{UNIT}.sock'
 LOCK = f'{RUN}/{UNIT}.lock'
@@ -1065,10 +1067,26 @@ def is_private_server(args):
     return not any(not a.startswith('-') or a.startswith('--listen') or a in ('--help', '-h') for a in rest)
 
 
+def wait_for_login():
+    """WSL can start VS Code minutes before systemd starts the user bus. A private fallback lasts the whole window."""
+    if not SYSTEMD or RUN != USER_RUNTIME:
+        return
+    deadline = time.monotonic() + 600
+    announced = False
+    while not os.path.exists(f'{RUN}/bus') and not os.path.exists(SOCK):
+        if not announced:
+            print('codex-shared: waiting for the systemd user session before starting Codex', file=sys.stderr, flush=True)
+            announced = True
+        if time.monotonic() >= deadline:
+            raise Down('the systemd user session did not start in 10 minutes')
+        time.sleep(0.5)
+
+
 def as_codex(args):
     binary, settings = newest()[1], []
     if is_private_server(args):
         try:
+            wait_for_login()
             bridge = Bridge()
         except Unguarded:
             raise
