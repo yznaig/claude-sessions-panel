@@ -816,6 +816,28 @@ class Bridge:
     def from_vs_code(self, line):
         d = json.loads(line)
         method, i = d.get('method'), d.get('id')
+        if method == 'turn/start' and i is not None:
+            getattr(self, '_local_receipts', {}).pop(i, None)
+        if method in ('turn/start', 'turn/steer') and i is not None and any(
+                isinstance(p, dict) and p.get('type') == 'text' and isinstance(p.get('text'), str)
+                and re.fullmatch(r'(Reminder|Seen|Later|Undo) F[1-9][0-9]{0,8}', p['text'].rstrip(' \r\n'), re.I | re.ASCII)
+                for p in ((d.get('params') or {}).get('input') or [])):
+            adapter = os.path.join(HOME, '.local/lib/answer-anywhere/editor_bridge.py')
+            if not os.path.isfile(adapter):
+                self.tell({'id': i, 'error': {'code': -32000, 'message': 'Local reminder adapter missing. Message not sent.'}})
+                return
+            else:
+                try:
+                    import runpy
+                    hooks = runpy.run_path(adapter)
+                    ticket = hooks['reminder_input'](self, d)
+                    if ticket and method == 'turn/start':
+                        if not hasattr(self, '_local_receipts'):
+                            self._local_receipts = {}
+                        self._local_receipts[i] = ticket, hooks['confirmed']
+                except Exception:
+                    self.tell({'id': i, 'error': {'code': -32000, 'message': 'Local reminder check unavailable. Message not sent.'}})
+                    return
         if i is not None and method in ('turn/start', 'thread/resume', 'thread/unsubscribe'):
             tid = (d.get('params') or {}).get('threadId') or ''
             if method == 'turn/start' or (method == 'thread/resume' and time.time() - self.born > RESTORED_S):
@@ -852,6 +874,14 @@ class Bridge:
             return self.answered(i[len(OWN):], d)
         if method is None:
             asked, given = self.asked.pop(i, ('', {}))
+            if asked == 'turn/start':
+                submitted = getattr(self, '_local_receipts', {}).pop(i, None)
+                if submitted:
+                    ticket, confirm = submitted
+                    try:
+                        confirm(ticket, d)
+                    except Exception:
+                        pass  # Worker reports the unverified entry, with no new effect.
             if asked == 'turn/start' and 'turn' in (d.get('result') or {}):
                 self.turns.setdefault(given.get('threadId'), d['result']['turn'])  # at work before turn/started says so
             if asked in ('thread/start', 'thread/resume', 'thread/fork') and 'result' in d:
