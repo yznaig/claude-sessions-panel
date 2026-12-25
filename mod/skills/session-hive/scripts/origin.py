@@ -96,7 +96,9 @@ def is_human(r):
 
 def has_picture(r):
     """A turn that is only a pasted picture: no words, and the user's."""
-    c = (r.get('message') or {}).get('content') if not r.get('isMeta') else None
+    c = (r.get('attachment') or {}).get('prompt') if r.get('type') == 'attachment' else (r.get('message') or {}).get('content')
+    if r.get('isMeta'):
+        return False
     return isinstance(c, list) and any(isinstance(b, dict) and b.get('type') == 'image' for b in c)
 
 
@@ -174,15 +176,19 @@ def transcripts(roots=None):
         import find_sessions
         roots = find_sessions.roots()      # the same ones the searches read, the Windows side among them
     for root in roots:
-        for d in os.scandir(root) if os.path.isdir(root) else ():
-            if not d.is_dir():
-                continue
-            for e in os.scandir(d.path):
-                if e.name.endswith('.jsonl') and e.is_file(follow_symlinks=False):
-                    st = e.stat()
-                    sid = e.name[:-6]
-                    if sid not in out or st.st_size > out[sid][1][0]:
-                        out[sid] = (e.path, [st.st_size, st.st_mtime_ns])
+        try:
+            for d in os.scandir(root) if os.path.isdir(root) else ():
+                if not d.is_dir():
+                    continue
+                for e in os.scandir(d.path):
+                    if e.name.endswith('.jsonl') and e.is_file(follow_symlinks=False):
+                        st = e.stat()
+                        sid = e.name[:-6]
+                        if sid not in out or st.st_size > out[sid][1][0]:
+                            out[sid] = (e.path, [st.st_size, st.st_mtime_ns])
+        except OSError:
+            if root.startswith(home() + os.sep):          # the Windows side refusing a read costs only its own sessions
+                raise
     return out
 
 
@@ -265,7 +271,7 @@ class Origins:
         f, k = self.found.get(sid) or {}, self.kids.get(sid[:8]) or {}
         if not f and not k:
             return None
-        was = [self.of(i, (*walk, sid)) for i in f.get('forks') or []]
+        was = [self.of(i, (*walk, sid)) for i in f.get('forks') or [] if i != sid]
         was = next((w for w in was if w and w['who'] != 'unknown'), None)
         opened = next(((w, rx.match(f['opening'])['name']) for w, rx in OPENINGS if rx.match(f.get('opening') or '')), None)
         name = k.get('name') or (opened[1] if opened else '') or f.get('name') or ''

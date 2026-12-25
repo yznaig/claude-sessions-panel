@@ -107,7 +107,8 @@ def readable():
     """The records that say who is in use and who started what, each read whole; Fault when one can't be. Other readers
     take a missing one as empty, which here would let a session go that must stay."""
     h = origin.hive()
-    for path in (h.CHILDREN, h.LOG, *glob.glob(os.path.join(HOME, '.claude*', 'sessions', '*.json'))):
+    for path in (h.CHILDREN, h.LOG, *glob.glob(os.path.join(HOME, '.claude*', 'sessions', '*.json')),
+                 *glob.glob(os.path.join(HOME, '.claude*', 'jobs', '*', 'state.json')), *glob.glob(os.path.join(h.SNAPSHOTS, '*.json'))):
         for last in (False, True):
             try:
                 with open(path) as f:
@@ -116,6 +117,9 @@ def readable():
             except FileNotFoundError:
                 break                                     # none yet, or a session that just ended
             except (OSError, ValueError) as e:
+                pid = os.path.basename(path)[:-5]
+                if os.path.basename(os.path.dirname(path)) == 'sessions' and pid.isdigit() and not os.path.exists(f'/proc/{pid}'):
+                    break                                 # left by a process that is gone: no live session's
                 if last:
                     raise Fault(f'{path} could not be read ({e}): nothing was moved') from e
                 time.sleep(1)                             # caught while it was being written
@@ -283,6 +287,8 @@ def undo(rec):
                 os.makedirs(os.path.dirname(home), exist_ok=True)
                 os.rename(p, home)
             os.rmdir(d)                                   # empty now, or it stays and says so
+        if not os.path.isfile(rec['from']):
+            raise Fault(f"{rec['from']} is gone")
     else:
         shift(rec['to'], rec['from'])
     follow_job(rec['id'], rec['to'], rec['from'])
@@ -353,6 +359,11 @@ def back(ids=None, stay=False):
             want += hits
         else:
             faults.append(f"{i or '(no id)'}: " + ('more than one session: give more of its id' if hits else 'never moved'))
+    if stay:                                              # back already, for opening: now it stays
+        for r in want:
+            if r['op'] == 'back' and not r.get('stay'):
+                note({**{k: v for k, v in r.items() if k != 'at'}, 'stay': True})
+                done.append(r['id'])
     want = [r for r in want if r['op'] != 'back']
     for rec in want:
         try:

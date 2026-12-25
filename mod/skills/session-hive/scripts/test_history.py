@@ -260,7 +260,8 @@ class History(Home):
         self.nightly()
         self.assertFalse(self.is_moved(a), 'put back by hand: it stays')
         self.assertIn('1 moved', self.run_py('history.py', 'move', a))
-        self.assertIn('2 put back', self.run_py('history.py', 'back', '--all'))
+        self.assertIn('1 put back', self.run_py('history.py', 'back', '--to-open', a))
+        self.assertIn('2 put back', self.run_py('history.py', 'back', '--all'))     # the one opened stays now too
         self.nightly()
         self.assertEqual((self.is_moved(a), self.is_moved(b)), (False, False))
 
@@ -293,10 +294,14 @@ class History(Home):
 
     def test_records_that_cannot_be_read_stop_the_move(self):
         sid = self.started('errand', 'a')
-        with open(os.path.join(self.home, '.claude', 'sessions', '1.json'), 'w') as f:
+        torn = os.path.join(self.home, '.claude', 'sessions', '1.json')
+        with open(torn, 'w') as f:
             f.write('{"pid": 1, "sess')
         self.assertIn('nothing was moved', self.nightly(code=1))
         self.assertFalse(self.is_moved(sid))
+        os.rename(torn, torn.replace('1.json', '999999999.json'))      # its process is gone
+        self.nightly()
+        self.assertTrue(self.is_moved(sid))
 
     def test_nothing_is_written_over_and_a_fault_is_said(self):
         sid = self.started('errand', 'a')

@@ -6,7 +6,13 @@
 - **Search**, here and in `find_sessions.py`: what you started or typed in, sit-downs and Desks come first, then the rest; each result says who started it. **Anyone's / Only yours** in the search bar leaves the rest out. A session named by its exact title comes first whoever started it. Ask Claude still reads the best matches whoever started them: an errand's report often holds the answer.
 - **History**: `history.py` moves closed sessions that another session or a timer started, and that you never typed in, from `~/.claude/projects` to `~/.claude-moved/projects`. VS Code's list no longer shows them; every reader of `~/.claude*/projects` still finds them. Yours, sit-downs, Desks, unknown ones, anything live, asleep, on a panel list, waited on by a message, or that a session in use came from, stay. Nothing is deleted: each move is a line in `~/.claude-moved/manifest.ndjson`, and `history.py back <id>` or `back --all` undoes it. Clicking a moved session puts it back first, and says why when it can't; so does a wake.
 - **Two finder runs at once** no longer write the same cache file.
-- **Tested:** 17 new tests in `test_history.py`, 5 in the panel's.
+- **Tested:** 17 new tests in `test_history.py`, 5 in the panel's; two outside reads found 30 faults before any session moved, the real ones fixed.
+
+## Unreleased: shorter start-up text
+**Every session loads less of the hive's own text at its start** (decision e1225-26).
+- **House rules:** 7.6 KB down to 4.6 KB. What a successor's state file must hold and who owes a debrief after a hand-off moved whole to the `session-hive` skill.
+- **The list of live sessions:** each row is one line, with the last request only for a session the user started. Recent files and the longer request are in `peers --all`, and idle sleeping sessions are one line of names.
+- **`standing.md`:** one short line per standing decision with its id. `decide --standing --line "<short>"` gives it, `standing-line <id>` sets it later, and `--covered-by <id>` leaves out one that a wider decision says too. The record keeps the full text and the user's words (`log --id`).
 
 ## Unreleased: the promises of a session that ended
 **A session that ends without handing on leaves its promises to the Desk** (decision e1225-04). On 12-25, 13 promises sat with six such sessions and nobody was told.
