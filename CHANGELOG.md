@@ -3,7 +3,7 @@
 ## Unreleased: the house rules on an organization's account
 **A session on the Team seat gets the house rules too** (part of decision e1224-35). All 45 sessions on it since 12-21 had started without them.
 - **Why.** On a Team or Enterprise account Claude Code seats its own `sec-default` module outermost. It passes `prompt.context` and `classic.*` over every mod a person installed, so the block with the rules never got in. Its README leaves those mods `prompt.submit`'s added context, so there the rules ride with a prompt.
-- **Once each.** `classic.SessionStart`, raised first and held back the same way, says which of the two it will be. A later prompt carries them only when the engine's own messages no longer hold them: a resume keeps them, a summary takes them. On every other account nothing changes.
+- **Once each.** `classic.SessionStart`, raised first and held back the same way, says which of the two it will be. A later prompt carries them only when the engine's own messages no longer hold them: a resume keeps them, a summary takes them. After a summary in the middle of a turn (the next request carries fewer messages) they go back as a note beside the request after it. On every other account nothing changes.
 - **Sub-sessions of a session in a HIRE worktree start in `~/hire`** (`start_folder`), and their brief names the folder their parent works in. A worktree is trusted on some logins only, so the start was refused and fell back to Aaron's own login; and `~/hire`'s own hook settings load only there. A Codex one keeps its parent's folder, the only one it may write in.
 
 ## Unreleased: HIRE accounts

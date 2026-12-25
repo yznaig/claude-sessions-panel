@@ -101,7 +101,7 @@ class Spawned(unittest.TestCase):
             for kind in ('errand', 'sit-down'):
                 r = self.spawn(f'{kind}-{i}', '--kind', kind)
                 self.assertEqual((r['action'], self.spawns()[-1]['cwd']), ('started', self.hire), r)
-                self.assertIn(f'You start in `{self.hire}`; work-aa works in `{there}`', self.spawns()[-1]['argv'][-1])
+                self.assertIn(f'You start in `{self.hire}`, which other sessions share; work-aa works in the worktree `{there}`', self.spawns()[-1]['argv'][-1])
             self.assertEqual(self.spawn(f'next-{i}', '--successor')['action'], 'started')
             self.assertEqual(self.spawns()[-1]['cwd'], self.hire)
 

@@ -3185,8 +3185,10 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         started = time.time()   # before the launch: a successor can take its role before `claude --bg` returns
         cwd = me.get('cwd') if os.path.isdir(me.get('cwd') or '') else os.getcwd()
         if on != 'codex' and start_folder(cwd) != cwd:   # a Codex one may write only in the folder it starts in: its parent's
-            header = header.replace('\n\n## Brief\n\n', f'\nYou start in `{start_folder(cwd)}`; {my_name} works in `{cwd}`, so '
-                                    "read a relative path in this brief from there.\n\n## Brief\n\n", 1)
+            header = header.replace('\n\n## Brief\n\n', f'\nYou start in `{start_folder(cwd)}`, which other sessions share; {my_name} '
+                                    f'works in the worktree `{cwd}`. Read a relative path in this brief or its state file '
+                                    'from there, and carry on its work (edits, git, tests) there or in a worktree of your '
+                                    'own, never in the shared folder.\n\n## Brief\n\n', 1)
             cwd = start_folder(cwd)
         kid = {'name': name, 'parent': parent_name, 'parentId': parent_id, 'unattended': unattended,
                'at': started, 'cwd': cwd, 'route': route, 'successor': successor, 'kind': kind,
