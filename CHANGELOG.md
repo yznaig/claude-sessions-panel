@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased: HIRE accounts
+**Sessions started in `~/hire` run on a HIRE Claude account by themselves** (decision e1224-35). Only the kit's crew did; every other `spawn` landed on Aaron's own login. Now an errand, or a successor other than a Desk's, starts on the HIRE account whose week resets soonest (the less used of two that reset together), skipping a full one; with none free it starts on the default login and the answer's `loginNote` says why. The rule is `hire_login.py`; the hive runs it from `WORKSPACE_LOGINS`. Sit-downs and Desk successors stay on the default login: the panel opens a session on another account only as a terminal. `DEFAULT_LOGIN_ROLES = ()` moves Desks over too.
+
 ## 0.58.0 — 2026-12-20
 **A session whose claude.ai connectors failed to load says so** (e1220-47). Aaron: "#3 sure", answering whether the panel should warn "connectors failed to load; reopen to retry".
 - **Why it was needed.** Each Claude process fetches the claude.ai connectors (Slack, Gmail, Google Drive, Docs, Sheets, Slides, Calendar, Claude Docs) once at start. When that fails (three timeouts in about 5 s) it never asks again, so the session has none until its process restarts: about 7% of starts (35 of 498 fetches in the VS Code logs). desk-169 lost them all at its move into VS Code on 12-20 and worked 35 minutes without Slack or Gmail before anyone noticed (HIRE pass-off `progress/vscode-mcp-connectors-2026-12-20.md`).

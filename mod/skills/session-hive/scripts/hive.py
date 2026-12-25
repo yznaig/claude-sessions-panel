@@ -228,6 +228,15 @@ LOGIN_CHOOSERS = {
     (os.path.expanduser('~/hire'), 'runner', 'kit-lead'): (
         'python3', '-I', os.path.expanduser('~/hire/docs/pass-off/runner/kit/crew_login.py')),
 }
+# Every other session started in one of these workspaces (e1224-35: HIRE's run on the HIRE Claude accounts): the
+# chooser its folder's rule is in. Not a sit-down, nor the successor of a role on DEFAULT_LOGIN_ROLES: the user talks
+# to those in a VS Code tab, which always runs on the window's own login (the panel offers one that lives in another
+# config folder as a terminal instead).
+WORKSPACE_LOGINS = {
+    os.path.expanduser('~/hire'): (
+        'python3', '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hire_login.py')),
+}
+DEFAULT_LOGIN_ROLES = ('desk',)   # the 2x desk's holding choice (12-24), the user's to change: () moves Desks over too
 LOGIN_CHOOSER_SECONDS = 5
 DEFAULT_CONFIG = os.path.join(HOME, '.claude')
 # Claude Code keeps its peer list (ListAgents) and each session's messaging key in <config folder>/sessions, so
@@ -3194,7 +3203,9 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
             kid['pending'] = True   # holds the name while the tab opens, outside the lock
         else:
             if lean:   # a crew session: its route's login chooser may place it in a crew folder (e1205-42)
-                config, login_note = choose_login(route, name)
+                config, login_note = choose_login(LOGIN_CHOOSERS.get(role_key(route, LOGIN_CHOOSERS)), name)
+            elif kind != 'sit-down' and not (successor and route and route['role'].lower() in DEFAULT_LOGIN_ROLES):
+                config, login_note = choose_login(workspace_chooser(cwd), name)   # e1224-35
             bg_id, said = launch_bg(cwd, name, header + brief, lean_flags(without), config)
             if not bg_id and config:   # the crew login would not start it: the default login does
                 login_note = f'it did not start in {config} ({short(said, 120)}), so it started in the default folder'
@@ -3622,12 +3633,18 @@ def login_folder(path):
     return folder, None
 
 
-def choose_login(route, name):
-    """(config folder, None) when `route`'s login chooser places the new session `name` in a crew folder, else
-    (None, why not), or (None, None) when the route has no chooser. Fails to the default: a chooser that fails,
-    takes longer than LOGIN_CHOOSER_SECONDS, prints nothing or prints a folder login_folder refuses."""
+def workspace_chooser(cwd):
+    """The WORKSPACE_LOGINS chooser of the workspace `cwd` is in, or None."""
+    at = os.path.realpath(cwd) + '/'
+    return next((cmd for ws, cmd in WORKSPACE_LOGINS.items() if at.startswith(os.path.realpath(ws) + '/')), None)
+
+
+def choose_login(cmd, name):
+    """(config folder, None) when the login chooser `cmd` places the new session `name` in another folder, else
+    (None, why not: the chooser's own line when it gave one), or (None, None) with no chooser. Fails to the default:
+    a chooser that fails, takes longer than LOGIN_CHOOSER_SECONDS, prints nothing or prints a folder login_folder
+    refuses."""
     import subprocess
-    cmd = LOGIN_CHOOSERS.get(role_key(route, LOGIN_CHOOSERS) if route else None)
     if not cmd or not os.path.isfile(cmd[-1]):   # a workspace without its chooser yet has none
         return None, None
     try:
@@ -3640,7 +3657,8 @@ def choose_login(route, name):
     if p.returncode != 0:
         return None, f'the login chooser exited {p.returncode}'
     if not p.stdout.strip():
-        return None, 'the login chooser named no folder'
+        said = p.stderr.strip()
+        return None, 'the login chooser named no folder' + (f': {short(said, 300)}' if said else '')
     return login_folder(p.stdout)
 
 
