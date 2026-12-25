@@ -150,6 +150,9 @@ h4 { margin: 10px 0 4px; font-weight: 600; color: var(--vscode-descriptionForegr
 .sbar button:hover { background: var(--vscode-toolbar-hoverBackground); }
 .sbar button.ask { border-color: var(--vscode-charts-purple, #b180d7); }
 .sbar button.x { border: none; }
+.sbar button.on { border-color: var(--vscode-focusBorder, #0078d4); }
+.hitline .by { margin-right: 8px; opacity: 0.8; }
+.hitline .by.mine { color: var(--vscode-foreground); opacity: 1; }
 .sbox { flex: 1; min-width: 80px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, #444)); border-radius: 3px; padding: 3px 6px; font: inherit; outline: none; }
 .sbox:focus { border-color: var(--vscode-focusBorder, #0078d4); }
 .hit { padding: 4px 6px; border-radius: 4px; cursor: pointer; }

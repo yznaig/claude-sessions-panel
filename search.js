@@ -3,7 +3,7 @@
 //
 //   const index = new SearchIndex({ roots, cacheFile, now })
 //   await index.update()                    reads what changed since the last update (a little at a time)
-//   index.search(query, { shows, limit })  -> ranked results with a snippet
+//   index.search(query, { shows, limit, origin, yours, byWords })  -> ranked results with a snippet
 //   index.progress                          -> { done, total } while the first build runs
 //   askPrompt(query, results) / readAnswer(text, results)   the Ask Claude request and its reply
 //
@@ -294,8 +294,10 @@ class SearchIndex {
     return [...byId.values()];
   }
 
-  // Ranked results for a query. `shows(cwd)` limits them to some folders (this window).
-  search(query, { shows = () => true, limit = 30 } = {}) {
+  // Ranked results for a query. `shows(cwd)` limits them to some folders (this window). `origin(id)` says who
+  // started a session (origins.js): yours, sit-downs and Desks come before what sessions and timers started, unless
+  // `byWords`; `yours` leaves the others out.
+  search(query, { shows = () => true, limit = 30, origin = () => null, yours = false, byWords = false } = {}) {
     const terms = termsOf(query);
     if (!terms.length) return [];
     const now = this.now();
@@ -340,13 +342,23 @@ class SearchIndex {
       score *= 1 + Math.exp(-days / 14);                              // recent first, when close
       scored.push({ s, score });
     });
-    scored.sort((a, b) => b.score - a.score || (b.s.end || b.s.mtime) - (a.s.end || a.s.mtime));
+    const q = String(query).trim().replace(/^"(.*)"$/, '$1').toLowerCase();
+    const qWords = new Set(q.replace(/"/g, ' ').split(/\s+/));
+    for (const x of scored) {
+      const title = x.s.titleText.trim().toLowerCase();
+      // Named by its title, or by a one-word title with a digit in it (desk-12): first, whoever started it.
+      x.named = !!title && (title === q || (/^\S*\d\S*$/.test(title) && qWords.has(title)));
+      x.by = origin(x.s.id);
+      x.mine = !!(x.by && x.by.mine);
+    }
+    scored.sort((a, b) => b.named - a.named || (byWords ? 0 : b.mine - a.mine) || b.score - a.score || (b.s.end || b.s.mtime) - (a.s.end || a.s.mtime));
     const out = [];
     // A fork and the session it came from share their start: a match in that shared part (the same
     // passage, word for word) shows once, as the better-ranked of the two.
     const shown = new Set();
-    for (const { s, score } of scored) {
+    for (const { s, score, by, mine } of scored) {
       if (out.length >= limit) break;
+      if (yours && !mine) continue;
       const snip = snippetOf(s, terms);
       const key = `${s.firstKey}\n${snip.where}\n${snip.snippet}`;
       if (shown.has(key)) continue;
@@ -354,7 +366,7 @@ class SearchIndex {
       out.push({
         id: s.id, title: s.titleText || s.prompts[0] && s.prompts[0].slice(0, 80) || s.id.slice(0, 8),
         cwd: s.cwd, repo: path.basename(s.cwd || '') || '?', end: s.end || s.mtime, turns: s.turns, file: s.file,
-        score: Math.round(score * 10) / 10, ...snip,
+        score: Math.round(score * 10) / 10, by: by ? by.label : '', yours: mine, ...snip,
       });
     }
     return out;

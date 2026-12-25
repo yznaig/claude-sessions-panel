@@ -242,6 +242,7 @@ WORKSPACE_LOGINS = {
 DEFAULT_LOGIN_ROLES = ('desk',)   # the 2x desk's holding choice (12-24), the user's to change: () moves Desks over too
 LOGIN_CHOOSER_SECONDS = 5
 DEFAULT_CONFIG = os.path.join(HOME, '.claude')
+MOVED_CONFIG = os.path.join(HOME, '.claude-moved')   # closed sessions history.py took out of the user's history: no login
 # Claude Code keeps its peer list (ListAgents) and each session's messaging key in <config folder>/sessions, so
 # sessions in two config folders can't see or message each other. A crew folder's `sessions` is this one, linked.
 SHARED_REGISTRY = os.path.join(DEFAULT_CONFIG, 'sessions')
@@ -949,7 +950,14 @@ def resume_bg(st, prompt):
     permission mode: (ok, its new job id or why it did not start)."""
     import subprocess
     t = st.get('linkScanPath') if isinstance(st.get('linkScanPath'), str) else ''
-    flags = [str(x) for x in st.get('respawnFlags') or []]
+    if t.startswith(MOVED_CONFIG + '/') or not os.path.isfile(t):   # moved out of the user's history: Claude Code resumes it only from its own folder
+        import history
+        try:
+            history.bring_back(st['sessionId'])
+        except (OSError, history.Fault) as e:
+            return False, f'its transcript could not be put back in ~/.claude/projects: {e}'
+        t = transcript_of(st['sessionId']) or t
+    flags =[str(x) for x in st.get('respawnFlags') or []]
     if '-n' not in flags and '--name' not in flags and st.get('name'):
         flags += ['-n', st['name']]
     mode = None
@@ -3703,11 +3711,11 @@ def lean_note(tools):
 
 
 def config_of(transcript):
-    """The config folder a transcript lives under (…/<folder>/projects/…), or None for the default ~/.claude or
-    when the path says nothing."""
+    """The config folder a transcript lives under (…/<folder>/projects/…), or None for the default ~/.claude (where
+    history.py's moved sessions ran too) or when the path says nothing."""
     t = transcript if isinstance(transcript, str) else ''
     config = t.split('/projects/')[0] if '/projects/' in t else ''
-    return os.path.abspath(config) if config and os.path.abspath(config) != DEFAULT_CONFIG else None
+    return os.path.abspath(config) if config and os.path.abspath(config) not in (DEFAULT_CONFIG, MOVED_CONFIG) else None
 
 
 def config_of_job(job, session_id=''):
@@ -5781,6 +5789,8 @@ def cmd_reread(a):
     if not path:
         kid = parent_of(find_self(registry(), a.self) or {}) or {}
         path = kid.get('transcript')
+    if path and not os.path.isfile(os.path.expanduser(path)):   # an old path, in a brief or a state file: the session moved since
+        path = transcript_of(os.path.splitext(os.path.basename(path))[0]) or path
     if not path or not os.path.isfile(os.path.expanduser(path)):
         print('hive.py reread: no transcript to read' + (f': {path} is not a file' if path else
               ": pass --transcript FILE (a successor's spawn record names its predecessor's)"), file=sys.stderr)

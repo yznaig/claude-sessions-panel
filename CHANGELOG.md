@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.59.0 — 2026-12-25
+**Your own sessions come first in a search, and what other sessions started leaves your history** (decision e1225-16). Of 2,090 archived sessions in one folder, 234 were ones the user had started; searches for five topics buried theirs under errands.
+- **One answer to "who started this"**: `origin.py` in session-hive. Yours, sit-down, Desk, successor, errand, sub-session, started by a timer, script run, or unknown; and how many turns you typed in it. It reads the hive's spawn records, the transcript's `derived-from` line and its opening words, follows a resumed copy to its original, and keeps the answers in `~/.claude/session-hive/origins.json` for the panel (`origins.js`). No reader repeats its rules.
+- **Search**, here and in `find_sessions.py`: what you started or typed in, sit-downs and Desks come first, then the rest; each result says who started it. **Anyone's / Only yours** in the search bar leaves the rest out. A session named by its exact title comes first whoever started it. Ask Claude still reads the best matches whoever started them: an errand's report often holds the answer.
+- **History**: `history.py` moves closed sessions that another session or a timer started, and that you never typed in, from `~/.claude/projects` to `~/.claude-moved/projects`. VS Code's list no longer shows them; every reader of `~/.claude*/projects` still finds them. Yours, sit-downs, Desks, unknown ones, anything live, asleep, on a panel list, waited on by a message, or that a session in use came from, stay. Nothing is deleted: each move is a line in `~/.claude-moved/manifest.ndjson`, and `history.py back <id>` or `back --all` undoes it. Clicking a moved session puts it back first, and says why when it can't; so does a wake.
+- **Two finder runs at once** no longer write the same cache file.
+- **Tested:** 17 new tests in `test_history.py`, 5 in the panel's.
+
 ## Unreleased: the promises of a session that ended
 **A session that ends without handing on leaves its promises to the Desk** (decision e1225-04). On 12-25, 13 promises sat with six such sessions and nobody was told.
 - **Who gets them.** The holder of the role the ended session worked for, else the workspace's Desk, which reads them once at its next prompt or message. A workspace with no Desk keeps them where they were; `promises --all` now says `nobody has it`.

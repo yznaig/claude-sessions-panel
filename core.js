@@ -82,6 +82,7 @@ const { Recaps } = require('./recap');
 const { windowScope } = require('./window');
 const { readAway, writeAway } = require('./away');
 const { SearchIndex, askPrompt, readAnswer } = require('./search');
+const { Origins } = require('./origins');
 const spawns = require('./spawns');
 const move = require('./move');
 const { headlessCwd } = require('./headless');
@@ -359,6 +360,7 @@ class Provider {
         // Refused before it counts as read: nothing opened, so its green stays for after the reload.
         if (reg && reg.codex && windowServer() === 'private') { await offerReload(); break; }
         list.act({ type: 'ack', id: m.id });
+        if (!(await this.bringBack(m.id))) break;
         const open = await this.handOver(m.id);
         if (!open) break;
         try { await openSession(open); }
@@ -378,8 +380,8 @@ class Provider {
       case 'ready': break;
       case 'showFolder': case 'move': case 'newFolder': case 'renameFolder': case 'deleteFolder': case 'folderAreas': case 'newFolderFromArea':
         await this.onFolderMessage(m); break;
-      case 'search': await this.find(m.q, m.all); return;
-      case 'ask': await this.ask(m.q, m.all); return;
+      case 'search': await this.find(m.q, m.all, !!m.yours); return;
+      case 'ask': await this.ask(m.q, m.all, !!m.yours); return;
       case 'openResult': await this.openResult(m.id, m.file); return;
     }
     this.push();
@@ -389,57 +391,81 @@ class Provider {
   post(m) { if (this.view) void this.view.webview.postMessage(m); }
   shows(all) { return all ? undefined : cwd => this.scope.shows(cwd); }
 
-  // Results with each session's state now: running, asleep, or ended.
-  results(q, all, limit) {
-    const own = path.join(path.dirname(sessionsDir()), 'projects') + path.sep;
-    return this.index.search(q, { shows: this.shows(all), limit })
-      .map(r => ({ ...r, status: this.list.statusOf(r.id) || 'ended', here: r.file.startsWith(own), color: this.list.colorOf(r.id) }));
+  // A session history.py moved out of Claude Code's own list (another session or a timer started it) goes back
+  // there first: Claude Code opens one only from its own folder. False, with the reason shown, when it can't.
+  async bringBack(id) {
+    const moved = this.origins && this.origins.movedFile(id);
+    if (!moved) return true;
+    const why = await this.origins.back(id);
+    if (!why) return true;
+    const pick = await vscode.window.showInformationMessage(
+      `Claude Sessions: that session was moved out of your history, and it could not be put back to open it (${why}).`, 'Open transcript');
+    if (pick === 'Open transcript') await this.showTranscript(moved);
+    return false;
+  }
+
+  async showTranscript(file) {
+    await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(vscode.Uri.file(file)), { preview: true });
+  }
+
+  // Whether Claude Code here can open a result: its transcript is in this login's folder, or was moved out of it.
+  opensHere(file) {
+    return file.startsWith(path.join(path.dirname(sessionsDir()), 'projects') + path.sep) || !!(this.origins && this.origins.moved(file));
+  }
+
+  // Results with each session's state now: running, asleep, or ended. `yours`: only what you started or typed in,
+  // sit-downs and Desks.
+  results(q, all, yours, more) {
+    return this.index.search(q, { shows: this.shows(all), yours, ...more, origin: id => (this.origins ? this.origins.get(id) : null) })
+      .map(r => ({ ...r, status: this.list.statusOf(r.id) || 'ended', here: this.opensHere(r.file), color: this.list.colorOf(r.id) }));
   }
 
   // A result opens as a session when Claude Code here keeps it; one from another Claude login or the
   // Windows side can only be read, so its transcript is offered instead.
   async openResult(id, file) {
-    const own = path.join(path.dirname(sessionsDir()), 'projects') + path.sep;
-    if (!file || file.startsWith(own)) { await this.onMessage({ type: 'focus', id }); return; }
+    if (!file || this.opensHere(file)) { await this.onMessage({ type: 'focus', id }); return; }
     const pick = await vscode.window.showInformationMessage(
       `That session was saved by another Claude login or the Windows side (${path.dirname(path.dirname(file))}), so Claude Code here can't open it.`,
       'Open transcript');
-    if (pick === 'Open transcript') await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(vscode.Uri.file(file)), { preview: true });
+    if (pick === 'Open transcript') await this.showTranscript(file);
   }
 
-  async find(q, all) {
-    this.lastQuery = { q, all };
+  async find(q, all, yours) {
+    const query = this.lastQuery = { q, all, yours };
+    const show = progress => this.post({ type: 'results', ...query, results: this.results(q, all, yours), progress });
+    const asked = this.origins ? this.origins.refresh() : null; // null: who started each is known as of just now
     const building = this.index.update();
     const p = this.index.progress;
     // The first build takes a while: show what is indexed so far, and again when it is done.
-    if (p.total > 20 && p.done < p.total) {
-      this.post({ type: 'results', q, all, results: this.results(q, all), progress: { ...p } });
-      await building;
-      if (this.lastQuery && this.lastQuery.q === q && this.lastQuery.all === all) this.post({ type: 'results', q, all, results: this.results(q, all), progress: null });
-      return;
-    }
+    const early = p.total > 20 && p.done < p.total;
+    if (early) show({ ...p });
     await building;
-    this.post({ type: 'results', q, all, results: this.results(q, all), progress: null });
+    if (!early || this.lastQuery === query) show(null);
+    if (!asked) return;
+    await asked; // a session started since may have moved in the order
+    if (this.lastQuery === query) show(null);
   }
 
   // Ask Claude: one headless call over the best matches (or the most recent sessions when few match).
-  async ask(q, all) {
+  // The best matches by their words, whoever started them: an errand's report often holds the answer. "Only yours"
+  // holds here too.
+  async ask(q, all, yours) {
     if (this.asking) return; // one at a time
     this.asking = true;
-    try { await this.askNow(q, all); } finally { this.asking = false; }
+    try { await this.askNow(q, all, yours); } finally { this.asking = false; }
   }
-  async askNow(q, all) {
-    this.post({ type: 'answer', q, all, state: 'working', text: '', sources: [] });
+  async askNow(q, all, yours) {
+    this.post({ type: 'answer', q, all, yours, state: 'working', text: '', sources: [] });
     await this.index.update();
-    let results = this.results(q, all, 15);
-    if (results.length < 5) {
+    let results = this.results(q, all, yours, { limit: 15, byWords: true });
+    if (results.length < 5 && !yours) {
       const have = new Set(results.map(r => r.id));
       results = results.concat(this.index.recent(10, this.shows(all)).filter(r => !have.has(r.id))).slice(0, 15);
     }
     const answer = results.length
       ? await runAsk(askPrompt(q, results, this.index)).then(out => (out.error ? { state: 'error', text: out.error, sources: [] } : readAnswer(out.text, results)))
       : { state: 'none', text: '', sources: [] };
-    this.post({ type: 'answer', q, all, ...answer });
+    this.post({ type: 'answer', q, all, yours, ...answer });
   }
 
   // A session started with `claude --bg` (a hive sub-session) is held by its background process, so
@@ -1105,6 +1131,7 @@ function start(host) {
   });
   provider.recaps = recaps;
   provider.index = new SearchIndex({ roots: searchRoots, cacheFile: path.join(snapshotDir(), 'search-index.json'), now: () => Date.now() });
+  provider.origins = new Origins({ home: os.homedir() });
   void provider.index.update(); // build in the background, so the first search is quick
   const history = new History(look, list, scope, codex);
   // A Codex tab coming to the front, however it got there, is a Codex session seen; one closed has left the

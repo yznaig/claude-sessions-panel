@@ -7,7 +7,9 @@
   digest ID [--turns N]                  one session's title, state, files touched and conversation
 
 Topic T: words, and "quoted phrases"; a session ranks by how often they appear in its title,
-its messages and the paths it touched. --files ranks sessions that touched those files.
+its messages and the paths it touched. First come the sessions the user started or typed in, sit-downs
+and Desks, then the rest (errands, builders, timers); each row says who started it (session-hive's
+origin.py decides). A session named by its exact title comes before all of them. --files ranks sessions that touched those files.
 Sessions come from every ~/.claude*/projects folder (one per config dir), plus the Windows
 side under WSL. Headless (claude -p) and subagent transcripts are left out unless
 --include-headless. Times are taken from inside each transcript, never from file times.
@@ -18,6 +20,7 @@ from datetime import datetime, timezone
 HOME = os.path.expanduser('~')
 CACHE = os.path.join(HOME, '.cache', 'claude-sessions-panel', 'session-index.json')
 SNAPSHOTS = os.path.join(HOME, '.claude', 'sessions-panel')
+HIVE = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', 'session-hive', 'scripts')
 HEADLESS = {'sdk-cli', 'sdk-ts', 'sdk-py', 'sdk'}
 NOISE = ('<ide_opened_file>', '<ide_selection>', '<command-name>', '<command-message>', '<local-command',
          '<system-reminder>', '<task-notification>', '<bash-stdout>', '<bash-stderr>', '<bash-input>',
@@ -158,7 +161,7 @@ def index():
         changed = True
     if changed or len(out) != len(cache):
         os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-        tmp = CACHE + '.tmp'
+        tmp = f'{CACHE}.{os.getpid()}.tmp'   # two finders at once each write their own
         with open(tmp, 'w') as f:
             json.dump(out, f)
         os.replace(tmp, CACHE)
@@ -231,6 +234,24 @@ def score(s, terms, files):
     return n
 
 
+def origins():
+    """({session id: who started it}, origin.py) from session-hive, or ({}, None) with a line on stderr."""
+    try:
+        if HIVE not in sys.path:
+            sys.path.insert(0, HIVE)
+        import origin
+        return origin.look(), origin
+    except Exception as e:      # the search still answers, by words alone
+        print(f'Who started each session could not be read ({type(e).__name__}: {e}): ranked by words alone.', file=sys.stderr)
+        return {}, None
+
+
+def named(s, topic):
+    """Whether the topic names this session: it is its title, or holds it as one word with a digit in it (desk-12)."""
+    title, topic = s['title'].strip().lower(), (topic or '').strip().strip('"').lower()
+    return bool(title) and (title == topic or (bool(re.fullmatch(r'\S*\d\S*', title)) and title in topic.replace('"', ' ').split()))
+
+
 def row(s, live, sc=None):
     state = live.get(s['id'])
     return {
@@ -250,6 +271,8 @@ def show(rows, as_json, heading):
         bits = [r['id'][:8], f"{when(r['start'])} → {when(r['end'])}", f"{r['turns']} turns", r['state']]
         if r.get('score') is not None:
             bits.append(f"score {r['score']}")
+        if r.get('by'):
+            bits.append(r['by'])
         if r.get('forkOf'):
             bits.append(f"fork of {r['forkOf'][:8]}")
         if r.get('panelState'):
@@ -320,7 +343,7 @@ def cmd_panel(a, live):
 def cmd_search(a, live, days):
     terms, files = terms_of(a.topic), a.files or []
     cutoff = time.time() - days * 86400 if days else 0
-    rows = []
+    rows, (who, origin) = [], origins()
     for s in index():
         if not a.include_headless and s['entry'] in HEADLESS:
             continue
@@ -329,9 +352,13 @@ def cmd_search(a, live, days):
         sc = score(s, terms, files)
         if (terms or files) and sc == 0:
             continue
-        rows.append(row(s, live, sc if (terms or files) else None))
+        r = row(s, live, sc if (terms or files) else None)
+        if origin:
+            r.update(by=origin.starter(who.get(s['id'])), yours=origin.mine(who.get(s['id'])))
+        r['named'] = named(s, a.topic)
+        rows.append(r)
     if terms or files:
-        rows.sort(key=lambda r: (r['score'], r['end'] or ''), reverse=True)
+        rows.sort(key=lambda r: (r['named'], r.get('yours', False), r['score'], r['end'] or ''), reverse=True)
     else:
         rows.sort(key=lambda r: r['end'] or '', reverse=True)
     total = len(rows)

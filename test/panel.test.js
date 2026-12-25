@@ -1428,6 +1428,92 @@ withHarness('search: this window only, or every session; results say which are r
   eq(h.executed.at(-1)[1], h.id('there'));
 });
 
+// ---- who started it (origins.js; the mod's origin.py decides) ----
+
+// What origin.py keeps: { name: [who, mine, label] }, and a stand-in script that says how it was run.
+function origins(h, map, body = 'import sys\nopen(sys.argv[0] + ".ran", "a").write(" ".join(sys.argv[1:]) + "\\n")\n') {
+  const fs = require('fs'), path = require('path');
+  const dir = path.join(h.home, '.claude/session-hive');
+  fs.mkdirSync(dir, { recursive: true });
+  const script = path.join(dir, 'origin.py');
+  fs.writeFileSync(script, body);
+  const sessions = Object.fromEntries(Object.entries(map).map(([n, [who, mine, label]]) => [h.id(n), { who, mine, label }]));
+  fs.writeFileSync(path.join(dir, 'origins.json'), JSON.stringify({ format: 1, script, sessions }));
+  return { dir, script };
+}
+
+withHarness('search: yours, sit-downs and Desks come before what a session started, each says who started it; the filter leaves the rest out', async h => {
+  past(h, 'errand', { title: 'beacon-fix', you: ['beacon beacon beacon beacon'] });
+  past(h, 'desk', { title: 'desk-9', you: ['the beacon'] });
+  past(h, 'his', { title: 'Lamps', you: ['a word on the beacon'], at: h.now - 9 * DAY });
+  past(h, 'new', { title: 'Unseen yet', you: ['beacon beacon'] });
+  h.start();
+  same((await h.search('beacon'))[0], 'beacon-fix', 'nothing known: by words alone');
+  same(h.results.results.map(r => r.by), ['', '', '', '']);
+  origins(h, { errand: ['errand', false, 'errand of desk-9'], desk: ['desk', true, 'Desk'], his: ['user', true, 'yours'] });
+  const got = await h.search('beacon');
+  same(got.slice(0, 2).sort(), ['Lamps', 'desk-9']); same(got.slice(2).sort(), ['Unseen yet', 'beacon-fix']);
+  eq(h.results.results.find(r => r.title === 'beacon-fix').by, 'errand of desk-9');
+  await h.send({ type: 'search', q: 'beacon', all: true, yours: true });
+  same(h.results.results.map(r => r.title).sort(), ['Lamps', 'desk-9']); eq(h.results.yours, true);
+});
+
+withHarness('search: a session named by its exact title comes first whoever started it', async h => {
+  past(h, 'errand', { title: 'runner-builder-12', you: ['go'] });
+  past(h, 'plain', { title: 'beacon check', you: ['go'] });
+  past(h, 'his', { title: 'Mine', you: ['what did runner-builder-12 do about the beacon check'] });
+  h.start();
+  origins(h, { errand: ['errand', false, 'errand'], plain: ['errand', false, 'errand'], his: ['user', true, 'yours'] });
+  same((await h.search('runner-builder-12'))[0], 'runner-builder-12');
+  same((await h.search('what did runner-builder-12 say'))[0], 'runner-builder-12');
+  same((await h.search('beacon check'))[0], 'beacon check');
+  same((await h.search('the beacon check please'))[0], 'Mine', 'a title of plain words inside a longer search is not a name');
+});
+
+withHarness('ask: Claude reads the best matches whoever started them', async h => {
+  past(h, 'errand', { title: 'E', you: ['beacon beacon beacon'] });
+  past(h, 'his', { title: 'H', you: ['a beacon'] });
+  h.start();
+  origins(h, { errand: ['errand', false, 'errand'], his: ['user', true, 'yours'] });
+  h.askReply = { answer: 'x', sources: [{ session: 1, quote: 'beacon beacon' }] };
+  same((await h.ask('beacon')).sources.map(s => s.title), ['E']);
+});
+
+withHarness('a session moved out of the history opens: put back first, by the script beside origin.py', async h => {
+  const fs = require('fs'), path = require('path');
+  past(h, 'gone', { title: 'Moved one', you: ['the walrus'] });
+  const { dir } = origins(h, { gone: ['errand', false, 'errand'] });
+  const own = path.join(projDir(h), h.id('gone') + '.jsonl');
+  const moved = own.replace('/.claude/', '/.claude-moved/');
+  fs.mkdirSync(path.dirname(moved), { recursive: true }); fs.renameSync(own, moved);
+  h.config.searchFolders = [];                             // every ~/.claude*/projects, as installed
+  fs.writeFileSync(path.join(dir, 'history.py'), `import os, sys\nassert sys.argv[1:] == ['back', '${h.id('gone')}']\nos.rename('${moved}', '${own}')\n`);
+  h.start();
+  await h.search('walrus');
+  const r = h.results.results[0];
+  eq(r.file, moved); eq(r.here, true);
+  await h.send({ type: 'openResult', id: r.id, file: r.file });
+  assert.ok(fs.existsSync(own)); eq(h.executed.at(-1)[1], h.id('gone')); eq(h.told.length, 0);
+});
+
+withHarness('a moved session that can\'t be put back is not opened: it says why and offers the transcript', async h => {
+  const fs = require('fs'), path = require('path');
+  past(h, 'gone', { title: 'Moved one', you: ['the walrus'] });
+  const { dir } = origins(h, { gone: ['errand', false, 'errand'] });
+  const own = path.join(projDir(h), h.id('gone') + '.jsonl');
+  const moved = own.replace('/.claude/', '/.claude-moved/');
+  fs.mkdirSync(path.dirname(moved), { recursive: true }); fs.renameSync(own, moved);
+  fs.writeFileSync(path.join(dir, 'history.py'), 'import sys\nprint("0 put back")\nprint("FAILED a file is there already")\nsys.exit(1)\n');
+  h.start();
+  await h.search('walrus');
+  const before = h.executed.length;
+  h.pick = 'Open transcript';
+  await h.send({ type: 'openResult', id: h.id('gone'), file: moved });
+  eq(h.executed.length, before, 'no blank session opened');
+  assert.ok(h.told[0].includes('a file is there already'), h.told[0]);
+  eq(h.opened[0].uri.fsPath, moved);
+});
+
 // ---- ask Claude --------------------------------------------------------------
 
 withHarness('ask: Claude gets the question and the best matches, and its answer links the sessions', async h => {

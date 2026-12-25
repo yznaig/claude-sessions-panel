@@ -539,7 +539,8 @@
   // ---- search: a box over every session, and Ask Claude ----
   // The box and its results live in #search, drawn only when they change, so typing is never
   // interrupted by the list's own updates.
-  const search = { open: false, q: '', all: true, results: null, answer: null, timer: null };
+  const search = { open: false, q: '', all: true, yours: false, results: null, answer: null, timer: null };
+  const current = m => m && m.q === search.q && m.all === search.all && !!m.yours === search.yours;
   let box = null;
   function openSearch() {
     search.open = true;
@@ -548,7 +549,7 @@
     box.focus(); box.select();
   }
   function closeSearch() { search.open = false; drawSearch(); render(); }
-  function runSearch() { if (search.q.trim()) post({ type: 'search', q: search.q, all: search.all }); else { search.results = null; drawResults(); } }
+  function runSearch() { if (search.q.trim()) post({ type: 'search', q: search.q, all: search.all, yours: search.yours }); else { search.results = null; drawResults(); } }
   function marked(text, marks) {
     const span = el('span', 'snip');
     let at = 0;
@@ -574,6 +575,7 @@
     d.appendChild(top);
     if (r.snippet) {
       const line = el('div', 'hitline');
+      if (r.by) line.appendChild(el('span', r.yours ? 'by mine' : 'by', r.by));
       line.appendChild(el('span', 'who', r.where === 'you' ? 'you:' : r.where === 'Claude' ? 'Claude:' : r.where + ':'));
       line.appendChild(marked(r.snippet, r.marks));
       d.appendChild(line);
@@ -583,7 +585,7 @@
   }
   function drawAnswer(wrap) {
     const a = search.answer;
-    if (!a || a.q !== search.q || a.all !== search.all) return;
+    if (!current(a)) return;
     const card = el('div', 'answer ' + a.state);
     if (a.state === 'working') card.appendChild(el('div', '', 'Asking Claude… (10–30 seconds)'));
     else if (a.state === 'none') card.appendChild(el('div', '', 'Claude didn\'t find an answer in the best matches. Try other words, or look through the results below.'));
@@ -608,12 +610,12 @@
     wrap.replaceChildren();
     drawAnswer(wrap);
     const m = search.results;
-    if (!m || m.q !== search.q || m.all !== search.all) {
+    if (!current(m)) {
       if (!search.q.trim()) wrap.appendChild(el('div', 'empty', 'Words or "a phrase": titles, what you said, Claude\'s replies, files touched. Or ask a question and press Ask Claude.'));
       return;
     }
     if (m.progress) wrap.appendChild(el('div', 'empty', `Indexing your sessions… ${m.progress.done} of ${m.progress.total}`));
-    if (!m.results.length && !m.progress) wrap.appendChild(el('div', 'empty', 'No session mentions that. Try fewer words, or Ask Claude.'));
+    if (!m.results.length && !m.progress) wrap.appendChild(el('div', 'empty', search.yours ? 'None of your sessions mentions that. Try "Anyone\'s", or fewer words.' : 'No session mentions that. Try fewer words, or Ask Claude.'));
     for (const r of m.results) wrap.appendChild(resultRow(r));
   }
   function drawSearch() {
@@ -638,9 +640,14 @@
     scope.title = 'Search every session on this machine, or only this window\'s';
     scope.addEventListener('click', () => { search.all = !search.all; scope.textContent = search.all ? 'All sessions' : 'This window'; runSearch(); });
     row.appendChild(scope);
+    const whose = () => (search.yours ? 'Only yours' : 'Anyone\'s');
+    const yours = el('button', search.yours ? 'on' : '', whose());
+    yours.title = 'Only sessions you started or typed in, sit-downs and Desks; or every session, yours first';
+    yours.addEventListener('click', () => { search.yours = !search.yours; yours.textContent = whose(); yours.className = search.yours ? 'on' : ''; runSearch(); });
+    row.appendChild(yours);
     const ask = el('button', 'ask', 'Ask Claude ✦');
     ask.title = 'Claude reads the best matches and answers your question, with the sessions it came from (10–30 s, uses your Claude plan)';
-    ask.addEventListener('click', () => { if (search.q.trim()) post({ type: 'ask', q: search.q, all: search.all }); });
+    ask.addEventListener('click', () => { if (search.q.trim()) post({ type: 'ask', q: search.q, all: search.all, yours: search.yours }); });
     row.appendChild(ask);
     const x = el('button', 'x', '✕');
     x.title = 'Close search (Esc)';
