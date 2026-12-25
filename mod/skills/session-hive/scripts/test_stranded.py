@@ -191,7 +191,45 @@ class Stranded(unittest.TestCase):
         self.owe('kid-1', self.gone('kid-1', 'aaaa1111', at=time.time() - 60))
         self.stays(self.owe('kid-2', self.gone('kid-2', 'bbbb2222', state='working'), 2))
 
+    def test_one_reopened_as_a_copy_and_asleep_since_keeps_its_own(self):
+        old = self.gone('kid-1', 'aaaa1111')
+        self.job('kid-1', 'cccc3333', state='blocked', cwd=self.repo, head=[{'type': 'derived-from', 'sessions': [{'id': old, 'via': 'fork'}]}])
+        self.stays(self.owe('kid-1', old))
+
+    def test_an_asleep_row_that_says_ready_or_paused_instead_stays_put(self):
+        a, b = self.gone('sit-1', 'aaaa1111'), self.gone('sit-2', 'bbbb2222')
+        self.snapshot([{'id': a, 'state': 'ready'}, {'id': b, 'state': 'paused'}])
+        self.owe('sit-1', a)
+        self.stays(self.owe('sit-2', b, 2))
+
+    def test_what_it_promised_after_its_debrief_under_an_earlier_id_stays_put(self):
+        old = self.gone('kid-1', 'aaaa1111')
+        new = self.job('kid-1', 'cccc3333', state='blocked', cwd=self.repo, head=[{'type': 'derived-from', 'sessions': [{'id': old, 'via': 'fork'}]}])
+        self.add_log({'at': time.time() - 20000, 'dir': 'done', 'from': 'kid-1', 'fromId': old})
+        self.stays(self.owe('kid-1', new))
+
+    def test_the_newest_copy_of_a_panels_row_is_the_one_that_counts(self):
+        sid = self.gone('sit-1', 'aaaa1111')
+        self.snapshot([])
+        for n, row in enumerate([{'id': sid, 'state': 'asleep', 'parked': True}, {'id': sid, 'state': 'not running'}]):
+            with open(os.path.join(self.home, '.claude', 'sessions-panel', f'w{9 - n}.json'), 'w') as f:
+                json.dump({'rows': [row], 'updatedAt': 1000 + n}, f)
+        pid = self.owe('sit-1', sid)
+        self.sweep()
+        self.assertEqual(self.held_by('peer-0002'), [pid])
+
     # --- whose it is ---
+
+    def test_a_woken_crew_sessions_route_is_found_by_the_id_it_had(self):
+        lead = 'cccc3333-1111-2222-3333-444455556666'
+        self.up(lead, 'lead-9', self.repo)
+        self.role('lead-9', lead, 'kit-lead', 'runner')
+        old, new = self.gone('builder-1', 'aaaa1111'), self.gone('builder-1', 'bbbb2222')
+        self.kids({'name': 'builder-1', 'bgId': new[:8], 'wokeFrom': [old[:8]], 'parent': 'lead-8', 'parentId': 'gone',
+                   'route': {'workspace': self.repo, 'area': 'runner', 'role': 'kit-lead'}})
+        pid = self.owe('builder-1', old)
+        self.sweep()
+        self.assertEqual(self.held_by(lead), [pid])
 
     def test_a_promise_made_under_a_role_stays_with_its_live_holder(self):
         lead = 'cccc3333-1111-2222-3333-444455556666'
@@ -224,7 +262,9 @@ class Stranded(unittest.TestCase):
         """An area's own desk is not the workspace's."""
         elsewhere = os.path.join(self.home, 'hq')
         self.role('work-bb', 'peer-0002', area='factory', workspace=elsewhere)
-        pid = self.owe('sit-1', self.gone('sit-1', 'aaaa1111'), workspace=elsewhere)
+        sid = self.gone('sit-1', 'aaaa1111')
+        self.kids({'name': 'sit-1', 'bgId': sid[:8], 'parent': 'x', 'route': {'workspace': elsewhere, 'area': 'factory', 'role': 'desk'}})
+        pid = self.owe('sit-1', sid, workspace=elsewhere)
         self.stays(pid)
         self.assertRegex(self.run_hive('promises', '--all'), rf'(?m)^- {pid} .*nobody has it')
 
@@ -242,7 +282,9 @@ class Stranded(unittest.TestCase):
         pid = self.owe('errand-1', self.gone('errand-1', 'aaaa1111'))
         self.sweep()
         self.role('work-aa', 'me-0001', ago=0)
-        self.assertIn(f'- {pid} ', self.since('--take'))
+        said = self.since('--take', '--cwd', self.repo)
+        self.assertIn(f'- {pid} ', said)
+        self.assertEqual(said.count(pid), 1, said)
         self.assertNotIn(f'- {pid} ', self.since('--take', who='peer-0002'))
 
     def test_one_closed_before_the_desk_looks_is_not_told(self):
@@ -250,6 +292,33 @@ class Stranded(unittest.TestCase):
         self.sweep()
         self.write({'dir': 'kept', 'id': pid, 'proof': 'checked 1 by CAT-5'})
         self.assertNotIn(f'- {pid} ', self.since('--take', who='peer-0002'))
+
+    def test_a_message_tells_it_and_a_sweep_at_work_holds_no_prompt_up(self):
+        import fcntl
+        pid = self.owe('errand-1', self.gone('errand-1', 'aaaa1111'))
+        self.sweep()
+        with open(self.ledger + '.lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertNotIn(f'- {pid} ', self.since('--take', who='peer-0002'))
+        self.assertIn(f'- {pid} ', self.run_hive('receive', '--from', 'x', self_id='peer-0002', stdin='A question?'))
+        self.assertNotIn(f'- {pid} ', self.since('--take', who='peer-0002'))
+
+    def test_a_placing_cut_short_after_its_log_line_is_done_again_and_told_once(self):
+        pid = self.owe('errand-1', self.gone('errand-1', 'aaaa1111'))
+        role = {'workspace': self.repo, 'area': 'hire', 'role': 'desk'}
+        self.add_log({'at': time.time(), 'dir': 'passed', 'ended': True, 'from': 'errand-1', 'to': 'work-bb', 'toId': 'peer-0002',
+                      'role': role, 'ids': [pid], 'workspace': self.repo})
+        self.assertNotIn(f'- {pid} ', self.since('--take', who='peer-0002'))
+        self.sweep()
+        self.assertIn(f'- {pid} ', self.since('--take', who='peer-0002'))
+
+    def test_a_stamp_that_cannot_be_written_stops_nothing_else(self):
+        stamp = os.path.join(self.home, '.claude', 'session-hive', 'closing', 'promise-sweep')
+        os.makedirs(stamp)      # so it can't be written
+        os.utime(stamp, (1, 1))
+        p = self.run_hive('crew-sweep', full=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('were not placed (IsADirectoryError', p.stderr)
 
 
 del H, A, C

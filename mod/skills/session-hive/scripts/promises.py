@@ -76,7 +76,7 @@ class Promise:
     text: str
     at: float
     by: str              # the session that recorded it
-    holders: list = field(default_factory=list)      # [{'name', 'id', 'token', 'roles': [role records]}]: each answers for it
+    holders: list = field(default_factory=list)      # [{'name', 'id', 'token', 'roles': [role records], 'at': since when}]: each answers for it
     where: str = ''      # the folder it was recorded in
     closed: dict = None      # the `kept` or `dropped` record that ended it
 
@@ -291,15 +291,16 @@ def _valid(r):
 
 
 def _holder(r, name, sid):
-    return {'name': r.get(name), 'id': r.get(sid), 'token': r.get('token'), 'roles': r.get('roles') or []}
+    return {'name': r.get(name), 'id': r.get(sid), 'token': r.get('token'), 'roles': r.get('roles') or [], 'at': r['at']}
 
 
 @contextlib.contextmanager
-def opened(path):
-    """The ledger, for reading it and for adding to it what follows from what was read: nobody else adds meanwhile."""
+def opened(path, wait=True):
+    """The ledger, for reading it and for adding to it what follows from what was read: nobody else adds meanwhile. Without
+    `wait`, BlockingIOError when somebody has it."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path + '.lock', 'w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         yield Ledger(path)
 
 
