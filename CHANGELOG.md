@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased: the promises of a session that ended
+**A session that ends without handing on leaves its promises to the Desk** (decision e1225-04). On 12-25, 13 promises sat with six such sessions and nobody was told.
+- **Who gets them.** The holder of the role the ended session worked for, else the workspace's Desk, which reads them once at its next prompt or message. A workspace with no Desk keeps them where they were; `promises --all` now says `nobody has it`.
+- **What runs it.** Any session's turn end: the detached `crew-sweep` it already starts also looks for them, at most every ten minutes for the whole machine. It is there because the ended session can't act, and a Desk that is asleep has no turn of its own to look at.
+- **What counts as ended** is read from what the hive goes by elsewhere (`Standing`): the registry, the job, the mark, the `closed` record and the panel's rows. Asleep, parked, live and just stopped sessions keep theirs, and so does a row that stopped within three days (`ASLEEP_DAYS`, my default there), since a restart leaves those.
+- **Tested:** 31 new tests in `test_stranded.py`; an outside read found 13 faults, all fixed.
+
 ## Unreleased: the turn-end hand-off on an organization's account
 **A Desk or kit lead on the Team seat is sent back to hand off too** (finishes decision e1224-29, lost-time cause 5). Claude Code's `sec-default` module keeps `classic.Stop` from installed mods there, so the check never ran. A Stop hook in `~/.claude/settings.json`, `turn_end_hook.py`, now asks `hive.py turn-end` in the mod's place. The mod stamps each turn (`session-hive/turn/<session>.json`) and marks the stamp when it hears the Stop, before the settings hooks run; the hook asks only when it didn't. No stamp, a headless run, a Stop already sent back, or a failed or slow check: the turn ends.
 
