@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased: shorter start-up text
+**Every session loads less of the hive's own text at its start** (decision e1225-26).
+- **House rules:** 7.6 KB down to 4.6 KB. What a successor's state file must hold and who owes a debrief after a hand-off moved whole to the `session-hive` skill.
+- **The list of live sessions:** each row is one line, with the last request only for a session the user started. Recent files and the longer request are in `peers --all`, and idle sleeping sessions are one line of names.
+- **`standing.md`:** one short line per standing decision with its id. `decide --standing --line "<short>"` gives it, `standing-line <id>` sets it later, and `--covered-by <id>` leaves out one that a wider decision says too. The record keeps the full text and the user's words (`log --id`).
+
 ## Unreleased: the promises of a session that ended
 **A session that ends without handing on leaves its promises to the Desk** (decision e1225-04). On 12-25, 13 promises sat with six such sessions and nobody was told.
 - **Who gets them.** The holder of the role the ended session worked for, else the workspace's Desk, which reads them once at its next prompt or message. A workspace with no Desk keeps them where they were; `promises --all` now says `nobody has it`.

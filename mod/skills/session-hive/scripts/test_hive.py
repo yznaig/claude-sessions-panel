@@ -185,7 +185,8 @@ class Hive(unittest.TestCase):
         self.assertIn('You are **work-aa**', out)
         self.assertIn('**work-bb** — Release notes build · idle · 121k tokens', out)
         self.assertIn('last asked: "build the release notes"', out)
-        self.assertIn('docs/asks.md', out)
+        self.assertNotIn('docs/asks.md', out, 'files are for `peers --all`')
+        self.assertIn('docs/asks.md', self.run_hive('peers', '--all'))
         self.assertNotIn('other-cc', out)
 
     def test_peers_marks_a_parked_session(self):
@@ -236,7 +237,7 @@ class Hive(unittest.TestCase):
         self.assertIn('Asleep, waiting on the user', out)
         self.assertIn('**ship-day-x** — sit-down sub-session of work-aa · asks: "#1 ship today?"', out)
         self.assertIn('Asleep, idle', out)
-        self.assertIn('**finished** — sit-down sub-session of work-aa', out.split('Asleep, idle')[1])
+        self.assertIn('finished', out.split('Asleep, idle')[1])
         for name in ('moved-on', 'far-away'):
             self.assertNotIn(f'**{name}**', out)
 
@@ -270,7 +271,7 @@ class Hive(unittest.TestCase):
         self.assertEqual(self.log()[-1]['to'], 'uds:/run/user/1/cc-socks/1.sock', 'an unknown socket stays as given')
 
     def test_the_rules_say_to_send_by_name(self):
-        self.assertIn('never the `uds:` address', self.run_hive('peers'))
+        self.assertIn('never by a `uds:` address', self.run_hive('peers'))
 
     # --- usage ---
 
@@ -507,7 +508,7 @@ class Hive(unittest.TestCase):
         self.assertNotIn('hisWords', self.spawn_log()[-1])
 
     def test_the_house_rules_ask_for_his_words_in_a_brief(self):
-        self.assertIn("his words verbatim in a `His words:` block, never your summary of them", self.run_hive('peers'))
+        self.assertIn("the user's request or limits verbatim in a `His words:` block", self.run_hive('peers'))
 
     # --- sub-sessions in a VS Code tab ---
 
@@ -1382,9 +1383,17 @@ class Hive(unittest.TestCase):
         lines = [l for l in body.splitlines() if l.startswith('- ')]
         self.assertEqual(len(lines), 2)
         self.assertIn('no deploys on Fridays', lines[0])
-        self.assertIn('Never on Fridays', lines[0])
+        self.assertNotIn('Never on Fridays', body, 'the words stay in the log')
+        self.assertIn('log --id', body)
         self.assertIn('tests run before a PR', lines[1])
         self.assertNotIn('not a standing one', body)
+        ids = [x['id'] for x in self.log() if x.get('standing')]
+        self.run_hive('standing-line', ids[0], '--workspace', ws, '--line', 'test first')
+        with open(os.path.join(ws, 'docs', 'pass-off', 'sessions', 'standing.md')) as f:
+            self.assertIn(f'- test first [{ids[0]}]', f.read())
+        self.run_hive('standing-line', ids[1], '--workspace', ws, '--covered-by', ids[0])
+        with open(os.path.join(ws, 'docs', 'pass-off', 'sessions', 'standing.md')) as f:
+            self.assertNotIn(ids[1], f.read(), 'a wider standing decision says it')
 
     def test_a_record_made_before_words_were_kept_still_reads(self):
         self.add_log({'at': time.time(), 'dir': 'decided', 'id': 'e-old', 'from': 'work-bb', 'fromId': 'peer-0002',
@@ -1436,8 +1445,8 @@ class Hive(unittest.TestCase):
 
     def test_the_house_rules_tell_a_session_to_quote_the_user(self):
         out = self.run_hive('peers')
-        for part in ('--words "<their words that name it>"', '--box "<the option they picked>"', '`--restates <id>`',
-                     "A reply that doesn't name the item is not a decision"):
+        for part in ('--words "<their words that name it>"', '--box "<option>"', '`--restates <id>`',
+                     "A reply that doesn't name the item is no decision"):
             self.assertIn(part, out)
 
     def test_decide_keeps_the_text_to_one_line(self):
@@ -1570,9 +1579,9 @@ class Hive(unittest.TestCase):
 
     def test_the_house_rules_say_what_messages_are_for(self):
         out = self.run_hive('peers')
-        self.assertIn('Messages are for', out)
+        self.assertIn('**Message** another session only with', out)
         self.assertIn('`decide --workspace', out)
-        self.assertIn('no matching `decided` event', out)
+        self.assertIn('no `decided` event', out)
 
 
     def test_an_event_appended_late_with_an_older_stamp_is_not_lost(self):
@@ -1745,7 +1754,7 @@ class Hive(unittest.TestCase):
         self.assertNotIn(f'{other} changed', stdin)
 
     def test_a_sub_sessions_debrief_is_an_allowed_message(self):
-        self.assertIn("a sub-session's one-line debrief or paused note (to the session its first message names)", self.run_hive('peers'))
+        self.assertIn("a sub-session's one-line debrief or paused note, to the session its first message names", self.run_hive('peers'))
 
     # --- where a debrief goes ---
 
@@ -1873,8 +1882,8 @@ class Hive(unittest.TestCase):
         self.kid({'workspace': '/work/repo', 'area': 'hire', 'role': 'desk'})
         out = self.run_hive('peers', self_id='kid-0004')
         self.assertIn('You are a sub-session of **work-aa**', out)
-        self.assertIn('to whoever holds the desk role for hire when you finish', out)
-        self.assertIn('one-line debrief', out)
+        self.assertIn('one-line debrief your first message describes', out)
+        self.assertIn('`debrief` names who gets it', out)
 
 
     def test_a_refused_edit_reaches_a_holder_in_another_workspace(self):
@@ -1905,7 +1914,7 @@ class Hive(unittest.TestCase):
         out = self.run_hive('peers')
         self.assertNotIn('only pass an idea along', out)
         self.assertIn('log --hours 168', out)
-        self.assertIn('or under **Decisions**', out)
+        self.assertIn('ask once for it to be recorded', out)
         self.assertIn('another workspace only with a question, an answer or a handoff', out)
 
 
@@ -2092,22 +2101,20 @@ class Hive(unittest.TestCase):
 
     def test_the_house_rules_say_results_of_approved_work_are_sent_and_how_long_sessions_hand_off(self):
         rules = self.run_hive('peers')
-        self.assertIn('a result of work the user approved that another session needs', rules)
-        self.assertIn('is yours to send without asking; tell the user in one line', rules)
-        self.assertIn('A request that asks another session to decide something new, or to change files outside '
-                      'work the user approved, goes to the user first', rules)
-        self.assertNotIn('A request for another session to change files or decide something goes to the user first', rules)
-        self.assertIn('Never post to Slack, email', rules)
-        self.assertIn('**Long sessions hand off on their own:** from 150k tokens of context', rules)
-        self.assertIn('Past 250k, finish the thread in hand and start nothing new. At 350k, hand off whatever is left', rules)
-        self.assertIn('close (the new work starts fresh in a new session, no state file); an errand', rules)
-        self.assertIn('a `skills in use: …` line', rules)
-        self.assertIn('a `## How we work` block', rules)
-        # e1122-58: a shortened rule drops its exceptions (desk-30 → desk-31 lost the woken-turn one)
-        self.assertIn('quoting each method rule the user set in this session word for word, exceptions included', rules)
+        self.assertIn('a result of work the user approved that it needs', rules)
+        self.assertIn('yours to send without asking; tell the user in one line', rules)
+        self.assertIn('Asking a session to decide something new, or to change files outside approved work, goes to the user first', rules)
+        self.assertIn('Nothing goes to Slack, email', rules)
+        self.assertIn('**Long sessions hand off on their own:** from 150k tokens', rules)
+        self.assertIn('past 250k, finish the thread in hand and start nothing new; at 350k, hand off whatever is left', rules)
+        self.assertIn('close (new work starts fresh); an errand', rules)
         self.assertIn('`spawn --successor --state <file> --name <name>`', rules)
-        self.assertIn("don't ask whether it is time", rules)
+        self.assertIn('Never ask whether it is time', rules)
         self.assertIn('`close --name <name>`', rules)
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'SKILL.md')) as f:      # the state file's parts, in full there
+            skill = f.read()
+        for part in ('`## How we work` block quoting each method rule', 'skills in use'):
+            self.assertIn(part, skill)
         self.assertNotIn('{handoff}', rules)
         self.assertNotIn('{boundary}', rules)
         self.assertNotIn('{ceiling}', rules)
@@ -3086,7 +3093,8 @@ class Hive(unittest.TestCase):
         self.assertIn(path.split('/')[-1], out)
 
     def test_the_handoff_rules_ask_for_the_time_each_moving_state_line_was_read(self):
-        self.assertIn('put the time you read each line about moving state', self.run_hive('peers'))
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'SKILL.md')) as f:
+            self.assertIn('Put the time you read each line about moving state', f.read())
 
     def test_reread_on_a_real_transcript_prints_its_turns_and_subagent_reports(self):
         # A real hand-off transcript, set on the machine that has one: HIVE_REREAD_TRANSCRIPT=<path to a .jsonl>.
@@ -3465,7 +3473,7 @@ class Asleep(unittest.TestCase):
                        {'id': 'eeee0002-1111-2222-3333-444455556666', 'cwd': '/work/repo', 'retired': 'idle'}])
         out = self.run_hive('peers')
         self.assertIn('Asleep, idle', out)
-        self.assertIn('**desk-34** — background session', out)
+        self.assertIn('desk-34', out.split('Asleep, idle')[1])
         self.assertNotIn('stopped-one', out, 'claude stop ended it on purpose')
         self.assertNotIn('esc-one', out, 'the user interrupted it')
 
@@ -3477,7 +3485,7 @@ class Asleep(unittest.TestCase):
                        for n, b in (('kid-done', 'cafe0002'), ('kid-busy', 'cafe0003'))], f)
         self.add_log({'at': time.time() - 4100, 'dir': 'done', 'from': 'kid-done', 'fromId': sid})
         out = self.run_hive('peers')
-        self.assertIn('**kid-busy**', out)
+        self.assertIn('kid-busy', out)
         self.assertNotIn('kid-done', out, 'finished: it waits to be closed, not for messages')
 
     def test_peers_leaves_out_a_retired_session_resumed_as_a_new_job(self):
