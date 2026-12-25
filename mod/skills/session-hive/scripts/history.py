@@ -216,15 +216,16 @@ def follow_job(sid, old, new):
     for p in glob.glob(os.path.join(HOME, '.claude*', 'jobs', sid[:8], 'state.json')):
         try:
             st = os.stat(p)
-            with open(p) as f:
-                body = json.load(f)
+            with open(p, encoding='utf-8') as f:
+                text = f.read()
+            body = json.loads(text)
         except (OSError, ValueError):
             continue
         if isinstance(body, dict) and body.get('linkScanPath') == old and os.stat(p).st_mtime_ns == st.st_mtime_ns:
-            body['linkScanPath'] = new
+            text = re.sub(r'("linkScanPath":\s*)' + re.escape(json.dumps(old)), lambda m: m[1] + json.dumps(new), text, count=1)
             tmp = f'{p}.{os.getpid()}.tmp'
-            with open(tmp, 'w') as f:
-                json.dump(body, f, indent=2)
+            with open(tmp, 'w', encoding='utf-8') as f:   # its own text, that path aside: it is Claude Code's file
+                f.write(text)
             os.chmod(tmp, st.st_mode & 0o777)
             os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
             os.replace(tmp, p)
