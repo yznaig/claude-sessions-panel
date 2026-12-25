@@ -614,6 +614,7 @@
       if (!search.q.trim()) wrap.appendChild(el('div', 'empty', 'Words or "a phrase": titles, what you said, Claude\'s replies, files touched. Or ask a question and press Ask Claude.'));
       return;
     }
+    if (m.unknown) wrap.appendChild(el('div', 'empty', 'Who started each session isn\'t known here (the session-trail mod tells), so these are everyone\'s.'));
     if (m.progress) wrap.appendChild(el('div', 'empty', `Indexing your sessions… ${m.progress.done} of ${m.progress.total}`));
     if (!m.results.length && !m.progress) wrap.appendChild(el('div', 'empty', search.yours ? 'None of your sessions mentions that. Try "Anyone\'s", or fewer words.' : 'No session mentions that. Try fewer words, or Ask Claude.'));
     for (const r of m.results) wrap.appendChild(resultRow(r));

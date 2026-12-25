@@ -4,6 +4,7 @@
 //   const origins = new Origins({ home, run, now })
 //   origins.refresh()      asks origin.py to bring the file up to date (at most every FRESH_MS): a promise, or null
 //   origins.get(id)        -> { mine, label, … } or null when nothing is known (no mod, a session it hasn't seen)
+//   origins.known          whether there is any answer at all (false without the mod)
 //   origins.moved(file)    -> whether a transcript sits where history.py put it, out of Claude Code's own list
 //   origins.movedFile(id)  -> that transcript, or null
 //   await origins.back(id) -> '' once the session is back where Claude Code can open it, else why not
@@ -56,6 +57,8 @@ class Origins {
     return this.running;
   }
 
+  get known() { return Object.keys(this.sessions).length > 0; }
+
   get(id) { return Object.prototype.hasOwnProperty.call(this.sessions, id) ? this.sessions[id] : null; }
 
   moved(file) { return !!file && String(file).startsWith(this.movedRoot); }
@@ -71,7 +74,7 @@ class Origins {
   async back(id) {
     this.read();
     if (!this.script) return 'the session-trail mod that moved it is not here to put it back';
-    const { err, out, errOut } = await this.run([path.join(path.dirname(this.script), 'history.py'), 'back', id], BACK_LIMIT_MS);
+    const { err, out, errOut } = await this.run([path.join(path.dirname(this.script), 'history.py'), 'back', '--to-open', id], BACK_LIMIT_MS);
     if (!err) return '';
     const failed = out.split('\n').find(l => l.startsWith('FAILED '));
     return failed ? failed.slice(7) : (errOut.trim().split('\n').pop() || err.message);

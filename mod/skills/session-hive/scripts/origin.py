@@ -7,7 +7,8 @@
 
 A record: `who` is one of WHO, `typed` how many turns the user typed in it (what a session, the hive or a timer
 submitted is not theirs; a started session's opening is never theirs), `crew` True for a crew name (a kit lead, a
-builder), `name`, `parent` the session that started it, `root` for a successor, the kind of the thread it carries on.
+builder), `name`, `parent` the session that started it, `root` for a successor, the kind of the thread it carries on, `unsure` True when
+the transcript can't show who typed its turns (written before Claude Code stamped them, or a summary whose original is gone).
 
 Read from, in this order: a Desk's role in the hive log or its name; the hive's record of the spawn (children.json, by
 id, by every id a wake gave it); the session it was resumed from (`derived-from`, via fork), answered the same way; its
@@ -33,14 +34,14 @@ for p in (os.path.join(HERE, '..', '..', 'read-sessions', 'scripts'), HERE):
 WHO = ('user', 'sit-down', 'desk', 'successor', 'errand', 'sub-session', 'timer', 'script', 'unknown')
 LABEL = {'user': 'yours', 'sit-down': 'sit-down', 'desk': 'Desk', 'successor': 'successor', 'errand': 'errand',
          'sub-session': 'sub-session', 'timer': 'started by a timer', 'script': 'script run', 'unknown': 'starter unknown'}
-FORMAT = 1                     # bump when scan() keeps something else
+FORMAT = 2                     # bump when scan() keeps something else
 HEADLESS = ('sdk-cli', 'sdk-ts', 'sdk-py', 'sdk')
 HUMAN = b'"kind":"human"'      # the engine's stamp on a prompt submitted as the user's (a wake and a brief carry it too)
 DESK_NAME = re.compile(r'(?:^|-)desk(?:-\d+[a-z]?)?$', re.I)
 STARTED = r'You are \*\*(?P<name>[^*\n]+)\*\*, '
 OPENINGS = (
     ('sit-down', re.compile(STARTED + r'a sit-down\b')),
-    ('successor', re.compile(STARTED + r'the successor (?:that|of)\b')),
+    ('successor', re.compile(STARTED + r'the successor that\b')),
     ('errand', re.compile(STARTED + r'an errand (?:sub-)?session\b')),
     ('timer', re.compile(STARTED + r'an? session the [^\n]{0,40}\btimer\b[^\n]{0,80}\bstarted\b')),
     ('sub-session', re.compile(STARTED + r'an? [^\n]{0,40}?sub-session\b')),
@@ -93,6 +94,12 @@ def is_human(r):
     return ((q if isinstance(q, dict) else {}).get('origin') or {}).get('kind') == 'human'
 
 
+def has_picture(r):
+    """A turn that is only a pasted picture: no words, and the user's."""
+    c = (r.get('message') or {}).get('content') if not r.get('isMeta') else None
+    return isinstance(c, list) and any(isinstance(b, dict) and b.get('type') == 'image' for b in c)
+
+
 def users_words(text):
     """Whether a prompt submitted as the user's holds the user's words. A slash command counts: the user ran it."""
     return bool(text) and not text.startswith(MACHINE) and not PLUGIN.match(text) and not hive().hive_prompt(text) \
@@ -103,7 +110,7 @@ def scan(path, was=None):
     """What a transcript says about its start and its typed turns: read whole once, then on from `was`."""
     st = os.stat(path)
     f = dict(was) if was and was.get('size', 0) <= st.st_size and was.get('opening') else {
-        'size': 0, 'entry': '', 'opening': '', 'launch': '', 'forks': [], 'sub': False, 'name': '', 'typed': 0}
+        'size': 0, 'entry': '', 'opening': '', 'launch': '', 'forks': [], 'sub': False, 'name': '', 'typed': 0, 'stamped': False}
     with open(path, 'rb') as fh:
         fh.seek(f['size'])
         data = fh.read()
@@ -129,7 +136,9 @@ def scan(path, was=None):
                 continue
             text = prompt_of(r)
             if text:
-                f['opening'], f['entry'] = text[:400], r.get('entrypoint') or ''
+                f['opening'], f['entry'], f['stamped'] = text[:400], r.get('entrypoint') or '', bool(r.get('origin'))
+                # A resumed copy can open on the user's own words; a session's first start opens on its brief.
+                f['typed'] += bool(f['forks']) and is_human(r) and users_words(text)
     if f['entry'] not in HEADLESS:
         while (hit := data.find(HUMAN, at, end)) >= 0:
             start, stop = data.rfind(b'\n', 0, hit) + 1, data.index(b'\n', hit)
@@ -138,7 +147,7 @@ def scan(path, was=None):
                 r = json.loads(data[start:stop])
             except ValueError:
                 continue
-            if isinstance(r, dict) and is_human(r) and users_words(prompt_of(r)):
+            if isinstance(r, dict) and is_human(r) and (users_words(prompt_of(r)) or has_picture(r)):
                 f['typed'] += 1
     cut = data.rfind(b'{"type":"custom-title"', 0, end)
     if cut >= 0:
@@ -161,7 +170,10 @@ def scan_or_none(job):
 def transcripts(roots=None):
     """{session id: its transcript}: the largest when one id has several. A link is the panel's: its file is elsewhere."""
     out = {}
-    for root in roots or glob.glob(os.path.join(home(), '.claude*', 'projects')):
+    if roots is None:
+        import find_sessions
+        roots = find_sessions.roots()      # the same ones the searches read, the Windows side among them
+    for root in roots:
         for d in os.scandir(root) if os.path.isdir(root) else ():
             if not d.is_dir():
                 continue
@@ -203,7 +215,7 @@ def scans():
         if old and old.get('seen') == seen:
             out[sid] = {**old, 'path': path}
         else:
-            todo.append((sid, path, old))
+            todo.append((sid, path, old if old and old.get('path') == path else None))
     if len(todo) > 40:
         with concurrent.futures.ProcessPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
             got = list(pool.map(scan_or_none, [(p, o) for _, p, o in todo], chunksize=8))
@@ -233,7 +245,7 @@ def records():
                         r = json.loads(line)
                     except ValueError:
                         continue
-                    if r.get('role') == 'desk' and isinstance(r.get('fromId'), str):
+                    if (r.get('role') or '').lower() == 'desk' and isinstance(r.get('fromId'), str):
                         desks.add(r['fromId'])
     except OSError:
         pass
@@ -242,12 +254,13 @@ def records():
 
 class Origins:
     def __init__(self, found, kids, desks):
-        self.found, self.kids, self.desks, self.done = found, kids, desks, {}
+        self.found, self.kids, self.desks, self.done, self.cut = found, kids, desks, {}, False
 
     def of(self, sid, walk=()):
         if sid in self.done:
             return self.done[sid]
         if sid in walk:
+            self.cut = True                # a loop in the records: what is worked out inside it is not kept
             return None
         f, k = self.found.get(sid) or {}, self.kids.get(sid[:8]) or {}
         if not f and not k:
@@ -268,7 +281,7 @@ class Origins:
                 r['root'] = was['root']
         elif f.get('entry') in HEADLESS or f.get('sub'):
             r['who'] = 'script'
-        elif opened:
+        elif opened and (f.get('entry') != 'claude-vscode' or f.get('launch')):   # else a brief the user pasted in a tab
             r['who'] = opened[0]
         elif f.get('entry') == 'claude-vscode' and not f.get('forks'):
             r['who'] = 'user'
@@ -281,7 +294,11 @@ class Origins:
             r['crew'] = True
         if was:
             r['typed'] = max(r['typed'], was['typed'])
+        if not f.get('stamped') and not (was and not was.get('unsure')):
+            r['unsure'] = True
         if not walk:
+            self.cut = False
+        if not self.cut:
             self.done[sid] = r
         return r
 
@@ -305,6 +322,7 @@ def look(found=None):
     """{session id: record} for every transcript on this machine; kept in origins.json for the panel
     (origins.js), which runs `script` to bring it up to date."""
     found = scans() if found is None else found
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))   # a chain of hand-offs is one call deep per link
     o = Origins(found, *records())
     out = {sid: o.of(sid) for sid in found}
     body = {'format': FORMAT, 'script': os.path.realpath(__file__), 'sessions': {s: {**r, 'mine': mine(r), 'label': starter(r)} for s, r in out.items()}}

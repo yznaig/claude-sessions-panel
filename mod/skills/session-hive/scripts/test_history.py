@@ -121,7 +121,7 @@ class Origin(Home):
         self.assertEqual(self.who(self.his('fix the lamp'))['who'], 'user')
 
     def test_a_brief_he_pasted_into_his_own_tab_is_his(self):
-        self.assertEqual(self.who(self.his('You are the builder. Do the lamp.'))['who'], 'user')
+        self.assertEqual(self.who(self.his(BRIEF['errand'].format(n='lamp-fix', p='desk-1')))['who'], 'user')
 
     def test_a_script_run_and_an_unknown_start(self):
         s, u = self.sid(), self.sid()
@@ -145,6 +145,9 @@ class Origin(Home):
         slash = '<command-message>catch-up</command-message> <command-name>/catch-up</command-name>'
         got = self.who(self.started('errand', 'b', typed=[*machine, 'go ahead', queued, slash]))
         self.assertEqual((got['who'], got['typed'], got['mine']), ('errand', 3, True))
+        picture = self.said('')
+        picture['message']['content'] = [{'type': 'image', 'source': {}}]
+        self.assertEqual(self.who(self.started('errand', 'c', typed=[picture]))['typed'], 1)
 
     def test_a_turn_added_later_is_counted_and_the_rest_not_twice(self):
         sid = self.started('errand', 'a', typed=['one'])
@@ -163,10 +166,9 @@ class Origin(Home):
         self.put(lost, [{'type': 'derived-from', 'sessions': [{'id': 'gone', 'via': 'fork'}, {'id': 'x', 'via': 'launch'}]}, self.said('go')])
         self.assertEqual(self.who(lost)['who'], 'unknown', 'its original is gone: it may have been the user\'s')
 
-    def test_a_woken_errand_is_found_by_its_first_id(self):
-        sid = self.started('errand', 'a')
-        self.kids[0].update(bgId='99999999', wokeFrom=[sid[:8]])
-        self.assertEqual(self.who(sid)['who'], 'errand')
+        errand, copy = self.started('errand', 'c'), self.sid()
+        self.put(copy, [{'type': 'derived-from', 'sessions': [{'id': errand, 'via': 'fork'}]}, self.said('go ahead')])
+        self.assertEqual(self.who(copy)['typed'], 1, 'a copy can open on his own words')
 
 
 class Finder(Home):
@@ -211,14 +213,15 @@ class History(Home):
         self.kids[-1]['successorOfId'] = own
         unknown = self.sid()
         self.put(unknown, [self.said('x')])
+        unstamped = self.sid()                               # from before Claude Code said who submitted a prompt
+        self.put(unstamped, [self.said(BRIEF['sub-session'].format(n='old', p='desk-1'), kind=None), self.said('and mine', kind=None)])
         self.assertIn('5 moved', self.nightly())
         self.assertEqual([self.is_moved(s) for s in (*go, lead)], [True] * 5)
-        self.assertEqual([self.is_moved(s) for s in (*stay, own, on_his, unknown)], [False] * 10)
+        self.assertEqual([self.is_moved(s) for s in (*stay, own, on_his, unknown, unstamped)], [False] * 11)
         self.assertIn(' 0 moved', self.nightly())
 
     def test_a_session_in_use_and_what_it_came_from_stay(self):
         asleep, listed, waits = self.started('errand', 'asleep'), self.started('errand', 'listed'), self.started('errand', 'waits')
-        self.kids[0]['at'] = time.time() - 3600
         self.job(asleep, 'asleep', state='blocked')
         parent, before, old_copy = self.started('errand', 'parent'), self.started('errand', 'before'), self.started('errand', 'copy')
         now = self.sid()
@@ -255,19 +258,45 @@ class History(Home):
         self.assertEqual(json.load(open(state))['linkScanPath'], was)
         self.assertEqual(self.kids[-1]['transcript'], was)
         self.nightly()
+        self.assertFalse(self.is_moved(a), 'put back by hand: it stays')
+        self.assertIn('1 moved', self.run_py('history.py', 'move', a))
         self.assertIn('2 put back', self.run_py('history.py', 'back', '--all'))
+        self.nightly()
         self.assertEqual((self.is_moved(a), self.is_moved(b)), (False, False))
 
-    def test_a_run_cut_off_is_finished_by_the_next(self):
-        sid = self.started('errand', 'a')
+    def cut_off(self, half):
+        """A run that died in the middle of a session's move: `half` of the two renames done, and a torn line after it."""
+        sid = self.started('errand', f'cut {half}')
         src = self.at(sid)
         dst = src.replace('/.claude/', '/.claude-moved/')
-        os.makedirs(os.path.dirname(dst))
-        os.rename(src[:-6], dst[:-6])                        # its folder went, its transcript had not
-        with open(os.path.join(self.home, '.claude-moved', 'manifest.ndjson'), 'w') as f:
-            f.write(json.dumps({'op': 'moving', 'id': sid, 'name': 'a', 'who': 'errand', 'from': src, 'to': dst, 'links': []}) + '\n')
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        for a, b in ((src[:-6], dst[:-6]), (src, dst))[:half]:
+            os.rename(a, b)
+        with open(os.path.join(self.home, '.claude-moved', 'manifest.ndjson'), 'a') as f:
+            f.write('\n' + json.dumps({'op': 'moving', 'id': sid, 'name': 'a', 'who': 'errand', 'from': src, 'to': dst, 'links': []}) + '\n{"op": "mov')
+        return sid, src
+
+    def test_a_run_cut_off_is_settled_by_the_next(self):
+        (early, _), (typed_in, src), (late, gone) = self.cut_off(0), self.cut_off(1), self.cut_off(2)
+        self.kid(self.sid(), 'after', 'successor', transcript=gone)
+        os.makedirs(os.path.join(src[:-6], 'subagents'))     # he opened it since: Claude Code made its folder again
+        with open(os.path.join(src[:-6], 'subagents', 'agent-2.jsonl'), 'w') as f:
+            f.write('{}\n')
+        with open(src, 'a') as f:
+            f.write(json.dumps(self.said('are you there?'), separators=(',', ':')) + '\n')
+        os.utime(src, (time.time() - OLD,) * 2)
         self.nightly()
-        self.assertTrue(self.is_moved(sid))
+        self.assertEqual([self.is_moved(s) for s in (early, typed_in, late)], [False, False, True])
+        self.assertTrue(os.path.isfile(os.path.join(src[:-6], 'subagents', 'agent-2.jsonl')))
+        self.assertEqual(self.kids[-1]['transcript'], self.at(late))
+        self.assertIn(' 0 moved', self.nightly())
+
+    def test_records_that_cannot_be_read_stop_the_move(self):
+        sid = self.started('errand', 'a')
+        with open(os.path.join(self.home, '.claude', 'sessions', '1.json'), 'w') as f:
+            f.write('{"pid": 1, "sess')
+        self.assertIn('nothing was moved', self.nightly(code=1))
+        self.assertFalse(self.is_moved(sid))
 
     def test_nothing_is_written_over_and_a_fault_is_said(self):
         sid = self.started('errand', 'a')
@@ -292,7 +321,7 @@ class History(Home):
 
     def test_a_wake_puts_it_back_first(self):
         sid = self.started('errand', 'a')
-        state = self.job(sid, 'a', state='done')
+        state = self.job(sid, 'a', state='done', age=20 * 86400)
         self.nightly()
         self.assertTrue(self.is_moved(sid))
         fake = os.path.join(self.home, 'claude')

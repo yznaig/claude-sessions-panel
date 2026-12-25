@@ -1487,7 +1487,7 @@ withHarness('a session moved out of the history opens: put back first, by the sc
   const moved = own.replace('/.claude/', '/.claude-moved/');
   fs.mkdirSync(path.dirname(moved), { recursive: true }); fs.renameSync(own, moved);
   h.config.searchFolders = [];                             // every ~/.claude*/projects, as installed
-  fs.writeFileSync(path.join(dir, 'history.py'), `import os, sys\nassert sys.argv[1:] == ['back', '${h.id('gone')}']\nos.rename('${moved}', '${own}')\n`);
+  fs.writeFileSync(path.join(dir, 'history.py'), `import os, sys\nassert sys.argv[1:] == ['back', '--to-open', '${h.id('gone')}']\nos.rename('${moved}', '${own}')\n`);
   h.start();
   await h.search('walrus');
   const r = h.results.results[0];

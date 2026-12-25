@@ -416,6 +416,8 @@ class Provider {
   // Results with each session's state now: running, asleep, or ended. `yours`: only what you started or typed in,
   // sit-downs and Desks.
   results(q, all, yours, more) {
+    if (this.origins) this.origins.read();
+    yours = yours && !!(this.origins && this.origins.known); // nothing known: every match, and the panel says so
     return this.index.search(q, { shows: this.shows(all), yours, ...more, origin: id => (this.origins ? this.origins.get(id) : null) })
       .map(r => ({ ...r, status: this.list.statusOf(r.id) || 'ended', here: this.opensHere(r.file), color: this.list.colorOf(r.id) }));
   }
@@ -432,7 +434,7 @@ class Provider {
 
   async find(q, all, yours) {
     const query = this.lastQuery = { q, all, yours };
-    const show = progress => this.post({ type: 'results', ...query, results: this.results(q, all, yours), progress });
+    const show = progress => this.post({ type: 'results', ...query, results: this.results(q, all, yours), progress, unknown: yours && !(this.origins && this.origins.known) });
     const asked = this.origins ? this.origins.refresh() : null; // null: who started each is known as of just now
     const building = this.index.update();
     const p = this.index.progress;
