@@ -341,31 +341,6 @@ class Hive(unittest.TestCase):
         p = self.run_hive('spawn', '--name', name, *flags, stdin=brief, self_id=who, ok=False, full=True, env_extra=env_extra)
         return (json.loads(p.stdout), p) if full else json.loads(p.stdout)
 
-    def peers_unless_given(self, *records):
-        self.transcript('me-0001', '/work/repo', records)
-        return self.run_hive('peers', '--unless-given').strip()
-
-    def test_the_rules_are_printed_only_while_the_conversation_does_not_hold_them(self):
-        title = '## Other sessions (session hive)'
-        block = {'type': 'attachment', 'attachment': {'type': 'context_sections', 'sections': [{'name': 'sessionHive', 'text': title + '\n…'}]}}
-        beside = {'type': 'attachment', 'attachment': {'type': 'hook_additional_context', 'content': [title + '\n…', '[session hive] Since…']}}
-        summary = {'type': 'system', 'subtype': 'compact_boundary', 'content': 'Conversation compacted'}
-        self.assertIn(title, self.peers_unless_given())
-        self.assertEqual(self.peers_unless_given(block), '')
-        self.assertEqual(self.peers_unless_given({'type': 'user'}, beside, {'type': 'assistant'}), '')
-        self.assertIn(title, self.peers_unless_given(beside, summary))
-        self.assertEqual(self.peers_unless_given(block, summary, beside), '')
-        self.assertIn(title, self.run_hive('peers'))   # asked for by hand, always
-
-    def test_a_quote_of_the_rules_or_of_a_summary_is_neither(self):
-        title = '## Other sessions (session hive)'
-        said = {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': title + ' "compact_boundary"'}]}}
-        note = {'type': 'attachment', 'attachment': {'type': 'hook_additional_context', 'content': [f'Since you last looked: a note on {title}']}}
-        beside = {'type': 'attachment', 'attachment': {'type': 'hook_additional_context', 'content': [title + '\n…']}}
-        helper = {**beside, 'isSidechain': True}
-        self.assertIn(title, self.peers_unless_given(said, note, helper))
-        self.assertEqual(self.peers_unless_given(beside, said), '')
-
     def test_a_sub_session_starts_in_the_background_knowing_its_parent(self):
         r = self.spawn('notice drafts')
         self.assertEqual(r, {'action': 'started', 'name': 'notice-drafts', 'where': 'background', 'id': 'abcd1234',

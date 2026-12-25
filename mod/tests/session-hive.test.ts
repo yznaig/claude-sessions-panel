@@ -6,7 +6,7 @@ import { expect, mock, test } from 'claude-code/testing'
 type Call = { argv: readonly string[]; stdin: string }
 
 function world(on: any, answer: (argv: readonly string[]) => { exitCode?: number; stdout?: string }) {
-  const w = { calls: [] as Call[], received: [] as string[], submitted: [] as { text: string; context?: readonly string[] }[], failSubmit: false, tokens: 50000, usage: 20, id: 's1', drop: '', edits: [] as string[], stamps: [] as any[], stampsAtSubmit: [] as number[], sends: 0, undelivered: '', sentAs: [] as { to: string; text: string }[] }
+  const w = { calls: [] as Call[], received: [] as string[], submitted: [] as { text: string; context?: readonly string[] }[], failSubmit: false, tokens: 50000, usage: 20, id: 's1', drop: '', edits: [] as string[], stamps: [] as any[], stampsAtSubmit: [] as number[], sends: 0, undelivered: '', sentAs: [] as { to: string; text: string }[], messages: [] as any[] }
   on('session.id', () => ({ value: w.id }))
   on('session.cwd', () => ({ value: '/work/repo' }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: w.tokens, window: 1000000 }, rateLimits: [{ kind: 'five_hour', percentUsed: w.usage }, { kind: 'seven_day', percentUsed: 88 }] } }))
@@ -21,6 +21,7 @@ function world(on: any, answer: (argv: readonly string[]) => { exitCode?: number
   on('prompt.context', (_: unknown, e: { blocks: readonly unknown[] }) => ({ blocks: e.blocks }))
   on('session.send', (_: unknown, e: { to: string; text: string }) => { w.sentAs.push({ to: e.to, text: e.text }); return w.undelivered ? { isDelivered: false, reason: w.undelivered } : (w.sends++, { isDelivered: true }) })
   on('ui.log', () => ({ value: undefined }))
+  on('session.messages', () => ({ value: w.messages }))
   return w
 }
 
@@ -196,7 +197,8 @@ test('the first message carries the house rules and the peer list', async ($, on
 // rules then ride with a prompt, the way sec-default leaves open to a person's mods.
 const RULES = '## Other sessions (session hive)'
 const typed = (text: string, more = {}) => ({ text, wait: false, origin: { kind: 'composer' }, ...more }) as any
-const asks = (w: { calls: Call[] }) => w.calls.filter(c => sub(c.argv) === 'peers').map(c => c.argv.includes('--unless-given'))
+const asks = (w: { calls: Call[] }) => w.calls.filter(c => sub(c.argv) === 'peers').length
+const reminder = (text: string) => ({ role: 'user', content: [{ type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>` }] })
 const contexts = (w: { submitted: { context?: readonly string[] }[] }) => w.submitted.map(s => (s.context ?? []).filter(c => c.startsWith(RULES)).length)
 
 test('with no early sign that context blocks arrive, the first prompt carries the house rules', async ($, on) => {
@@ -204,7 +206,7 @@ test('with no early sign that context blocks arrive, the first prompt carries th
   await $.prompt.submit(typed('go'))
   expect(w.submitted[0]!.context).toEqual([`${RULES}\n…`, '[session hive] Since you last looked: x'])
   const argv = w.calls.find(c => sub(c.argv) === 'peers')!.argv.join(' ')
-  expect(argv).toContain('--cwd /work/repo --week 88 --unless-given')
+  expect(argv).toContain('--cwd /work/repo --week 88')
 })
 
 test("where the session's start reached this mod, the context block carries the rules and the prompt none", async ($, on) => {
@@ -218,7 +220,7 @@ test("where the session's start reached this mod, the context block carries the 
   await $.turn.complete({ turnId: 't1', reason: 'answer' } as any)
   await $.prompt.submit(typed('next'))
   expect(contexts(w)).toEqual([0, 0])
-  expect(asks(w)).toEqual([false])
+  expect(asks(w)).toBe(1)
 })
 
 test('a context block that arrives after the prompt carried the rules adds no second copy, but one after a summary does', async ($, on) => {
@@ -231,20 +233,39 @@ test('a context block that arrives after the prompt carried the rules adds no se
   expect((await $.prompt.context({ blocks: [] })).blocks.map(b => b.name)).toEqual(['sessionHive'])
 })
 
-test('later prompts ask hive.py whether the rules are still in the conversation, and carry them only when it prints them', async ($, on) => {
-  let given = false
-  const w = world(on, argv => ({ stdout: sub(argv) === 'peers' && !given ? RULES : '' }))
+test('later prompts carry the rules only when the conversation no longer holds them', async ($, on) => {
+  const w = world(on, argv => ({ stdout: sub(argv) === 'peers' ? RULES : '' }))
   on('turn.complete', () => ({ text: '' }))
   await $.prompt.submit(typed('go'))
   await $.prompt.submit(typed('and this, while the first is still running'))
-  given = true
+  w.messages = [{ role: 'user', content: 'go' }, reminder(`prompt.submit hook additional context: ${RULES}\n…`)]
   await $.turn.complete({ turnId: 't1', reason: 'answer' } as any)
   await $.prompt.submit(typed('next'))
-  given = false   // a summary took them
+  w.messages = [{ role: 'user', content: 'a summary' }]
   await $.turn.complete({ turnId: 't2', reason: 'answer' } as any)
   await $.prompt.submit(typed('after the summary'))
   expect(contexts(w)).toEqual([1, 0, 0, 1])
-  expect(asks(w)).toEqual([true, true, true])
+  expect(asks(w)).toBe(2)
+})
+
+test('a resumed conversation that holds the rules, by a prompt or a context block, gets no second copy', async ($, on) => {
+  const w = world(on, argv => ({ stdout: sub(argv) === 'peers' ? RULES : '' }))
+  for (const held of [`prompt.submit hook additional context: notes of another mod\n${RULES}\n…`, `As you answer:\n# sessionHive\n${RULES}\n…`]) {
+    w.messages = [reminder(held), { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }]
+    await $.prompt.submit(typed('again'))
+  }
+  expect(contexts(w)).toEqual([0, 0])
+})
+
+test('a quote of the rules is not the rules', async ($, on) => {
+  const w = world(on, argv => ({ stdout: sub(argv) === 'peers' ? RULES : '' }))
+  w.messages = [
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'x', content: `<system-reminder>\n${RULES}\n` }] },
+    { role: 'user', content: `Summary: the brief says to look for\n${RULES}\n` },
+    reminder(`Since you last looked: if you hold no "${RULES}" block, run peers`),
+  ]
+  await $.prompt.submit(typed('go'))
+  expect(contexts(w)).toEqual([1])
 })
 
 test("a promised context block that never came, or that hive.py failed on, leaves the rules to the next prompt", async ($, on) => {

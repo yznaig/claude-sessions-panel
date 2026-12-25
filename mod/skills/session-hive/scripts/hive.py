@@ -458,38 +458,6 @@ def transcript_of(session_id):
     return max(hits, key=os.path.getsize) if hits else None
 
 
-RULES_TITLE = RULES.split('\n', 1)[0]
-
-
-def rules_given(path):
-    """Whether the conversation in the transcript `path` still holds the house rules: the engine wrote them in, as a
-    context block or beside a prompt, and no summary came after. Only those two kinds of row count, never a tool
-    result, a message or a note that quotes them."""
-    given = False
-    try:
-        with open(path or '', encoding='utf-8', errors='replace') as f:
-            for line in f:
-                rules, summary = RULES_TITLE in line, '"compact_boundary"' in line
-                if not rules and not summary:
-                    continue
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(r, dict) or r.get('isSidechain'):
-                    continue
-                if r.get('type') == 'system' and r.get('subtype') == 'compact_boundary':
-                    given = False
-                elif rules and r.get('type') == 'attachment':
-                    row = r.get('attachment') or {}
-                    if row.get('type') == 'context_sections' or (row.get('type') == 'hook_additional_context' and any(
-                            isinstance(t, str) and t.startswith(RULES_TITLE) for t in row.get('content') or [])):
-                        given = True
-    except OSError:
-        pass
-    return given
-
-
 def same_workspace(a, b):
     a, b = os.path.abspath(a or '/'), os.path.abspath(b or '/')
     return a == b or a.startswith(b.rstrip('/') + '/') or b.startswith(a.rstrip('/') + '/')
@@ -590,8 +558,6 @@ def cmd_peers(a):
     reg = registry()
     me = find_self(reg, a.self)
     my_id = me.get('sessionId') if me else None
-    if a.unless_given and rules_given(transcript_of(my_id or a.self or '')):
-        return 0
     cwd = os.path.abspath(a.cwd or (me or {}).get('cwd') or os.getcwd())
     prune_spawns(days=7, folder=PROMPT_SOURCE)
     parked = parked_ids()
@@ -5994,7 +5960,6 @@ def main():
     ap.add_argument('--self', help='this session (id prefix or ListAgents name); found from the process tree if left out')
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('peers'); p.add_argument('--cwd'); p.add_argument('--all', action='store_true')
-    p.add_argument('--unless-given', action='store_true')   # print nothing while the conversation holds the rules
     p.add_argument('--week', type=float, help='the weekly usage window, percent')
     p = sub.add_parser('receive'); p.add_argument('--from', dest='sender')
     p.add_argument('--busy', type=int, default=0); p.add_argument('--tokens', type=int)

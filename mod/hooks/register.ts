@@ -50,18 +50,29 @@ let blockExpected = false   // the session's start reached this mod: the block w
 let blockGiven = false      // it did, so the engine raises it again itself after a summary
 let promptGave = ''         // the session whose running turn began with, or was handed, the rules by a prompt
 
-async function rules($: EngineInterface, ...more: string[]): Promise<string> {
-  return (await hive($, ['peers', '--cwd', await $.session.cwd(), ...(await weekly($)), ...more])).trim()
+async function rules($: EngineInterface): Promise<string> {
+  return (await hive($, ['peers', '--cwd', await $.session.cwd(), ...(await weekly($))])).trim()
 }
 
-// The rules for this prompt to carry, or ''. hive.py prints none when the conversation still holds them, read from
-// the transcript: a resume keeps them, a summary takes them.
+// Whether what the model reads still holds the rules: a resume keeps them, a summary takes them. Asked of the engine,
+// since a resumed session's transcript is not on disk yet at its first prompt. Only a reminder the engine framed
+// counts, never a tool result or a message that quotes them.
+const RULES_BLOCK = /^<system-reminder>[\s\S]*?(?:^|: )## Other sessions \(session hive\)$/m
+
+async function rulesHeld($: EngineInterface): Promise<boolean> {
+  const rows = await $.session.messages({ as: 'api' })
+  return !('deny' in rows) && rows.some(m => (typeof m.content === 'string' ? [m.content] : m.content.map(b => (b.type === 'text' ? b.text : '')))
+    .some(t => t.startsWith('<system-reminder>') && RULES_BLOCK.test(t)))
+}
+
+// The rules for this prompt to carry, or ''.
 async function rulesByPrompt($: EngineInterface, e: { command?: { name: string } }): Promise<string> {
   if (blockExpected || blockGiven || e.command?.name === 'compact' || e.command?.name === 'clear') return ''
   const self = await $.session.id()
-  if (promptGave === self) return ''   // the transcript may not hold this turn's prompt yet
+  if (promptGave === self) return ''   // the running turn's prompt may not be among the messages yet
   try {
-    const text = await rules($, '--unless-given')
+    if (await rulesHeld($)) return ''
+    const text = await rules($)
     if (text) promptGave = self
     return text
   } catch (err) {
