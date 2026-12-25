@@ -62,8 +62,9 @@
   note   TEXT                     one line of fact for other sessions' folds, in place of an FYI message
   crew                            for a lead (a desk role or HIRE's kit lead): its live crew sessions past the hand-off
                                   ceiling; prints nothing when there is none (also in receive, since, wake, spawn)
-  turn-end --turn ID [--tokens N] for the Stop hook, at each turn's end: what sends the holder of HIRE's desk role past
-                                  250k, or its kit lead at 350k (TURN_END_HANDOFF), back to hand off with no successor
+  turn-end --turn ID [--tokens N] for the Stop hook (the mod's, or turn_end_hook.py where the mod gets none), at each
+                                  turn's end: what sends the holder of HIRE's desk role past 250k, or its kit lead at
+                                  350k (TURN_END_HANDOFF), back to hand off with no successor
                                   started, naming the rule's exception; nothing otherwise, and once per turn
   addressed --to NAME|ADDR       for a message about to be sent (text on stdin): when NAME handed its role or its
                                   work to another session, prints {"action": "refuse", "holder", "message"} and logs

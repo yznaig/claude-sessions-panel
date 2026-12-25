@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased: the turn-end hand-off on an organization's account
+**A Desk or kit lead on the Team seat is sent back to hand off too** (finishes decision e1224-29, lost-time cause 5). Claude Code's `sec-default` module keeps `classic.Stop` from installed mods there, so the check never ran. A Stop hook in `~/.claude/settings.json`, `turn_end_hook.py`, now asks `hive.py turn-end` in the mod's place. The mod stamps each turn (`session-hive/turn/<session>.json`) and marks the stamp when it hears the Stop, before the settings hooks run; the hook asks only when it didn't. No stamp, a headless run, a Stop already sent back, or a failed or slow check: the turn ends.
+
 ## Unreleased: the house rules on an organization's account
 **A session on the Team seat gets the house rules too** (part of decision e1224-35). All 45 sessions on it since 12-21 had started without them.
 - **Why.** On a Team or Enterprise account Claude Code seats its own `sec-default` module outermost. It passes `prompt.context` and `classic.*` over every mod a person installed, so the block with the rules never got in. Its README leaves those mods `prompt.submit`'s added context, so there the rules ride with a prompt.

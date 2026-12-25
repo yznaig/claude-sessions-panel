@@ -798,3 +798,46 @@ test("a turn's end with no turn seen (the module reloaded mid-turn), a failed ch
   expect((await $.classic.Stop({ stop_hook_active: false } as any)).block).toBeUndefined()
   expect(w.calls.length).toBe(1)
 })
+
+// On an organization's account the Stop never reaches this mod, and a settings Stop hook (turn_end_hook.py) asks in its
+// place. It goes by the stamp each turn leaves: which turn runs, and whether this mod heard its Stop.
+function stamps(on: any, w: ReturnType<typeof world>, entrypoint = 'cli') {
+  on('env.get', (_: unknown, e: { name: string }) => ({ value: e.name === 'CLAUDE_CODE_ENTRYPOINT' ? entrypoint : '/home/me' }))
+  on('fs.write', (_: unknown, e: { path: string; text: string }) => { w.stamps.push({ path: e.path, ...JSON.parse(e.text) }); return { value: undefined } })
+}
+const STAMP = '/home/me/.claude/session-hive/turn/s1.json'
+
+test('a turn stamps itself unheard, and a Stop this mod hears marks it so before the settings hooks run', async ($, on) => {
+  const w = world(on, () => ({ stdout: '' }))
+  stamps(on, w)
+  let atHooks: unknown
+  on('classic.Stop', () => { atHooks = w.stamps.at(-1); return {} })
+  await startTurn($, on, 't1')
+  expect(w.stamps).toEqual([{ path: STAMP, turn: 't1', heard: false }])
+  await $.turn.start({ turnId: 'sub-1', text: 'go', agentId: 'a1' } as any)
+  expect(w.stamps.length).toBe(1)
+  await $.classic.Stop({ stop_hook_active: false } as any)
+  expect(atHooks).toEqual({ path: STAMP, turn: 't1', heard: true })
+})
+
+test('a stamp that cannot be written holds up neither the turn nor its end', async ($, on) => {
+  world(on, argv => ({ stdout: sub(argv) === 'turn-end' ? TOLD : '' }))
+  on('env.get', () => ({ value: '/home/me' }))
+  on('fs.write', () => { throw new Error('disk full') })
+  on('classic.Stop', () => ({}))
+  await startTurn($, on, 't1')
+  expect((await $.classic.Stop({ stop_hook_active: false } as any)).block).toBe(TOLD)
+})
+
+test('a headless run leaves no stamp', async ($, on) => {
+  const w = world(on, () => ({ stdout: '' }))
+  stamps(on, w, 'sdk-cli')
+  on('session.surfaces', () => ({ value: [] }))
+  on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
+  on('classic.Stop', () => ({}))
+  on('turn.start', (_: unknown, e: { turnId: string }) => ({ turnId: e.turnId }))
+  await $.session.start({ cwd: '/work/repo', surface: null, isInteractive: false })
+  await $.turn.start({ turnId: 't1', text: 'go' } as any)
+  await $.classic.Stop({ stop_hook_active: false } as any)
+  expect(w.stamps).toEqual([])
+})
