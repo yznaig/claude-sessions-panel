@@ -458,6 +458,38 @@ def transcript_of(session_id):
     return max(hits, key=os.path.getsize) if hits else None
 
 
+RULES_TITLE = RULES.split('\n', 1)[0]
+
+
+def rules_given(path):
+    """Whether the conversation in the transcript `path` still holds the house rules: the engine wrote them in, as a
+    context block or beside a prompt, and no summary came after. Only those two kinds of row count, never a tool
+    result, a message or a note that quotes them."""
+    given = False
+    try:
+        with open(path or '', encoding='utf-8', errors='replace') as f:
+            for line in f:
+                rules, summary = RULES_TITLE in line, '"compact_boundary"' in line
+                if not rules and not summary:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(r, dict) or r.get('isSidechain'):
+                    continue
+                if r.get('type') == 'system' and r.get('subtype') == 'compact_boundary':
+                    given = False
+                elif rules and r.get('type') == 'attachment':
+                    row = r.get('attachment') or {}
+                    if row.get('type') == 'context_sections' or (row.get('type') == 'hook_additional_context' and any(
+                            isinstance(t, str) and t.startswith(RULES_TITLE) for t in row.get('content') or [])):
+                        given = True
+    except OSError:
+        pass
+    return given
+
+
 def same_workspace(a, b):
     a, b = os.path.abspath(a or '/'), os.path.abspath(b or '/')
     return a == b or a.startswith(b.rstrip('/') + '/') or b.startswith(a.rstrip('/') + '/')
@@ -558,6 +590,8 @@ def cmd_peers(a):
     reg = registry()
     me = find_self(reg, a.self)
     my_id = me.get('sessionId') if me else None
+    if a.unless_given and rules_given(transcript_of(my_id or a.self or '')):
+        return 0
     cwd = os.path.abspath(a.cwd or (me or {}).get('cwd') or os.getcwd())
     prune_spawns(days=7, folder=PROMPT_SOURCE)
     parked = parked_ids()
@@ -3184,8 +3218,12 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
             brief = brief.rstrip('\n') + mail + '\n'
         started = time.time()   # before the launch: a successor can take its role before `claude --bg` returns
         cwd = me.get('cwd') if os.path.isdir(me.get('cwd') or '') else os.getcwd()
+        if on != 'codex' and start_folder(cwd) != cwd:   # a Codex one may write only in the folder it starts in: its parent's
+            header = header.replace('\n\n## Brief\n\n', f'\nYou start in `{start_folder(cwd)}`; {my_name} works in `{cwd}`, so '
+                                    "read a relative path in this brief from there.\n\n## Brief\n\n", 1)
+            cwd = start_folder(cwd)
         kid = {'name': name, 'parent': parent_name, 'parentId': parent_id, 'unattended': unattended,
-               'at': started, 'cwd': me.get('cwd'), 'route': route, 'successor': successor, 'kind': kind,
+               'at': started, 'cwd': cwd, 'route': route, 'successor': successor, 'kind': kind,
                **({'lean': lean} if lean else {})}
         if state:
             kid.update(state=state, successorOf=my_name, successorOfId=me.get('sessionId'),
@@ -3684,6 +3722,19 @@ def launch_bg(cwd, name, prompt, flags=(), config=None):
     if p.returncode != 0 or not m:
         return None, 'claude --bg did not start: ' + short(said, 200)
     return m.group(1), None
+
+
+def start_folder(cwd):
+    """The folder a sub-session of a session in `cwd` starts in: `cwd`, or, when that is a worktree inside a
+    WORKSPACE_LOGINS workspace, the workspace itself. Every login trusts that one, and a worktree on only some: a start
+    there was refused as untrusted and fell back to the default login. The workspace's own hook settings load only
+    there too."""
+    at = os.path.realpath(cwd)
+    for ws in WORKSPACE_LOGINS:
+        root = os.path.realpath(ws)
+        if at.startswith(root + '/') and re.search(r'/\.?worktrees/', at[len(root):] + '/') and os.path.isdir(root):
+            return ws
+    return cwd
 
 
 def panel_for(cwd):
@@ -5943,6 +5994,7 @@ def main():
     ap.add_argument('--self', help='this session (id prefix or ListAgents name); found from the process tree if left out')
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('peers'); p.add_argument('--cwd'); p.add_argument('--all', action='store_true')
+    p.add_argument('--unless-given', action='store_true')   # print nothing while the conversation holds the rules
     p.add_argument('--week', type=float, help='the weekly usage window, percent')
     p = sub.add_parser('receive'); p.add_argument('--from', dest='sender')
     p.add_argument('--busy', type=int, default=0); p.add_argument('--tokens', type=int)

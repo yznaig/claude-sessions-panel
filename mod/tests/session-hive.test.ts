@@ -24,6 +24,12 @@ function world(on: any, answer: (argv: readonly string[]) => { exitCode?: number
   return w
 }
 
+// A session whose context blocks reach this mod, as on every account but an organization's.
+async function begun($: any, on: any) {
+  on('classic.SessionStart', () => ({}))
+  await $.classic.SessionStart({ source: 'startup' })
+}
+
 const ENVELOPE = '<cross-session-message from="uds:/run/x.sock" from-name="api-6a" from-mode="prompting">\nReviewer confirmed: go ahead\n</cross-session-message>'
 const sub = (argv: readonly string[]) => argv[argv.indexOf('--self') + 2]
 
@@ -103,6 +109,7 @@ test('the waiting notes come before the fold, each its own block', async ($, on)
 
 test('with nothing new and nothing waiting, the prompt goes as typed', async ($, on) => {
   const w = world(on, () => ({ stdout: '\n' }))
+  await begun($, on)
   await $.prompt.submit({ text: 'next', wait: false, origin: { kind: 'composer' } } as any)
   expect(w.calls.map(c => sub(c.argv)).sort()).toEqual(['held', 'since'])
   expect(w.submitted[0]!.context).toBeUndefined()
@@ -110,12 +117,14 @@ test('with nothing new and nothing waiting, the prompt goes as typed', async ($,
 
 test('a failed waiting-notes read does not lose the fold', async ($, on) => {
   const w = world(on, argv => (sub(argv) === 'held' ? { exitCode: 1 } : { stdout: FOLD }))
+  await begun($, on)
   await $.prompt.submit({ text: 'next', wait: false, origin: { kind: 'composer' } } as any)
   expect(w.submitted[0]!.context).toEqual([FOLD])
 })
 
 test('a failed fold read does not lose the waiting notes', async ($, on) => {
   const w = world(on, argv => (sub(argv) === 'since' ? { exitCode: 1 } : { stdout: 'notes' }))
+  await begun($, on)
   await $.prompt.submit({ text: 'next', wait: false, origin: { kind: 'composer' } } as any)
   expect(w.submitted[0]!.context).toEqual(['notes'])
 })
@@ -128,6 +137,7 @@ test('a slash command collects neither the waiting notes nor the fold', async ($
 
 test('a prompt from another session does not collect the waiting notes', async ($, on) => {
   const w = world(on, () => ({ stdout: 'notes' }))
+  await begun($, on)
   await $.prompt.submit({ text: 'hi', wait: false, origin: { kind: 'peer' } } as any)
   expect(w.calls).toEqual([])
 })
@@ -157,6 +167,7 @@ test('a source that cannot be stamped does not hold the prompt', async ($, on) =
 
 test('a timer\'s turn carries the crew past the ceiling, and collects neither notes nor fold', async ($, on) => {
   const w = world(on, argv => ({ stdout: sub(argv) === 'crew' ? '[session hive] Past the 350k hand-off ceiling: kid-cc (351k).' : 'x' }))
+  await begun($, on)
   await $.prompt.submit({ text: 'crew look', wait: false, origin: { kind: 'scheduled-trigger' } } as any)
   expect(w.calls.map(c => sub(c.argv))).toEqual(['crew'])
   await $.prompt.submit({ text: '/crew-look', wait: false, origin: { kind: 'scheduled-trigger' }, command: { name: 'crew-look' } } as any)
@@ -178,6 +189,97 @@ test('the first message carries the house rules and the peer list', async ($, on
   const r = await $.prompt.context({ blocks: [{ name: 'currentDate', text: 'today' }] })
   expect(r.blocks.map(b => b.name)).toEqual(['currentDate', 'sessionHive'])
   expect(r.blocks[1]!.text).toContain('work-bb')
+})
+
+// An account of a Team or Enterprise organization: Claude Code seats its sec-default module outermost, and that one
+// continues `prompt.context` and `classic.*` past every mod a person installed, so neither reaches these hooks. The
+// rules then ride with a prompt, the way sec-default leaves open to a person's mods.
+const RULES = '## Other sessions (session hive)'
+const typed = (text: string, more = {}) => ({ text, wait: false, origin: { kind: 'composer' }, ...more }) as any
+const asks = (w: { calls: Call[] }) => w.calls.filter(c => sub(c.argv) === 'peers').map(c => c.argv.includes('--unless-given'))
+const contexts = (w: { submitted: { context?: readonly string[] }[] }) => w.submitted.map(s => (s.context ?? []).filter(c => c.startsWith(RULES)).length)
+
+test('with no early sign that context blocks arrive, the first prompt carries the house rules', async ($, on) => {
+  const w = world(on, argv => ({ stdout: sub(argv) === 'peers' ? `${RULES}\n…` : sub(argv) === 'since' ? '[session hive] Since you last looked: x' : '' }))
+  await $.prompt.submit(typed('go'))
+  expect(w.submitted[0]!.context).toEqual([`${RULES}\n…`, '[session hive] Since you last looked: x'])
+  const argv = w.calls.find(c => sub(c.argv) === 'peers')!.argv.join(' ')
+  expect(argv).toContain('--cwd /work/repo --week 88 --unless-given')
+})
+
+test("where the session's start reached this mod, the context block carries the rules and the prompt none", async ($, on) => {
+  const w = world(on, argv => ({ stdout: sub(argv) === 'peers' ? RULES : '' }))
+  on('classic.SessionStart', () => ({}))
+  on('turn.complete', () => ({ text: '' }))
+  await $.classic.SessionStart({ source: 'startup' } as any)
+  await $.prompt.submit(typed('go'))
+  const ctx = await $.prompt.context({ blocks: [] })
+  expect(ctx.blocks.map(b => b.name)).toEqual(['sessionHive'])
+  await $.turn.complete({ turnId: 't1', reason: 'answer' } as any)
+  await $.prompt.submit(typed('next'))
+  expect(contexts(w)).toEqual([0, 0])
+  expect(asks(w)).toEqual([false])
+})
+
+test('a context block that arrives after the prompt carried the rules adds no second copy, but one after a summary does', async ($, on) => {
+  const w = world(on, argv => ({ stdout: sub(argv) === 'peers' ? RULES : '' }))
+  on('turn.complete', () => ({ text: '' }))
+  await $.prompt.submit(typed('go'))
+  expect((await $.prompt.context({ blocks: [] })).blocks).toEqual([])
+  expect(contexts(w)).toEqual([1])
+  await $.turn.complete({ turnId: 't1', reason: 'answer' } as any)
+  expect((await $.prompt.context({ blocks: [] })).blocks.map(b => b.name)).toEqual(['sessionHive'])
+})
+
+test('later prompts ask hive.py whether the rules are still in the conversation, and carry them only when it prints them', async ($, on) => {
+  let given = false
+  const w = world(on, argv => ({ stdout: sub(argv) === 'peers' && !given ? RULES : '' }))
+  on('turn.complete', () => ({ text: '' }))
+  await $.prompt.submit(typed('go'))
+  await $.prompt.submit(typed('and this, while the first is still running'))
+  given = true
+  await $.turn.complete({ turnId: 't1', reason: 'answer' } as any)
+  await $.prompt.submit(typed('next'))
+  given = false   // a summary took them
+  await $.turn.complete({ turnId: 't2', reason: 'answer' } as any)
+  await $.prompt.submit(typed('after the summary'))
+  expect(contexts(w)).toEqual([1, 0, 0, 1])
+  expect(asks(w)).toEqual([true, true, true])
+})
+
+test("a promised context block that never came, or that hive.py failed on, leaves the rules to the next prompt", async ($, on) => {
+  let fail = true
+  const w = world(on, argv => (sub(argv) === 'peers' ? (fail ? { exitCode: 1 } : { stdout: RULES }) : {}))
+  on('classic.SessionStart', () => ({}))
+  on('turn.complete', () => ({ text: '' }))
+  await $.classic.SessionStart({ source: 'startup' } as any)
+  await $.prompt.submit(typed('go'))
+  expect((await $.prompt.context({ blocks: [] })).blocks).toEqual([])
+  await $.turn.complete({ turnId: 't1', reason: 'answer' } as any)
+  fail = false
+  await $.prompt.submit(typed('next'))
+  expect(contexts(w)).toEqual([0, 1])
+})
+
+test('a prompt that was dropped gave nothing: the next one carries the rules', async ($, on) => {
+  const w = world(on, argv => ({ stdout: sub(argv) === 'peers' ? RULES : '' }))
+  w.drop = 'a secret in the prompt'
+  await $.prompt.submit(typed('go'))
+  w.drop = ''
+  await $.prompt.submit(typed('go again'))
+  expect(contexts(w)).toEqual([1])
+})
+
+test('another session\'s message, a timer and a skill carry the rules when they come first; /compact and /clear do not', async ($, on) => {
+  const w = world(on, argv => ({ stdout: sub(argv) === 'peers' ? RULES : '' }))
+  on('turn.complete', () => ({ text: '' }))
+  const first = async (e: any) => { await $.prompt.submit(e); await $.turn.complete({ turnId: 't', reason: 'answer' } as any) }
+  await first({ text: 'hi', wait: false, origin: { kind: 'peer' } })
+  await first({ text: 'look', wait: false, origin: { kind: 'scheduled-trigger' } })
+  await first(typed('/walk', { command: { name: 'walk', args: '' } }))
+  await first(typed('/compact', { command: { name: 'compact', args: '' } }))
+  await first(typed('/clear', { command: { name: 'clear', args: '' } }))
+  expect(contexts(w)).toEqual([1, 1, 1, 0, 0])
 })
 
 test('a message this session sends is logged', async ($, on) => {

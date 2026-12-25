@@ -41,6 +41,35 @@ let busy = false
 let headless = false
 let turn = ''   // the main loop's running turn: what "once per turn" at its end is counted by
 
+// The house rules and the session list reach a conversation once, by one of two ways. On most accounts it is the
+// `prompt.context` block. On a Team or Enterprise organization's account Claude Code seats its own sec-default module
+// outermost, which continues `prompt.context` and `classic.*` past every mod a person installed and leaves them
+// `prompt.submit`'s added context (its README, "The rows"): there the rules ride with a prompt. The first prompt comes
+// before the block would, so the early sign is `classic.SessionStart`, raised before both and held back with them.
+let blockExpected = false   // the session's start reached this mod: the block will too, in this conversation's first turn
+let blockGiven = false      // it did, so the engine raises it again itself after a summary
+let promptGave = ''         // the session whose running turn began with, or was handed, the rules by a prompt
+
+async function rules($: EngineInterface, ...more: string[]): Promise<string> {
+  return (await hive($, ['peers', '--cwd', await $.session.cwd(), ...(await weekly($)), ...more])).trim()
+}
+
+// The rules for this prompt to carry, or ''. hive.py prints none when the conversation still holds them, read from
+// the transcript: a resume keeps them, a summary takes them.
+async function rulesByPrompt($: EngineInterface, e: { command?: { name: string } }): Promise<string> {
+  if (blockExpected || blockGiven || e.command?.name === 'compact' || e.command?.name === 'clear') return ''
+  const self = await $.session.id()
+  if (promptGave === self) return ''   // the transcript may not hold this turn's prompt yet
+  try {
+    const text = await rules($, '--unless-given')
+    if (text) promptGave = self
+    return text
+  } catch (err) {
+    $.ui.log(`session hive: no peer list (${err})`, { to: 'debug' })
+    return ''
+  }
+}
+
 async function hive($: EngineInterface, args: string[], stdin = '', timeoutMs = 60000): Promise<string> {
   const script = `${$.plugin.root}/skills/session-hive/scripts/hive.py`
   const self = await $.session.id()
@@ -201,14 +230,22 @@ async function watchInbox($: EngineInterface): Promise<void> {
 export const register: Register = on => {
   on('prompt.context', async ($, e, next) => {
     const r = await next(e)
-    if (headless) return r
+    if (headless || promptGave === await $.session.id()) return r
     try {
-      const text = (await hive($, ['peers', '--cwd', await $.session.cwd(), ...(await weekly($))])).trim()
-      if (text) return { ...r, blocks: [...r.blocks, { name: 'sessionHive', text }] }
+      const text = await rules($)
+      if (text) {
+        blockGiven = true
+        return { ...r, blocks: [...r.blocks, { name: 'sessionHive', text }] }
+      }
     } catch (err) {
       $.ui.log(`session hive: no peer list (${err})`, { to: 'debug' })
     }
     return r
+  })
+
+  on('classic.SessionStart', async ($, e, next) => {
+    blockExpected = true
+    return next(e)
   })
 
   on('turn.start', async ($, e, next) => {
@@ -242,6 +279,8 @@ export const register: Register = on => {
     if (!e.agentId) {
       busy = false
       turn = ''   // a Stop outside a main-loop turn is not asked about
+      blockExpected = false   // its turn has passed: from here only a block that came counts
+      promptGave = ''
     }
     return next(e)
   })
@@ -268,16 +307,20 @@ export const register: Register = on => {
   // to it on stdin.
   on('prompt.submit', async ($, e, next) => {
     if (headless) return next(e)
+    const house = rulesByPrompt($, e)   // beside the other reads below
+    const enter = async (blocks: string[]) => {
+      const text = await house
+      const all = [text, ...blocks].filter(Boolean)
+      await stampSource($, e)   // last, so it is fresh when the settings hooks read it
+      const r = await next(all.length ? { ...e, context: [...(e.context ?? []), ...all] } : e)
+      if (text && r.drop !== undefined) promptGave = ''   // it never entered, nor did they
+      return r
+    }
     if (e.origin?.kind === 'scheduled-trigger') {
       // A lead wakes on its own timer too: name its crew sessions past the hand-off ceiling.
-      const crew = (await hive($, ['crew']).catch(() => '')).trim()
-      await stampSource($, e)
-      return next(crew ? { ...e, context: [...(e.context ?? []), crew] } : e)
+      return enter([(await hive($, ['crew']).catch(() => '')).trim()])
     }
-    if (e.command || !isUser(e.origin)) {
-      await stampSource($, e)
-      return next(e)
-    }
+    if (e.command || !isUser(e.origin)) return enter([])
     const read = async (args: string[], what: string, stdin = ''): Promise<string> => {
       try {
         return (await hive($, args, stdin)).trim()
@@ -287,12 +330,10 @@ export const register: Register = on => {
       }
     }
     const cwd = await $.session.cwd()
-    const blocks = (await Promise.all([
+    return enter(await Promise.all([
       read(['held', '--take'], 'waiting notes'),
       read(['since', '--take', '--cwd', cwd], 'since you last looked', e.text ?? ''),
-    ])).filter(Boolean)
-    await stampSource($, e)   // last, so it is fresh when the settings hooks read it
-    return next(blocks.length ? { ...e, context: [...(e.context ?? []), ...blocks] } : e)
+    ]))
   }).catch(($, e, next) => next(e))
 
   on('session.send', async ($, e, next) => {
