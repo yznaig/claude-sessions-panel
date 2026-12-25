@@ -3184,8 +3184,14 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
             brief = brief.rstrip('\n') + mail + '\n'
         started = time.time()   # before the launch: a successor can take its role before `claude --bg` returns
         cwd = me.get('cwd') if os.path.isdir(me.get('cwd') or '') else os.getcwd()
+        if on != 'codex' and start_folder(cwd) != cwd:   # a Codex one may write only in the folder it starts in: its parent's
+            header = header.replace('\n\n## Brief\n\n', f'\nYou start in `{start_folder(cwd)}`, which other sessions share; {my_name} '
+                                    f'works in the worktree `{cwd}`. Read a relative path in this brief or its state file '
+                                    'from there, and carry on its work (edits, git, tests) there or in a worktree of your '
+                                    'own, never in the shared folder.\n\n## Brief\n\n', 1)
+            cwd = start_folder(cwd)
         kid = {'name': name, 'parent': parent_name, 'parentId': parent_id, 'unattended': unattended,
-               'at': started, 'cwd': me.get('cwd'), 'route': route, 'successor': successor, 'kind': kind,
+               'at': started, 'cwd': cwd, 'route': route, 'successor': successor, 'kind': kind,
                **({'lean': lean} if lean else {})}
         if state:
             kid.update(state=state, successorOf=my_name, successorOfId=me.get('sessionId'),
@@ -3684,6 +3690,19 @@ def launch_bg(cwd, name, prompt, flags=(), config=None):
     if p.returncode != 0 or not m:
         return None, 'claude --bg did not start: ' + short(said, 200)
     return m.group(1), None
+
+
+def start_folder(cwd):
+    """The folder a sub-session of a session in `cwd` starts in: `cwd`, or, when that is a worktree inside a
+    WORKSPACE_LOGINS workspace, the workspace itself. Every login trusts that one, and a worktree on only some: a start
+    there was refused as untrusted and fell back to the default login. The workspace's own hook settings load only
+    there too."""
+    at = os.path.realpath(cwd)
+    for ws in WORKSPACE_LOGINS:
+        root = os.path.realpath(ws)
+        if at.startswith(root + '/') and re.search(r'/\.?worktrees/', at[len(root):] + '/') and os.path.isdir(root):
+            return ws
+    return cwd
 
 
 def panel_for(cwd):

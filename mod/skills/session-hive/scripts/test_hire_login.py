@@ -92,6 +92,29 @@ class Spawned(unittest.TestCase):
         r = self.spawn('carry-on', '--successor')
         self.assertEqual(r.get('configDir'), self.folders['hire-max2'], r)
 
+    def test_a_session_in_a_worktree_starts_its_own_in_the_workspace_and_names_its_folder(self):
+        self.readings(hire_max1=(0.1, 0.0, 90), hire_max2=(0.5, 0.1, 20), hire_seat=(0.2, 0.0, 40))
+        for i, tree in enumerate(('docs/pass-off/.claude/worktrees/desk-9', '.claude/worktrees/x/apps', '.worktrees/x')):
+            there = os.path.join(self.hire, tree)
+            os.makedirs(there)
+            self.me = self.register(os.getpid(), 'me-0001', 'work-aa', there)
+            for kind in ('errand', 'sit-down'):
+                r = self.spawn(f'{kind}-{i}', '--kind', kind)
+                self.assertEqual((r['action'], self.spawns()[-1]['cwd']), ('started', self.hire), r)
+                self.assertIn(f'You start in `{self.hire}`, which other sessions share; work-aa works in the worktree `{there}`', self.spawns()[-1]['argv'][-1])
+            self.assertEqual(self.spawn(f'next-{i}', '--successor')['action'], 'started')
+            self.assertEqual(self.spawns()[-1]['cwd'], self.hire)
+
+    def test_any_other_folder_is_where_its_sub_sessions_start(self):
+        self.readings(hire_max1=(0.1, 0.0, 90))
+        other = os.path.join(self.home, 'other', '.claude', 'worktrees', 'x')
+        os.makedirs(other)
+        for i, there in enumerate((self.hire, os.path.join(self.hire, 'docs'), other)):
+            self.me = self.register(os.getpid(), 'me-0001', 'work-aa', there)
+            self.spawn(f'look-{i}')
+            self.assertEqual(self.spawns()[-1]['cwd'], there)
+            self.assertNotIn('You start in', self.spawns()[-1]['argv'][-1])
+
     def test_a_full_week_or_five_hour_window_passes_the_start_on(self):
         self.readings(hire_max1=(0.1, 0.0, 90), hire_max2=(0.95, 0.0, 20), hire_seat=(0.2, 0.5, 40))
         self.assertEqual(self.spawn('look-into-it').get('configDir'), self.folders['hire-max1'])
