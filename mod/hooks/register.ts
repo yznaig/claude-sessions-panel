@@ -157,6 +157,18 @@ async function stampSource($: EngineInterface, e: { text: string; origin?: { kin
   }
 }
 
+// Which turn runs and whether its Stop reached this mod, for the settings Stop hook that asks `turn-end` where it
+// can't (turn_end_hook.py: an organization's account keeps `classic.Stop` from an installed mod).
+async function stampTurn($: EngineInterface, heard: boolean): Promise<void> {
+  if (headless) return
+  try {
+    const home = await $.env.get('HOME')
+    if (home) await $.fs.write(`${home}/.claude/session-hive/turn/${await $.session.id()}.json`, JSON.stringify({ turn, heard }) + '\n')
+  } catch (err) {
+    $.ui.log(`session hive: the turn not stamped (${err})`, { to: 'debug' })
+  }
+}
+
 function isUser(origin: { kind: string } | undefined): boolean {
   return !origin || origin.kind === 'composer' || origin.kind === 'bridge'
 }
@@ -273,6 +285,7 @@ export const register: Register = on => {
     if (!e.agentId) {
       busy = true
       turn = e.turnId
+      await stampTurn($, false)
     }
     return next(e)
   })
@@ -282,6 +295,7 @@ export const register: Register = on => {
   // other hook, is left alone, and hive.py answers once per turn, so a session that was told is never told in a
   // loop. A failed check lets the turn end.
   on('classic.Stop', async ($, e, next) => {
+    await stampTurn($, true)   // before the settings hooks beneath run: this Stop is answered here
     const r = await next(e)
     if (headless || e.stop_hook_active || !turn || r.preventContinuation) return r
     try {
