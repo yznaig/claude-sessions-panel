@@ -58,7 +58,9 @@
   promise TEXT                    record one job this session's chain owes (one to a promise); prints its id. With
                                   --done "Done: ID PROOF" closes one as a hand-off's done line does; --take ID
                                   takes on one another session holds
-  promises [--all]                what this session's chain still owes; with --all, everyone's, and who holds it
+  promises [--all]                what this session's chain still owes; with --all, everyone's, who holds it, and which
+                                  nobody has (every session that held it ended, and its workspace has no Desk to take
+                                  it: any session's turn end places the others, place_promises)
   note   TEXT                     one line of fact for other sessions' folds, in place of an FYI message
   crew                            for a lead (a desk role or HIRE's kit lead): its live crew sessions past the hand-off
                                   ceiling; prints nothing when there is none (also in receive, since, wake, spawn)
@@ -403,16 +405,19 @@ def find_self(reg, given=None):
 def parked_ids():
     """Sessions marked Parked in the Claude Sessions panel (right-click a row): never woken.
     A panel folder is only grouping."""
-    out = set()
+    return {row.get('id') for row in panel_rows() if row.get('parked')}
+
+
+def panel_rows():
+    """Every row the Claude Sessions panel saved, whichever window's."""
+    out = []
     for f in glob.glob(os.path.join(SNAPSHOTS, '*.json')):
         try:
             with open(f) as fh:
                 sn = json.load(fh)
         except (OSError, ValueError):
             continue
-        for row in sn.get('rows') or []:
-            if isinstance(row, dict) and row.get('parked'):
-                out.add(row.get('id'))
+        out += [row for row in (sn.get('rows') if isinstance(sn, dict) else None) or [] if isinstance(row, dict)]
     return out
 
 
@@ -764,13 +769,14 @@ def carried_on_ids(jobs, since):
 
 
 _INDEX = {}
-INDEX_DIRS = ('"dir": "closed"', '"dir": "done"', '"dir": "paused"', '"dir": "cleared"', '"dir": "notice"')
+INDEX_DIRS = ('"dir": "closed"', '"dir": "done"', '"dir": "paused"', '"dir": "cleared"', '"dir": "notice"', '"dir": "passed"')
 
 
 def log_index():
     """One pass over the hive log, kept for this process while the log is unchanged: `closed` {session id: when the
     hive last closed it}, `marks` {session id: its mark as mark_of reads it (a crew hand-off's holds)}, `paused`
-    {session id: its newest paused record}, `notices` {(kind, session id)} already given."""
+    {session id: its newest paused record}, `notices` {(kind, session id)} already given, `placed` {promise id: the
+    record that placed it when every session that held it had ended, until its new holder was told}."""
     try:
         st = os.stat(LOG)
         key = (st.st_size, st.st_mtime_ns)
@@ -778,7 +784,7 @@ def log_index():
         key = None
     if key is not None and _INDEX.get('key') == key:
         return _INDEX
-    closed, latest, handed, notices = {}, {}, {}, set()
+    closed, latest, handed, notices, placed = {}, {}, {}, set(), {}
     try:
         with open(LOG, errors='replace') as f:
             for l in f:
@@ -802,10 +808,14 @@ def log_index():
                         handed[sid] = r
                 elif d == 'notice' and isinstance(r.get('about'), str):
                     notices.add((r.get('kind'), r['about']))
+                    if r.get('kind') == PLACED:
+                        placed.pop(r['about'], None)
+                elif d == 'passed' and r.get('ended') and isinstance(r.get('ids'), list):
+                    placed.update((i, r) for i in r['ids'])
     except OSError:
         pass
     _INDEX.clear()
-    _INDEX.update(key=key, closed=closed, marks={**latest, **handed}, notices=notices)
+    _INDEX.update(key=key, closed=closed, marks={**latest, **handed}, notices=notices, placed=placed)
     return _INDEX
 
 
@@ -870,15 +880,9 @@ def asleep_sessions(reg, cwd):
             kind = f"{k['kind']} " if k.get('kind') in KINDS else ''
             wanted.append((k['bgId'], f"{'successor' if k.get('successor') else kind + 'sub-session'} of "
                                       f"{k.get('parent')}", k.get('cwd'), k.get('name')))
-    for f in glob.glob(os.path.join(SNAPSHOTS, '*.json')):
-        try:
-            with open(f) as fh:
-                sn = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        for row in (sn.get('rows') if isinstance(sn, dict) else None) or []:
-            if isinstance(row, dict) and row.get('retired') and isinstance(row.get('id'), str):
-                wanted.append((row['id'][:8], 'background session', row.get('cwd'), row.get('name')))
+    for row in panel_rows():
+        if row.get('retired') and isinstance(row.get('id'), str):
+            wanted.append((row['id'][:8], 'background session', row.get('cwd'), row.get('name')))
     wanted = [w for w in wanted if by_short.get(w[0]) and not (cwd and not same_workspace(w[2], cwd))]
     if not wanted:
         return []
@@ -1647,16 +1651,21 @@ def ceiling_block(lines):
 
 def crew_block(session_id, held=None, reg=None):
     """For a session that leads a crew (a desk role or one on LEAD_ROLES): ceiling_block, and, once per crew session,
-    login_block; else None."""
+    login_block. For any session, once, the promises placed with it (placed_block). None when there is nothing."""
     held = roles_of(session_id) if held is None else held
+    try:
+        placed = placed_block(session_id, held)
+    except Exception as e:   # as below; it is told at the next
+        print(f'hive.py: the promises of ended sessions were not read ({e})', file=sys.stderr)
+        placed = None
     if not lead_role(held):
-        return None
+        return placed
     try:
         login = login_block(session_id, held, reg)
     except Exception as e:   # a wake, a spawn and a delivery go on without it
         print(f'hive.py: the crew logins were not read ({e})', file=sys.stderr)
         login = None
-    blocks = [b for b in (ceiling_block(over_ceiling(session_id, held, reg)), login) if b]
+    blocks = [b for b in (ceiling_block(over_ceiling(session_id, held, reg)), login, placed) if b]
     return '\n'.join(blocks) or None
 
 
@@ -2631,13 +2640,179 @@ def cmd_promises(a):
     with promises.opened(PROMISES) if a.all else my_ledger(writer(a)) as got:
         ledger = got if a.all else got[0]
         owed = [p for p in ledger.found.values() if not p.closed] if a.all else ledger.owed(got[1])
+    look = Standing(ledger) if a.all and owed else None
     for p in owed:
         now = list(dict.fromkeys(h['name'] or h['id'] for h in p.holders[1:]))
-        print(promises.row(p) + (f" (with {', '.join(now)})" if a.all and now else ''))
+        print(promises.row(p) + (f" (with {', '.join(now)})" if a.all and now else '')
+              + (' · nobody has it: every session that held it has ended' if look and look.stranded(p) else ''))
     broken = [x for x in (ledger.damaged and f"lines {', '.join(map(str, ledger.damaged))} of {PROMISES}", role_trouble()) if x]
     if broken:
         print('Could not be read: ' + '; '.join(broken), file=sys.stderr)
     return 1 if broken else 0
+
+
+# ---------- what an ended session still owes (e1225-04) ----------
+
+PLACED = 'promise'   # the `notice` that its new holder was told of one
+
+
+class Standing:
+    """Whether a session can still do what it promised, by what the hive goes by elsewhere: the registry, its job
+    (`retired`), its mark, the `closed` record and the panel's rows. Read once, so one sweep judges all by one picture;
+    `ledger` is read under its lock."""
+
+    def __init__(self, ledger):
+        self.ledger, self.reg, self.jobs = ledger, registry(), job_files()
+        self.rows, self.kids, self.panel = every_line(LOG), children(), panel_rows()
+        self.live = {r.get('sessionId') for r in self.reg.values()} - {None}
+        self.names = {r.get('name') for r in self.reg.values()} - {None}
+        self.started = {r['token']: r['toId'] for r in ledger.handed if r.get('token')}
+        # reopened by the user, a session has a new id only its own transcript ties to the old one
+        self.woken = list(dict.fromkeys(wakes_known(self.rows, self.kids) + [
+            x for i in self.live for x in known_as({'sessionId': i}, [], []).woken]))
+        self.can, self.holds = {}, {}
+
+    def kid(self, holder):
+        """The children.json record of a promise's holder, or None."""
+        sid, token = self.id_of(holder), holder['token']
+        return next((k for k in self.kids if promises.same_id(k.get('sessionId'), sid) or promises.same_id(k.get('bgId'), sid)
+                     or (token and k.get('token2') == token)), None)
+
+    def id_of(self, holder):
+        sid = holder['id'] or self.started.get(holder['token'])
+        if not sid and holder['token']:      # its start was cut short before the ledger said who it is
+            k = next((k for k in self.kids if k.get('token2') == holder['token']), {})
+            sid = k.get('sessionId') or k.get('bgId')
+        return sid
+
+    def keeps(self, holder):
+        """Whether this holder of a promise can still do it."""
+        sid = self.id_of(holder)
+        if sid:
+            return self.can_act(sid, holder['name'])
+        start = self.ledger.handing.get(holder['token']) or {}
+        return holder['name'] in self.names or time.time() - (start.get('at') or 0) < STARTING_SECONDS
+
+    def can_act(self, sid, name=None):
+        if sid not in self.can:
+            self.can[sid] = self._can_act(sid, name)
+        return self.can[sid]
+
+    def _can_act(self, sid, name):
+        who = known_as({'sessionId': sid, 'name': name}, [], [])
+        who.woken = list(dict.fromkeys(who.woken + self.woken))
+        ids = who.all_ids()
+        its = lambda x: any(promises.same_id(x, i) for i in ids)
+        shown = [r for r in self.panel if its(r.get('id'))]
+        if any(its(i) for i in self.live) or any(r.get('parked') for r in shown):
+            return True
+        index = log_index()
+        mark = max((m for i, m in index['marks'].items() if its(i)), key=lambda m: m.get('at', 0), default={})
+        if mark.get('dir') == 'done' or self.ledger.handed_on(who):
+            return False      # finished or handed on: whoever it left its promises with is asked in turn
+        jobs = [st for _, st in self.jobs if its(st.get('sessionId'))]
+        paths = [p for i in ids for p in glob.glob(os.path.join(HOME, '.claude*', 'projects', '*', glob.escape(i) + '*.jsonl'))]
+        last = max([when_ts(st.get('updatedAt') or '') or 0 for st in jobs] + [last_turn_at(p) for p in paths]
+                   + [k.get('at') or 0 for k in self.kids if its(k.get('sessionId')) or its(k.get('bgId'))], default=0)
+        if any(its(i) and at >= last - MOVED_ON_S for i, at in index['closed'].items()):
+            return False
+        if any(st.get('state') == 'working' or retired(st, self.live, jobs=self.jobs) for st in jobs):
+            return True      # auto-resume runs the first again; the second is asleep
+        if any(r.get('state') == 'asleep' or r.get('retired') for r in shown):
+            return True
+        quiet = time.time() - last      # a row that is only not running: a restart, till ASLEEP_DAYS say nobody came back
+        return quiet < (ASLEEP_DAYS * 86400 if any(r.get('state') != 'closed' for r in shown) else STARTING_SECONDS)
+
+    def holder(self, role):
+        """(name, id, the role's record) of who holds a role now and can still act, or None."""
+        key = promises.role_tuple(role)
+        if key not in self.holds:
+            held = role.get('workspace') and role.get('area') and role.get('role') and current_holder(argparse.Namespace(
+                **{k: role[k] for k in ('workspace', 'area', 'role')}))
+            sid = held and held.get('fromId')
+            self.holds[key] = ((live_name(sid) or held.get('from') or sid[:8], sid, held)
+                               if sid and self.can_act(sid, held.get('from')) else None)
+        return self.holds[key]
+
+    def stranded(self, p):
+        """Whether every session that answers for a promise has ended, the holders of its roles among them."""
+        return not (any(self.holder(r) for h in p.holders for r in h['roles']) or any(self.keeps(h) for h in reversed(p.holders)))
+
+    def goes_to(self, p):
+        """Who a stranded promise goes to, as `holder` has it: the holder of a role an ended session worked for, the newest
+        first, else the Desk of the workspace it was recorded in; None where nobody holds either."""
+        for h in reversed(p.holders):
+            to = self.holder((self.kid(h) or {}).get('route') or {})
+            if to:
+                return to
+        desks = [r for r in roles_in(self.rows) if desk_role([r]) and is_the_desk(r) and p.where
+                 and (os.path.abspath(p.where) + '/').startswith(os.path.abspath(r['workspace']).rstrip('/') + '/')]
+        return next(filter(None, map(self.holder, sorted(desks, key=lambda r: -len(r['workspace'])))), None)
+
+
+def is_the_desk(r):
+    """Whether a desk role is its workspace's own Desk, and not one of an area in it: HIRE's is area hire of ~/hire."""
+    return bool(r.get('workspace')) and (r.get('area') or '').lower() == os.path.basename(os.path.abspath(r['workspace'])).lower()
+
+
+def promise_sweep_due():
+    """Once per SWEEP_SECONDS for all sessions together. Two that ask at one moment both go: the ledger's lock sees to that."""
+    stamp = os.path.join(CLOSING, 'promise-sweep')
+    with contextlib.suppress(OSError):
+        if time.time() - os.path.getmtime(stamp) < SWEEP_SECONDS:
+            return False
+    os.makedirs(CLOSING, exist_ok=True)
+    with open(stamp, 'w') as f:
+        f.write(str(time.time()))
+    return True
+
+
+def place_promises():
+    """Every open promise whose sessions have all ended goes to a session that can do it (`Standing.goes_to`), under its
+    role, so that role's next holder has it too. A look without the ledger's lock comes first, since it takes seconds and
+    mostly finds nothing; what it finds is looked at again and written under the lock, and a promise with a holder who can
+    act is left alone, so a second run finds nothing to do. Nothing on files that can't say who holds which role or was
+    woken."""
+    def stranded(ledger, ids=None):
+        still = [p for p in ledger.found.values() if not p.closed and (ids is None or p.id in ids)]
+        look = Standing(ledger) if still else None
+        return look, [p for p in still if look.stranded(p) and look.goes_to(p)]
+    if role_trouble():
+        return
+    ids = {p.id for p in stranded(promises.Ledger(PROMISES))[1]}
+    if not ids:
+        return
+    with promises.opened(PROMISES) as ledger:
+        look, still = stranded(ledger, ids)
+        moves = {}
+        for p in still:
+            to, was = look.goes_to(p), p.holders[-1]
+            moves.setdefault((was['name'], look.id_of(was), to[1]), (to, []))[1].append(p)
+        for (name, sid, _), (to, owed) in moves.items():
+            by = {'from': name or '?', **({'fromId': sid} if sid else {}), 'workspace': os.path.abspath(owed[0].where or to[2]['workspace'])}
+            ledger.add(ledger.passing(owed, to[0], to[1], by, role_fields([to[2]])))
+            ids = [p.id for p in owed]
+            append(LOG, {'at': time.time(), 'dir': 'passed', **by, 'ended': True, 'to': to[0], 'toId': to[1], 'role': role_fields([to[2]])[0],
+                         'ids': ids, 'first': f"{len(ids)}: {', '.join(ids)}"})
+
+
+def placed_block(session_id, held):
+    """What a session reads, once, of the promises placed with it or with a role it holds (place_promises), or None. Said
+    under the ledger's lock and written down there, so it is said once whoever asks; one closed meanwhile is not said."""
+    roles = {promises.role_tuple(r) for r in held}
+    its = lambda: [i for i, r in log_index()['placed'].items() if promises.role_tuple(r.get('role') or {}) in roles]
+    if not its():
+        return None
+    with promises.opened(PROMISES) as ledger:
+        new = [ledger.found[i] for i in its() if i in ledger.found]
+        for p in new:
+            append(LOG, {'at': time.time(), 'dir': 'notice', 'kind': PLACED, 'about': p.id, 'toId': session_id})
+    owed = [p for p in new if not p.closed]
+    if not owed:
+        return None
+    return ('[session hive] Yours now: the sessions that promised these ended with nobody to do them. Each is open until a done '
+            'line closes it (`hive.py promise --done "Done: <id> <proof>"`); `hive.py promises` lists them. Said once.\n'
+            + '\n'.join(promises.row(p) for p in owed))
 
 
 def map_at_spawn(me, state, text):
@@ -4822,7 +4997,7 @@ SWEEP_SECONDS = 600   # a session's turn ends start the lead's crew sweep at mos
 def start_crew_sweep(me):
     """At a turn's end: starts `crew-sweep` for this session, detached, at most once per SWEEP_SECONDS. Nothing is read
     here, so the Stop hook never waits on the log or the job files; the sweep finds out whether this session leads a
-    crew."""
+    crew, and, for whichever session is first in ten minutes, places what ended sessions still owe."""
     import subprocess
     stamp = os.path.join(CLOSING, 'sweep-' + re.sub(r'[^A-Za-z0-9-]', '_', me.get('sessionId') or ''))
     try:
@@ -4843,9 +5018,15 @@ def cmd_crew_sweep(a):
     """A lead's finished asleep crew (e1210-17 C): each asleep crew session of its lead role (LEAD_ROLES) whose newest
     mark is its final debrief or a crew hand-off is closed (close_asleep, with its full check), as a crew successor
     closes the session it took over from (e1208-24). Not again within ten minutes of the last try, nor ever once a try
-    found the user typed to it. Prints the names it closed."""
+    found the user typed to it. Prints the names it closed. Any session's also places what ended sessions still owe
+    (place_promises), before it."""
     reg = registry()
     me = find_self(reg, a.self)
+    if me and promise_sweep_due():
+        try:
+            place_promises()
+        except Exception as e:   # the crew's sweep goes on without it; the next one tries again
+            print(f'hive.py: the promises of ended sessions were not placed ({type(e).__name__}: {e})', file=sys.stderr)
     key = held_key(roles_of(me.get('sessionId')), LEAD_ROLES) if me else None
     if not key:
         return 0
@@ -5660,6 +5841,8 @@ def fold_line(r):
         over = r.get('overCeiling')
         what = (f"spawn {who} started {to}: {f('first', 100)}"
                 + (f" · past the {kilo(CEILING_TOKENS)} ceiling: {short(', '.join(over), 90)}" if over else ''))
+    elif k == 'passed' and r.get('ended'):
+        what = f"promises of {who}, which ended, went to {to}: {f('first', 110)}"
     elif k == 'passed':
         what = f"promises {who} passed on to {to}: {f('first', 110)}"
     elif k == 'closed':
@@ -5926,6 +6109,8 @@ def cmd_since(a):
             continue   # this session's own doing is not news to it
         if r.get('dir') in ('out', 'moved') and r.get('to') == my_name:
             continue   # a message to this session reaches it anyway
+        if r.get('dir') == 'passed' and r.get('ended') and r.get('toId') == my_id:
+            continue   # placed_block tells it, whole
         line = fold_line(r)
         if line:
             (news if here else wide).append((r.get('at', 0), line))
