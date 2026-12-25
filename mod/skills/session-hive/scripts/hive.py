@@ -62,8 +62,8 @@
   note   TEXT                     one line of fact for other sessions' folds, in place of an FYI message
   crew                            for a lead (a desk role or HIRE's kit lead): its live crew sessions past the hand-off
                                   ceiling; prints nothing when there is none (also in receive, since, wake, spawn)
-  turn-end --turn ID [--tokens N] for the Stop hook, at each turn's end: what sends the holder of HIRE's desk role
-                                  (TURN_END_HANDOFF) back to hand off when the turn ends past 250k with no successor
+  turn-end --turn ID [--tokens N] for the Stop hook, at each turn's end: what sends the holder of HIRE's desk role past
+                                  250k, or its kit lead at 350k (TURN_END_HANDOFF), back to hand off with no successor
                                   started, naming the rule's exception; nothing otherwise, and once per turn
   addressed --to NAME|ADDR       for a message about to be sent (text on stdin): when NAME handed its role or its
                                   work to another session, prints {"action": "refuse", "holder", "message"} and logs
@@ -244,8 +244,13 @@ DEFAULT_CONFIG = os.path.join(HOME, '.claude')
 SHARED_REGISTRY = os.path.join(DEFAULT_CONFIG, 'sessions')
 READINGS = os.path.join(HIVE, 'usage')   # <config folder name>.json: a login's latest five-hour and weekly readings
 READING_FRESH_SECONDS = 30 * 60          # an older reading says nothing about whether to wake a session on that login
-TURN_END_HANDOFF = {         # (workspace, area, role): its holder is told to hand off as a turn ends past HANDOFF_TOKENS (e1130-88)
-    (os.path.expanduser('~/hire'), 'hire', 'desk'): 'docs/pass-off/sessions/session-rules.md, The Desk (e1130-88)',
+TURN_END_HANDOFF = {         # (workspace, area, role): (from how many tokens its holder is told to hand off as a turn ends, the rule)
+    (os.path.expanduser('~/hire'), 'hire', 'desk'): (
+        HANDOFF_TOKENS, 'docs/pass-off/sessions/session-rules.md, The Desk (e1130-88)'),
+    # at the ceiling, not 250k: a kit lead's rule has it finish its thread past 250k. Ten ran past 400k on 12-23 and
+    # 12-24 and held 31 of their crew's messages (e1224-29)
+    (os.path.expanduser('~/hire'), 'runner', 'kit-lead'): (
+        CEILING_TOKENS, 'docs/pass-off/sessions/session-rules.md, Hands off (e1120-38)'),
 }
 TURN_ENDS = os.path.join(HIVE, 'turn-ends.ndjson')   # one line per telling: the session, the turn, its context size
 TURN_END_KEEP_SECONDS = 14 * 86400   # a telling older than this is dropped at the next one (a retro reads two weeks)
@@ -1663,13 +1668,13 @@ def cmd_crew(a):
     return 0
 
 
-def turn_end_text(tokens, role, rule, typed):
-    """What a role holder on TURN_END_HANDOFF reads as its turn ends past HANDOFF_TOKENS with no successor started.
+def turn_end_text(tokens, role, mark, rule, typed):
+    """What a role holder on TURN_END_HANDOFF reads as its turn ends past its `mark` with no successor started.
     `typed`: seconds since this session's last prompt from the user's side (`since --take` stamps it: what they
     typed, or the brief a spawn started it with), when known: what "at the keyboard" is judged by."""
     last = (f" (this session's last prompt from their side, typed or its starting brief, came {ago(typed)} ago)"
             if typed is not None else '')
-    return (f"[session hive] This turn is ending at {kilo(tokens)} of context, past the {kilo(HANDOFF_TOKENS)} mark, "
+    return (f"[session hive] This turn is ending at {kilo(tokens)} of context, past the {kilo(mark)} mark, "
             f"and this session holds the {role.get('role')} role for {role.get('area')} with no successor started. "
             "Hand off now, before the turn ends: don't wait for the user's reply. The one exception: the user is at "
             f"the keyboard and one word from them answers your question{last}; then end the turn as you were. To "
@@ -1679,7 +1684,7 @@ def turn_end_text(tokens, role, rule, typed):
 
 def cmd_turn_end(a):
     """For the Stop hook, at each turn's end: prints what sends a role holder on TURN_END_HANDOFF back to hand off
-    (past HANDOFF_TOKENS, no successor started), else nothing. Nothing a second time for one turn: the telling is
+    (past its mark there, no successor started), else nothing. Nothing a second time for one turn: the telling is
     written down first, so a session that was told is never sent back again by it."""
     reg = registry()
     me = find_self(reg, a.self) or {}
@@ -1695,9 +1700,9 @@ def cmd_turn_end(a):
     except Exception:
         pass
     tokens = a.tokens or context_tokens(transcript_of(sid))
-    if not tokens or tokens < HANDOFF_TOKENS:
+    if not tokens or tokens < min(mark for mark, _ in TURN_END_HANDOFF.values()):
         return 0
-    role = next((r for r in roles_of(sid) if role_key(r, TURN_END_HANDOFF)), None)
+    role = next((r for r in roles_of(sid) if (k := role_key(r, TURN_END_HANDOFF)) and tokens >= TURN_END_HANDOFF[k][0]), None)
     if not role or any(k.get('successorOfId') == sid for k in children()):
         return 0
     if any(t.get('sessionId') == sid and t.get('turn') == a.turn for t in read_lines(TURN_ENDS)):
@@ -1716,7 +1721,7 @@ def cmd_turn_end(a):
     with open(tmp, 'w') as f:
         f.write(''.join(json.dumps(t) + '\n' for t in told))
     os.replace(tmp, TURN_ENDS)
-    print(turn_end_text(tokens, role, TURN_END_HANDOFF[role_key(role, TURN_END_HANDOFF)], typed))
+    print(turn_end_text(tokens, role, *TURN_END_HANDOFF[role_key(role, TURN_END_HANDOFF)], typed))
     return 0
 
 

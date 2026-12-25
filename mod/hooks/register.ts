@@ -219,7 +219,7 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // A turn's end: the holder of HIRE's desk role past 250k with no successor started is sent back once to hand
+  // A turn's end: the holder of HIRE's desk role past 250k, or its kit lead at 350k, with no successor started is sent back once to hand
   // off (hive.py `turn-end` decides and words it; e1130-88). A Stop that was already sent back, by this or any
   // other hook, is left alone, and hive.py answers once per turn, so a session that was told is never told in a
   // loop. A failed check lets the turn end.

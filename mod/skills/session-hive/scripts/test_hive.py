@@ -2583,11 +2583,25 @@ class Hive(unittest.TestCase):
         self.assertEqual(self.turn_end(100_000, flag=249_999), '')
         self.assertIn('Hand off now', self.turn_end(100_000, turn='t2', flag=250_000))
 
-    def test_only_the_holder_of_hires_desk_role_is_told_at_turn_end(self):
-        self.assertEqual(self.turn_end(262_000), '', 'no role')
+    def test_hires_kit_lead_is_told_at_turn_end_from_350k_and_not_before(self):
+        self.hold('me-0001', 'kit-lead-9', role='kit-lead', area='runner')
+        self.assertEqual(self.turn_end(100_000, flag=262_000), '', 'past 250k it finishes its thread first')
+        self.assertEqual(self.turn_end(100_000, flag=349_999), '')
+        said = self.turn_end(100_000, turn='t2', flag=350_000)
+        self.assertTrue(said.startswith('[session hive] This turn is ending at 350k of context, past the 350k mark'), said)
+        self.assertIn('holds the kit-lead role for runner with no successor started', said)
+        self.assertIn('docs/pass-off/sessions/session-rules.md, Hands off (e1120-38)', said)
+        self.assertEqual(self.turn_end(100_000, turn='t2', flag=351_000), '', 'once per turn')
+
+    def test_a_session_holding_both_roles_is_told_at_the_desks_mark(self):
         self.hold('me-0001', 'work-aa', role='kit-lead', area='runner')
+        self.hold('me-0001', 'work-aa')
+        self.assertIn('past the 250k mark, and this session holds the desk role', self.turn_end(100_000, flag=262_000))
+
+    def test_only_the_holder_of_a_told_role_is_told_at_turn_end(self):
+        self.assertEqual(self.turn_end(262_000), '', 'no role')
         self.hold('me-0001', 'work-aa', workspace='/work/repo')
-        self.assertEqual(self.turn_end(262_000), '', "HIRE's kit lead, and another workspace's Desk")
+        self.assertEqual(self.turn_end(262_000), '', "another workspace's Desk")
         self.hold('peer-0002', 'work-bb')
         self.assertEqual(self.turn_end(262_000), '', 'another session holds the role')
         self.assertIn('Hand off now', self.turn_end(262_000, who='peer-0002'))
