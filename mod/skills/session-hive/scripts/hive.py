@@ -64,7 +64,8 @@
   promises [--all]                what this session's chain still owes; with --all, everyone's, who holds it, and which
                                   nobody has (every session that held it ended, and its workspace has no Desk to take
                                   it: any session's turn end places the others, place_promises)
-  note   TEXT                     one line of fact for other sessions' folds, in place of an FYI message
+  note   TEXT                     one line of fact for other sessions' folds, in place of an FYI message; from a script,
+                                  `hive.py --script NAME note TEXT`, run in the workspace it is for
   crew                            for a lead (a desk role or HIRE's kit lead): its live crew sessions past the hand-off
                                   ceiling; prints nothing when there is none (also in receive, since, wake, spawn)
   turn-end --turn ID [--tokens N] for the Stop hook (the mod's, or turn_end_hook.py where the mod gets none), at each
@@ -78,7 +79,9 @@
                                   transcript (a successor's spawn record names its predecessor's): its first step
   wake   --to NAME [--usage N]    for a message about to go to a session that is not live (text on stdin): when
                                   Claude Code retired it at its prompt (a `claude --bg` job left an hour), resume it
-                                  with the message as its prompt, once, within the wake limits; else it waits
+                                  with the message as its prompt, once, within the wake limits; else it waits.
+                                  A script runs `hive.py --script NAME wake --to X`: that reaches a live X too, and
+                                  a "hold" is kept for X, never to be sent again
   check  [--to NAME]              for a message about to be sent (text on stdin): refuses a final debrief while
                                   this session has a background task open, naming each
   done                            mark this session ready to close again after follow-up work (same check)
@@ -1059,17 +1062,26 @@ def wake(a, text):
     """The answer for a message about to go to a session Claude Code can't reach: a retired one, or a Codex one:
     {"action": "none"} (not a retired background session: send it as addressed), {"action": "woke", "job"} (it was
     resumed with the message as its prompt), {"action": "live"} (another message just woke it and it is up: send it
-    as addressed), or {"action": "hold", "reason"} (left asleep: the message waits for it)."""
+    as addressed), or {"action": "hold", "reason"} (left asleep: the message waits for it).
+
+    With --script NAME the caller is a script, which can't send anything as addressed: a live session gets the message
+    here, through its inbox (to_claude, with the holds any message meets), so the answer is "woke" or "hold" and "none"
+    means that nobody has the name. The send hook never passes it: it sends on "none" and "live" itself, and the
+    session would get two."""
     reg = registry()
-    me = find_self(reg, a.self) or {}
-    sender = me.get('name') or a.self or 'another session'
+    me = {} if a.script else find_self(reg, a.self) or {}
+    sender = a.script or me.get('name') or a.self or 'another session'
     named = name_of_socket(a.to, reg) or (None if a.to.startswith('uds:') else a.to)
     theirs = next((r for r in reg.values() if on_codex(r) and r['name'] == named), None)
     if theirs:
         return to_codex(theirs, sender, text)
     crew = crew_route(named, reg) if named else None
-    if crew:
+    if crew and not (a.script and crew[0]):
         return hold_for_successor(named, crew[1], sender, text, reg)
+    if a.script:   # the one it names, or the one carrying a closed crew session's work
+        rec = crew[0] if crew else next((r for r in reg.values() if named and r.get('name') == named), None)
+        if rec:
+            return (to_codex if on_codex(rec) else to_claude)(rec, sender, text)
     st = retired_named(named, reg) if named else None
     if not st:
         return {'action': 'none'}
@@ -1110,8 +1122,9 @@ def wake(a, text):
         if outcome == 'settling':
             deadline = time.time() + WAKE_LIVE_SECONDS
             while time.time() < deadline:
-                if any(r.get('name') == named for r in registry().values()):
-                    return {'action': 'live'}
+                up = next((r for r in registry().values() if r.get('name') == named), None)
+                if up:
+                    return to_claude(up, sender, text) if a.script else {'action': 'live'}
                 time.sleep(1)
             reason = 'another message is waking it and it has not come up yet'
         else:
@@ -1422,7 +1435,10 @@ def writer(a):
 
 
 def stamp_of(me, a):
-    """The fields every record this session writes carries: who wrote it and the workspace it was in."""
+    """The fields every record this session writes carries: who wrote it and the workspace it was in. A script's
+    (--script) is the folder it ran in."""
+    if getattr(a, 'script', None):
+        return {'from': a.script, 'fromId': 'script:' + a.script, 'workspace': os.path.abspath(os.getcwd())}
     return {'from': me.get('name', a.self or '?'), 'fromId': me.get('sessionId', a.self or '?'),
             'workspace': os.path.abspath(me.get('cwd') or os.getcwd())}
 
@@ -5863,11 +5879,11 @@ def cmd_note(a):
     if not text:
         print('note: say what the fact is', file=sys.stderr)
         return 2
-    me = writer(a)
+    me = {} if a.script else writer(a)
     raw = ' '.join(a.text) if isinstance(a.text, list) else a.text or ''
     # A debrief or paused line left as a note (when SendMessage could not reach the lead) marks the session as the
     # message would have, with the same open-task check, so its parent can still close it.
-    kind = mark_kind(raw) if mark_kind(raw) and own_kid(me) else None   # its first line as written; only a sub-session is marked
+    kind = mark_kind(raw) if me and mark_kind(raw) and own_kid(me) else None   # its first line as written; only a sub-session is marked
     why = not_ready(me, 'this debrief note') if kind == 'done' else None
     if why:
         print(why, file=sys.stderr)
@@ -6213,6 +6229,8 @@ def cmd_since(a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--self', help='this session (id prefix or ListAgents name); found from the process tree if left out')
+    ap.add_argument('--script', metavar='NAME', help='with wake or note: the caller is a script by this name, not a '
+                    'session, whatever session it runs under; its `wake` reaches a live session too')
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('peers'); p.add_argument('--cwd'); p.add_argument('--all', action='store_true')
     p.add_argument('--week', type=float, help='the weekly usage window, percent')
@@ -6278,6 +6296,11 @@ def main():
     p = sub.add_parser('promises'); p.add_argument('--all', action='store_true', help="everyone's, and who holds each")
     p = sub.add_parser('since'); p.add_argument('--cwd'); p.add_argument('--take', action='store_true')
     a = ap.parse_args()
+    if a.script is not None:
+        if a.cmd not in ('wake', 'note') or a.self or not a.script.strip():
+            ap.error('--script NAME goes with wake or note, and not with --self')
+        if any(r.get('name') == a.script for r in registry().values()):
+            ap.error(f'--script {a.script}: a live session has that name')
     return {'peers': cmd_peers, 'receive': cmd_receive, 'held': cmd_held, 'sent': cmd_sent, 'send': cmd_send, 'inbox': cmd_inbox, 'claim': cmd_claim,
             'spawn': cmd_spawn, 'pickup': cmd_pickup, 'resumed': cmd_resumed, 'log': cmd_log, 'decide': cmd_decide, 'standing-line': cmd_standing_line, 'role': cmd_role, 'who': cmd_who, 'debrief': cmd_debrief, 'crew': cmd_crew, 'crew-sweep': cmd_crew_sweep, 'turn-end': cmd_turn_end,
             'check': cmd_check, 'addressed': cmd_addressed, 'wake': cmd_wake, 'reread': cmd_reread, 'done': cmd_done, 'paused': cmd_paused, 'waiting-on': cmd_waiting_on, 'work': cmd_work, 'close': cmd_close, 'note': cmd_note, 'promise': cmd_promise, 'promises': cmd_promises, 'since': cmd_since}[a.cmd](a)

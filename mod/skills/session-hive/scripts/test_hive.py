@@ -1,5 +1,5 @@
 """Checks for hive.py, run against a throwaway HOME: python3 -m unittest discover -s mod/skills/session-hive/scripts"""
-import json, os, re, subprocess, sys, tempfile, time, unittest, unittest.mock, zlib
+import json, os, re, subprocess, sys, tempfile, threading, time, unittest, unittest.mock, zlib
 
 HIVE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hive.py')
 
@@ -78,7 +78,7 @@ class Hive(unittest.TestCase):
         env = dict({k: v for k, v in os.environ.items() if k != 'CLAUDE_CONFIG_DIR'}, HOME=self.home,
                    HIVE_CLAUDE=self.fake_claude())
         env.update(env_extra or {})
-        p = subprocess.run([sys.executable, '-I', HIVE, '--self', self_id, *args], input=stdin,
+        p = subprocess.run([sys.executable, '-I', HIVE, *(['--self', self_id] if self_id else []), *args], input=stdin,
                            capture_output=True, text=True, env=env, timeout=30)
         if ok:
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -3547,6 +3547,79 @@ class Asleep(unittest.TestCase):
         self.assertIn("role --workspace /work/repo --area hire --role desk", prompt)
         self.assertIn('--- from runner-b ---\nB landed.', prompt)
         self.assertFalse(os.path.exists(held), 'the notes went with the wake')
+
+    # --- a script's wake and note (--script; e1210-17 B) ---
+
+    def as_script(self, *args, stdin='', name='landwake', **kw):
+        env = {'HIVE_INBOX_SECONDS': '0.4', **kw.pop('env_extra', {})}
+        return self.run_hive('--script', name, *args, self_id=None, stdin=stdin, env_extra=env, **kw)
+
+    def hook_takes(self, sid, took):
+        """The live session's inbox hook, once the message is there."""
+        box = os.path.join(self.home, '.claude', 'session-hive', 'inbox', sid + '.ndjson')
+        until = time.time() + 15
+        while not os.path.exists(box) and time.time() < until:
+            time.sleep(0.02)
+        took.append(self.run_hive('inbox', self_id=sid))
+
+    def test_a_scripts_wake_reaches_a_live_session_once(self):
+        took = []
+        t = threading.Thread(target=self.hook_takes, args=('peer-0002', took))
+        t.start()
+        v = json.loads(self.as_script('wake', '--to', 'work-bb', stdin='D598 landed.', env_extra={'HIVE_INBOX_SECONDS': '20'}))
+        t.join()
+        self.assertEqual(v, {'action': 'woke', 'job': 'peer-000'})
+        self.assertEqual(took[0].count('D598 landed.'), 1)
+        self.assertIn('<cross-session-message from-name="landwake">', took[0])
+        self.assertEqual(self.run_hive('inbox', self_id='peer-0002').strip(), '')
+        self.assertEqual(self.run_hive('held', '--take', self_id='peer-0002'), '', 'one copy')
+        self.assertEqual(self.spawns(), [], 'nothing is resumed')
+        self.assertEqual([(r['from'], r['to'], r['action']) for r in self.log() if r['dir'] == 'in'],
+                         [('landwake', 'work-bb', 'deliver')])
+
+    def test_a_scripts_wake_not_picked_up_waits_once(self):
+        self.assertEqual(json.loads(self.as_script('wake', '--to', 'work-bb', stdin='D598 landed.'))['action'], 'hold')
+        self.assertEqual(self.run_hive('held', '--take', self_id='peer-0002').count('D598 landed.'), 1)
+        self.assertEqual(self.run_hive('held', '--take', self_id='peer-0002'), '')
+
+    def test_the_send_hooks_wake_of_a_live_session_still_says_none_and_leaves_nothing(self):
+        self.assertEqual(self.wake('work-bb'), {'action': 'none'})
+        self.assertEqual(self.run_hive('inbox', self_id='peer-0002').strip(), '')
+        self.assertEqual(self.run_hive('held', '--take', self_id='peer-0002'), '')
+
+    def test_a_scripts_wake_meets_the_holds_of_any_message(self):
+        self.snapshot([{'id': 'peer-0002', 'parked': True}])
+        self.assertIn('parked', json.loads(self.as_script('wake', '--to', 'work-bb', stdin='x'))['reason'])
+        self.snapshot([])
+        long = [{'type': 'assistant', 'message': {'content': [], 'usage': {'input_tokens': 450000}}}]
+        self.transcript('peer-0002', '/work/repo', long)
+        self.assertIn('450k', json.loads(self.as_script('wake', '--to', 'work-bb', stdin='x'))['reason'])
+        self.transcript('peer-0002', '/work/repo', [])
+        usage = os.path.join(self.home, '.claude', 'session-hive', 'usage')
+        os.makedirs(usage, exist_ok=True)
+        with open(os.path.join(usage, '.claude.json'), 'w') as f:
+            json.dump({'fiveHour': 80, 'fiveHourAt': time.time()}, f)
+        self.assertIn('80% used', json.loads(self.as_script('wake', '--to', 'work-bb', stdin='x'))['reason'])
+        self.assertFalse(os.path.exists(os.path.join(self.home, '.claude', 'session-hive', 'inbox', 'peer-0002.ndjson')))
+
+    def test_a_scripts_wake_still_resumes_a_retired_session_and_names_nobody_as_none(self):
+        self.job('desk-34', 'd8dd355a')
+        self.assertEqual(json.loads(self.as_script('wake', '--to', 'desk-34', stdin='D598 landed.')), {'action': 'woke', 'job': 'abcd1234'})
+        self.assertIn('a message from landwake woke it', self.spawns()[0]['argv'][-1])
+        self.assertEqual(json.loads(self.as_script('wake', '--to', 'nobody', stdin='x')), {'action': 'none'})
+
+    def test_a_script_leaves_a_note_under_its_own_name(self):
+        self.as_script('note', 'D598 landed; woke work-bb')
+        n = self.log()[-1]
+        self.assertEqual((n['dir'], n['from'], n['fromId'], n['workspace']), ('note', 'landwake', 'script:landwake', os.getcwd()))
+        self.assertIn('note D598 landed; woke work-bb (landwake)', self.run_hive('since', '--cwd', os.getcwd()))
+        self.as_script('note', 'Debrief from sub-session kid: done')
+        self.assertEqual([r for r in self.log() if r['dir'] == 'done'], [], 'a script marks nobody')
+
+    def test_script_is_refused_where_it_could_pass_for_a_session(self):
+        for name, args in (('work-bb', ('note', 'x')), ('landwake', ('done',)), (' ', ('note', 'x'))):
+            self.assertEqual(self.as_script(*args, name=name, ok=False, full=True).returncode, 2, (name, args))
+        self.assertIn('no live session matches', self.run_hive('note', 'x', self_id='landwake', ok=False, full=True).stderr)
 
     def test_a_blocked_session_woken_is_told_to_ask_the_user_again(self):
         self.job('ship-day', 'aa11bb22', state='blocked', needs='#1 ship today?')

@@ -8,6 +8,12 @@
 - **Two finder runs at once** no longer write the same cache file.
 - **Tested:** 17 new tests in `test_history.py`, 5 in the panel's; two outside reads found 30 faults before any session moved, the real ones fixed.
 
+## Unreleased: a script's wake reaches a live session
+**A landing step can wake a session paused for it that is still live** (finishes B of decision e1210-17). `wake` only resumed a session Claude Code had retired; for one paused less than about an hour ago it answered `none`, and a script has no SendMessage to fall back on.
+- **`hive.py --script NAME wake --to X`** leaves the message in a live session's inbox, as a Codex session's is left, under the same holds (parked, long, usage, ten an hour). A "hold" is kept for that session and never needs sending again.
+- **`hive.py --script NAME note "…"`** logs a note under the script's name. `--self` with no such session is still refused, and so is `--script` with a live session's name.
+- **The send hook is unchanged:** it never passes `--script`, and still gets `none` for a live session and sends the message itself, so nothing arrives twice.
+
 ## Unreleased: shorter start-up text
 **Every session loads less of the hive's own text at its start** (decision e1225-26).
 - **House rules:** 7.6 KB down to 4.6 KB. What a successor's state file must hold and who owes a debrief after a hand-off moved whole to the `session-hive` skill.
