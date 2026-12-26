@@ -2250,6 +2250,9 @@ class Hive(unittest.TestCase):
         home = '# S\n\n## How we work\n- desk-87\'s night rule now lives in standing.md.\n\nskills in use: none\n'
         self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(home, name='h.md'))['action'],
                          'started', "a line naming the rule's one home passes")
+        merge = '# S\n\n## How we work\n- desk-87\'s merge rule now lives in path/merge-rules.md.\n\nskills in use: none\n'
+        self.assertEqual(self.spawn('aa-next', '--successor', '--state', self.state(merge, name='m.md'))['action'],
+                         'started', "HIRE's merge rules have a home of their own (12die)")
 
     def test_any_other_successor_carrying_another_sessions_rules_starts_warned_and_is_counted(self):
         self.typed('From now on, "list the ten items most worth my eye" first.')

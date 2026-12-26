@@ -203,7 +203,7 @@ READ_BACK = ("Your brief quotes the user's words under `His words:` (e1209-92). 
              "words, in your first reply: a limit his words don't carry, and no recorded decision or standing rule "
              "sets, is your parent's reading, not his. Don't let it narrow what he asked; tell your parent in one line "
              "which limit you set aside. ")
-RULE_HOME = re.compile(r'standing\.md|session-rules\.md|crew-rules\.md|SKILL\.md|\.claude/skills/|CLAUDE\.md|kernel\.md'
+RULE_HOME = re.compile(r'standing\.md|session-rules\.md|crew-rules\.md|SKILL\.md|\.claude/skills/|CLAUDE\.md|merge-rules\.md|kernel\.md'
                        r'|max-lanes-brief\.md|GLOSSARY\.md|decide --standing', re.I)   # a line naming a rule's one home
 CARRY_WORDS = re.compile(r"\bbinds?\s+(?:you|whole)\b|\bcarried\s+(?:over|forward|from)\b|\bpredecessor\b"
                          r"|\b(?:previous|prior|earlier|older|former)\s+(?:session|desk|(?:kit\s+)?lead|hand-?off"
