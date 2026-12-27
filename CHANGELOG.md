@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased: a closed session's folder goes a day later
+**Closing a crew session no longer deletes its job folder at once** (decision e1226-68). On 12-15 a landing lost the worktree it was running in when the session before it was closed. At the close nobody can tell whether a folder is still in use; every later use seen came within six hours.
+- **The sweep removes it 24 hours after the close**, once for all sessions every ten minutes at most, with the checks the close made (uncommitted work, unpushed commits, a stash) and three more: no process works inside it, the session has not run since, and nobody typed to it.
+- **Only closes from now on:** about 900 folders of sessions closed earlier are left to the nightly clean-up, as before.
+- **A folder that stays is named once** in the log and looked at again a day later. It costs about 2 GB of disk.
+
 ## 0.59.0 — 2026-12-25
 **Your own sessions come first in a search, and what other sessions started leaves your history** (decision e1225-16). Of 2,090 archived sessions in one folder, 234 were ones the user had started; searches for five topics buried theirs under errands.
 - **One answer to "who started this"**: `origin.py` in session-hive. Yours, sit-down, Desk, successor, errand, sub-session, started by a timer, script run, or unknown; and how many turns you typed in it. It reads the hive's spawn records, the transcript's `derived-from` line and its opening words, follows a resumed copy to its original, and keeps the answers in `~/.claude/session-hive/origins.json` for the panel (`origins.js`). No reader repeats its rules.

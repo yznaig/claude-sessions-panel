@@ -793,7 +793,8 @@ def log_index():
     """One pass over the hive log, kept for this process while the log is unchanged: `closed` {session id: when the
     hive last closed it}, `marks` {session id: its mark as mark_of reads it (a crew hand-off's holds)}, `paused`
     {session id: its newest paused record}, `notices` {(kind, session id)} already given, `placed` {promise id: the
-    record that placed it when every session that held it had ended, until its new holder was told}."""
+    record that placed it when every session that held it had ended, until its new holder was told}, `folders` the
+    session ids whose close left a job folder for the sweep to remove (remove_closed_folders)."""
     try:
         st = os.stat(LOG)
         key = (st.st_size, st.st_mtime_ns)
@@ -801,7 +802,7 @@ def log_index():
         key = None
     if key is not None and _INDEX.get('key') == key:
         return _INDEX
-    closed, latest, handed, notices, placed = {}, {}, {}, set(), {}
+    closed, latest, handed, notices, placed, folders = {}, {}, {}, set(), {}, set()
     try:
         with open(LOG, errors='replace') as f:
             for l in f:
@@ -817,6 +818,8 @@ def log_index():
                 d = r.get('dir')
                 if d == 'closed' and isinstance(r.get('toId'), str):
                     closed[r['toId']] = max(closed.get(r['toId'], at), at)
+                    if r.get('folderGoes'):
+                        folders.add(r['toId'])
                 elif d in MARKS and isinstance(r.get('fromId'), str):
                     sid = r['fromId']
                     if sid not in latest or at >= latest[sid].get('at', 0):
@@ -832,7 +835,7 @@ def log_index():
     except OSError:
         pass
     _INDEX.clear()
-    _INDEX.update(key=key, closed=closed, marks={**latest, **handed}, notices=notices, placed=placed)
+    _INDEX.update(key=key, closed=closed, marks={**latest, **handed}, notices=notices, placed=placed, folders=folders)
     return _INDEX
 
 
@@ -4832,6 +4835,23 @@ def login_dead(path, job=None):
 CANT_RUN = "can't run: login"
 
 
+FOLDER_DAY_SECONDS = 24 * 3600   # a closed crew session's job folder goes this long after its close (Aaron, e1226-68)
+
+
+def used_by(folder):
+    """A process of this user working from inside a folder (its working directory is there), as `name (pid)`, or None."""
+    inside = os.path.realpath(folder)
+    for pid in filter(str.isdigit, os.listdir('/proc') if os.path.isdir('/proc') else []):
+        try:
+            at = os.readlink(f'/proc/{pid}/cwd')
+            if at == inside or at.startswith(inside + os.sep):
+                with open(f'/proc/{pid}/comm', errors='replace') as f:
+                    return f'{f.read().strip()} ({pid})'
+        except OSError:   # another user's, or it ended meanwhile
+            continue
+    return None
+
+
 KEEPS_DIR_CAP = 20000   # folders job_keeps walks before it calls the tmp too large to check (and keeps the job)
 
 
@@ -4893,6 +4913,9 @@ def remove_job(st):
     keep = job_keeps(st)
     if keep:
         return f'its job {job} was kept, since {keep}'
+    busy = used_by(os.path.dirname(st.get('_stateFile') or '') or os.devnull)   # last, right before the removal
+    if busy:
+        return f'its job {job} was kept, since {busy} is working inside it'
     if not still_asleep(st):   # reopened or resumed during the scan: its folder is in use again
         return f'its job {job} was kept, since it woke while its tmp was being checked'
     try:
@@ -4902,6 +4925,48 @@ def remove_job(st):
     except (OSError, subprocess.TimeoutExpired) as e:
         return f'claude rm {job} failed: {e}'
     return None if p.returncode == 0 else f'claude rm {job} failed: ' + short((p.stdout + p.stderr).strip(), 160)
+
+
+def remove_closed_folders(now=None):
+    """The job folders of crew sessions closed while asleep go a day after the close, not at it (e1226-68; 12-15: a
+    landing lost the worktree it ran in when its predecessor was closed). Only a close that says so (`folderGoes`): one
+    from before, or of a live session, never took the folder, and doesn't now. At the close nobody can tell whether another
+    session still works in the folder; the uses seen came within six hours. Each one is checked again here: not one
+    that ran, was reopened or was typed to since its close, nor one remove_job keeps. One kept is looked at again a day
+    later (its stamp in CLOSING), so its tmp is not walked at every sweep. Returns [(name, why it was kept or None)]."""
+    now = now or time.time()
+    jobs, live = job_files(), {r.get('sessionId') for r in registry().values()}
+    out = []
+    for _, st in jobs:
+        sid, name = st.get('sessionId') or '', st.get('name') or ''
+        at = log_index()['closed'].get(sid)
+        if sid not in log_index()['folders'] or now - at < FOLDER_DAY_SECONDS:
+            continue
+        stamp = os.path.join(CLOSING, 'folder-' + re.sub(r'[^A-Za-z0-9-]', '_', sid))
+        with contextlib.suppress(OSError):
+            if now - os.path.getmtime(stamp) < FOLDER_DAY_SECONDS:
+                continue
+        if not retired(st, live, jobs=jobs) or not closed_since(sid, when_ts(st.get('updatedAt') or '') - MOVED_ON_S):
+            continue   # it runs, or ran again since its close
+        first = not os.path.exists(stamp)
+        os.makedirs(CLOSING, exist_ok=True)
+        with open(stamp, 'w') as f:   # before the look, which may outlast the next sweep's start
+            f.write(json.dumps({'at': now}))
+        path = transcript_of(sid) or st.get('linkScanPath')
+        if not path or not os.access(path, os.R_OK):
+            kept = "its transcript can't be read"
+        elif typed_since(transcript_rows(path), at):
+            kept = 'the user typed to it since'
+        else:
+            kept = remove_job(st)
+        if not kept:
+            with contextlib.suppress(OSError):
+                os.remove(stamp)
+        elif first:   # said once, not every day
+            append(LOG, {'at': now, 'dir': 'note', 'from': name, 'fromId': sid, 'workspace': os.path.abspath(st.get('cwd') or HOME),
+                         'text': f'a day after {name} was closed, its folder stays: {kept}'})
+        out.append((name, kept))
+    return out
 
 
 def still_asleep(st):
@@ -4920,9 +4985,9 @@ def still_asleep(st):
 def close_asleep(a, me, reg):
     """`close` of a session Claude Code retired (asleep: no process to stop). Taken when its newest mark is its final
     debrief or a crew hand-off (not a hand-off the user typed to since); one whose last turn is an expired login (D)
-    only with --moved-to, naming the session that holds its work now. Logs `closed`; for a crew session it also
-    removes the job from Claude Code's list (`claude rm`, unless its tmp holds work git would lose), so the panel
-    drops it. Any other session keeps its job, so a message still wakes it (0.27.1); the panel moves it to Removed."""
+    only with --moved-to, naming the session that holds its work now. Logs `closed`, and leaves the job folder: a crew
+    session's goes a day later, by the sweep (remove_closed_folders). Any other session keeps its job, so a message
+    still wakes it (0.27.1); the panel moves it to Removed."""
     jobs = job_files()
     st = retired_named(a.name, reg, jobs)
     if not st and a.name and len(a.name) >= 8:
@@ -4983,19 +5048,15 @@ def close_asleep(a, me, reg):
         if unmarked:
             write_unmarked(unmarked, name, sid, st.get('cwd'), me)
         append(LOG, {'at': time.time(), 'dir': 'closed', **stamp_of(me, a), 'to': name, 'toId': sid, 'as': why,
-                     'asleep': True, **({'movedTo': moved} if moved else {})})
+                     'asleep': True, **({'folderGoes': True} if crew_name(name) else {}), **({'movedTo': moved} if moved else {})})
     try:   # its promises go with its work, or to the one that closes it, and it is closed, in one go
         pass_on({'sessionId': sid, 'name': name, 'cwd': st.get('cwd')}, a, rec=me, moved=holder, mark=closed)
     except OSError as e:
         print(f'Not closed: {ledger_trouble(e)}', file=sys.stderr)
         return 1
-    kept = remove_job(st) if crew_name(name) else None
-    if kept:
-        append(LOG, {'at': time.time(), 'dir': 'note', **stamp_of(me, a),
-                     'text': f'closed {name} while asleep; {kept}'})
     print(f"Closed {name} ({why}; " + (f'its work is with {moved}' if moved else 'it was ready to close') + '). '
-          + (f'Not removed from the job list: {kept}. ' if kept else '')
-          + ('' if crew_name(name) else 'Its job stays on the list, so a message still wakes it. ')
+          + ('Its job folder goes in a day. ' if crew_name(name)
+             else 'Its job stays on the list, so a message still wakes it. ')
           + 'Tell the user in one line.')
     return 0
 
@@ -5076,15 +5137,22 @@ def cmd_crew_sweep(a):
     mark is its final debrief or a crew hand-off is closed (close_asleep, with its full check), as a crew successor
     closes the session it took over from (e1208-24). Not again within ten minutes of the last try, nor ever once a try
     found the user typed to it. Prints the names it closed. Any session's also places what ended sessions still owe
-    (place_promises), before it."""
+    (place_promises) and removes the folders of crew sessions closed a day ago (remove_closed_folders), before it."""
     reg = registry()
     me = find_self(reg, a.self)
+    due = False
     if me:
         try:
-            if promise_sweep_due():
+            due = promise_sweep_due()
+            if due:
                 place_promises()
         except Exception as e:   # the crew's sweep goes on without it; the next one tries again
             print(f'hive.py: the promises of ended sessions were not placed ({type(e).__name__}: {e})', file=sys.stderr)
+        try:
+            if due:
+                remove_closed_folders()
+        except Exception as e:
+            print(f"hive.py: closed sessions' folders were not looked at ({type(e).__name__}: {e})", file=sys.stderr)
     key = held_key(roles_of(me.get('sessionId')), LEAD_ROLES) if me else None
     if not key:
         return 0

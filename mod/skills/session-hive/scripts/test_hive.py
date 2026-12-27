@@ -1,5 +1,5 @@
 """Checks for hive.py, run against a throwaway HOME: python3 -m unittest discover -s mod/skills/session-hive/scripts"""
-import json, os, re, subprocess, sys, tempfile, threading, time, unittest, unittest.mock, zlib
+import datetime, glob, json, os, re, subprocess, sys, tempfile, threading, time, unittest, unittest.mock, zlib
 
 HIVE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hive.py')
 
@@ -4449,55 +4449,119 @@ class CrewPileup(unittest.TestCase):
         self.assertEqual(set(recs), {done, handed})
         self.assertTrue(all(c['asleep'] for c in recs.values()))
         self.assertNotIn(bare, recs)
-        argvs = [s['argv'] for s in self.spawns()]
-        self.assertIn(['rm', 'aaaa0012'], argvs)
-        self.assertIn(['rm', 'aaaa0013'], argvs)
         p = self.run_hive('close', '--name', 'runner-builder-b2', ok=False, full=True)
         self.assertEqual(p.returncode, 1, 'closed once')
 
-    def test_an_asleep_close_keeps_a_job_whose_tmp_holds_uncommitted_work(self):
+    def removed(self):
+        return [s['argv'][1] for s in self.spawns() if s['argv'][:1] == ['rm']]
+
+    def hours_pass(self, hours):
+        """Every job, transcript and close on file moves this many hours into the past, and the sweep is due again."""
+        def older(o):
+            for k in ('updatedAt', 'createdAt', 'timestamp'):
+                if isinstance(o.get(k), str):
+                    was = datetime.datetime.fromisoformat(o[k].replace('Z', '+00:00')).timestamp()
+                    o[k] = self.iso(was - hours * 3600)
+            if o.get('dir') and isinstance(o.get('at'), (int, float)):
+                o['at'] -= hours * 3600
+            return json.dumps(o) + '\n'
+        hive = os.path.join(self.home, '.claude', 'session-hive')
+        for f in [os.path.join(hive, 'log.ndjson'), *glob.glob(os.path.join(self.home, '.claude', 'jobs', '*', 'state.json')),
+                  *glob.glob(os.path.join(self.home, '.claude', 'projects', '*', '*-1111-2222-3333-*.jsonl'))]:
+            with open(f) as fh:
+                rows = [json.loads(l) for l in fh if l.strip()]
+            with open(f, 'w') as fh:
+                fh.write(''.join(map(older, rows)))
+        for stamp in glob.glob(os.path.join(hive, 'closing', '*')):
+            os.utime(stamp, (time.time() - hours * 3600,) * 2)
+
+    def sweep(self, hours=0):
+        self.hours_pass(hours)
+        self.run_hive('crew-sweep')
+
+    def stays(self):
+        return [r['text'].split('its folder stays: ')[1] for r in self.log() if 'its folder stays: ' in (r.get('text') or '')]
+
+    def test_a_closed_crew_sessions_folder_goes_a_day_after_the_close_not_at_it(self):
         self.asleep_crew('runner-builder-b2', 'aaaa0012', mark='done')
-        tmp = os.path.join(self.home, '.claude', 'jobs', 'aaaa0012', 'tmp', 'wt')
-        os.makedirs(tmp)
-        subprocess.run(['git', 'init', '-q', tmp], check=True)
-        with open(os.path.join(tmp, 'notes.md'), 'w') as f:
+        self.asleep_crew('runner-builder-b3', 'aaaa0013', mark='done', handoff=True, successorName='runner-builder-b4')
+        self.asleep_crew('runner-builder-b6', 'aaaa0016', mark='paused')   # never closed
+        old = self.asleep_crew('runner-builder-b7', 'aaaa0017', mark='done')   # closed before folders went a day later
+        self.add_log({'at': time.time(), 'dir': 'closed', 'from': 'work-aa', 'to': 'runner-builder-b7', 'toId': old, 'asleep': True})
+        self.assertIn('Its job folder goes in a day.', self.run_hive('close', '--name', 'runner-builder-b2'))
+        self.run_hive('close', '--name', 'runner-builder-b3')
+        self.assertEqual(self.removed(), [], 'not at the close')
+        self.sweep(hours=23)
+        self.assertEqual(self.removed(), [], 'nor within a day')
+        self.sweep(hours=2)
+        self.assertEqual(sorted(self.removed()), ['aaaa0012', 'aaaa0013'])
+        self.assertEqual(self.stays(), [])
+
+    def test_a_day_after_the_close_a_folder_in_use_stays(self):
+        for n in range(2, 6):
+            self.asleep_crew(f'runner-builder-b{n}', f'aaaa001{n}', mark='done')
+            self.run_hive('close', '--name', f'runner-builder-b{n}')
+        self.hours_pass(25)
+        inside = os.path.join(self.home, '.claude', 'jobs', 'aaaa0012', 'tmp', 'x')
+        os.makedirs(inside)
+        p = subprocess.Popen(['sleep', '60'], cwd=inside)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        self.job('runner-builder-b3', 'aaaa0013')   # a message woke it since, and it sleeps again
+        self.job('runner-builder-b4', 'aaaa0014', at=time.time() - 25 * 3600 - 4000, lines=[
+            {'type': 'user', 'origin': {'kind': 'human'}, 'timestamp': self.iso(time.time() - 90000 + 30),
+             'message': {'content': 'one more thing please'}}])
+        self.run_hive('crew-sweep')
+        self.assertEqual(self.removed(), ['aaaa0015'])
+        self.assertTrue(any(f'sleep ({p.pid}) is working inside it' in x for x in self.stays()), self.stays())
+
+    def test_a_folder_kept_is_said_once_and_looked_at_again_a_day_later(self):
+        self.asleep_crew('runner-builder-b2', 'aaaa0012', mark='done')
+        wt = os.path.join(self.home, '.claude', 'jobs', 'aaaa0012', 'tmp', 'wt')
+        os.makedirs(wt)
+        subprocess.run(['git', 'init', '-q', wt], check=True)
+        note = os.path.join(wt, 'notes.md')
+        with open(note, 'w') as f:
             f.write('not committed\n')
-        out = self.run_hive('close', '--name', 'runner-builder-b2')
-        self.assertIn('Not removed from the job list: its job aaaa0012 was kept, since', out)
-        self.assertIn('has uncommitted changes', out)
-        self.assertEqual([s for s in self.spawns() if s['argv'][:1] == ['rm']], [])
-        self.assertEqual(len(self.closed()), 1, 'closed all the same')
-        subprocess.run(['git', '-C', tmp, 'add', '.'], check=True)
-        subprocess.run(['git', '-C', tmp, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'x'], check=True)
-        sid = self.asleep_crew('runner-builder-b5', 'aaaa0015', mark='done')
-        clone = os.path.join(self.home, '.claude', 'jobs', 'aaaa0015', 'tmp', 'clone')
-        subprocess.run(['git', 'clone', '-q', tmp, clone], check=True)
-        subprocess.run(['git', '-C', clone, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q',
-                        '--allow-empty', '-m', 'local only'], check=True)
-        out = self.run_hive('close', '--name', 'runner-builder-b5')
-        self.assertIn('has commits no remote holds', out, 'a clone of its own with unpushed commits keeps its job')
-        self.asleep_crew('runner-builder-b8', 'aaaa0018', mark='done')
-        clean = os.path.join(self.home, '.claude', 'jobs', 'aaaa0018', 'tmp', 'clone')
-        subprocess.run(['git', 'clone', '-q', tmp, clean], check=True)
-        self.assertNotIn('Not removed', self.run_hive('close', '--name', 'runner-builder-b8'),
-                         'a clean clone its origin holds goes')
-        self.assertEqual([s['argv'] for s in self.spawns() if s['argv'][:1] == ['rm']], [['rm', 'aaaa0018']])
-        self.assertTrue(sid)
+        self.run_hive('close', '--name', 'runner-builder-b2')
+        self.sweep(hours=25)
+        os.remove(note)
+        self.sweep(hours=1)
+        self.assertEqual(self.removed(), [], 'its tmp is not walked at every sweep')
+        self.sweep(hours=24)
+        self.assertEqual(self.removed(), ['aaaa0012'])
+        self.assertEqual(len(self.stays()), 1)
+
+    def test_a_day_after_the_close_a_folder_with_work_git_would_lose_stays(self):
+        jobs = os.path.join(self.home, '.claude', 'jobs')
         git = ['-c', 'user.name=t', '-c', 'user.email=t@t']
-        self.asleep_crew('runner-builder-b9', 'aaaa0019', mark='done')
-        deep = os.path.join(self.home, '.claude', 'jobs', 'aaaa0019', 'tmp', 'a', 'b', 'c', 'd', 'e', 'wt')
-        subprocess.run(['git', '-C', tmp, 'worktree', 'add', '-q', '--detach', deep], check=True)
-        subprocess.run(['git', '-C', deep, *git, 'commit', '-q', '--allow-empty', '-m', 'detached'], check=True)
-        self.assertIn('has commits on a detached HEAD no branch holds',
-                      self.run_hive('close', '--name', 'runner-builder-b9'), 'a deep detached worktree keeps its job')
-        self.asleep_crew('runner-builder-ba', 'aaaa001a', mark='done')
-        stash = os.path.join(self.home, '.claude', 'jobs', 'aaaa001a', 'tmp', 'clone')
-        subprocess.run(['git', 'clone', '-q', tmp, stash], check=True)
-        with open(os.path.join(stash, 'notes.md'), 'a') as f:
-            f.write('stashed\n')
+        def tmp(n, *deeper):
+            self.asleep_crew(f'runner-builder-b{n}', f'aaaa001{n}', mark='done')
+            return os.path.join(jobs, f'aaaa001{n}', 'tmp', *deeper)
+        origin = os.path.join(self.home, 'origin')
+        subprocess.run(['git', 'init', '-q', origin], check=True)
+        with open(os.path.join(origin, 'notes.md'), 'w') as f:
+            f.write('committed\n')
+        subprocess.run(['git', '-C', origin, 'add', '.'], check=True)
+        subprocess.run(['git', '-C', origin, *git, 'commit', '-qm', 'x'], check=True)
+        dirty, local, clean, stash = tmp(1, 'clone'), tmp(2, 'clone'), tmp(3, 'clone'), tmp(4, 'clone')
+        for clone in (dirty, local, clean, stash):
+            subprocess.run(['git', 'clone', '-q', origin, clone], check=True)
+        for clone in (dirty, stash):
+            with open(os.path.join(clone, 'notes.md'), 'a') as f:
+                f.write('more\n')
         subprocess.run(['git', '-C', stash, *git, 'stash', '-q'], check=True)
-        self.assertIn('has a stash', self.run_hive('close', '--name', 'runner-builder-ba'))
-        self.assertEqual(len([s for s in self.spawns() if s['argv'][:1] == ['rm']]), 1, 'neither was removed')
+        subprocess.run(['git', '-C', local, *git, 'commit', '-q', '--allow-empty', '-m', 'local only'], check=True)
+        deep = tmp(5, 'a', 'b', 'c', 'd', 'e', 'wt')
+        subprocess.run(['git', '-C', origin, 'worktree', 'add', '-q', '--detach', deep], check=True)
+        subprocess.run(['git', '-C', deep, *git, 'commit', '-q', '--allow-empty', '-m', 'detached'], check=True)
+        for n in range(1, 6):
+            self.assertIn('Closed', self.run_hive('close', '--name', f'runner-builder-b{n}'))
+        self.sweep(hours=25)
+        self.assertEqual(self.removed(), ['aaaa0013'], 'a clean clone its origin holds goes')
+        said = '\n'.join(self.stays())
+        for why in ('has uncommitted changes', 'has commits no remote holds', 'has a stash',
+                    'has commits on a detached HEAD no branch holds'):
+            self.assertIn(why, said)
 
     def test_an_asleep_non_crew_session_closes_but_keeps_its_job_so_a_message_still_wakes_it(self):
         sid = self.job('desk-errand', 'aaaa0021')
@@ -4547,7 +4611,6 @@ class CrewPileup(unittest.TestCase):
         self.assertEqual([(m['handoff'], m['successorName'], m['by'], m['how']) for m in mark],
                          [(True, 'runner-builder-b1b', 'work-aa', 'handed off to runner-builder-b1b')])
         self.assertEqual([c['toId'] for c in self.closed()], [sid])
-        self.assertIn(['rm', 'aaaa0031'], [s['argv'] for s in self.spawns()])
 
     def test_a_crew_hand_off_with_no_mark_is_refused_after_a_newer_word_of_its_own_or_the_users(self):
         for short, (kind, said) in zip(('aaaa0032', 'aaaa0033'), (('paused', 'is paused, waiting on a lock'),
