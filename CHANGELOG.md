@@ -2,8 +2,9 @@
 
 ## Unreleased: a closed session's folder goes a day later
 **Closing a crew session no longer deletes its job folder at once** (decision e1226-68). On 12-15 a landing lost the worktree it was running in when the session before it was closed. At the close nobody can tell whether a folder is still in use; every later use seen came within six hours.
-- **The sweep removes it 24 hours after the close**, once for all sessions every ten minutes at most, with the checks the close made (uncommitted work, unpushed commits, a stash) and three more: no process works inside it, the session has not run since, and nobody typed to it.
+- **The sweep removes it 24 hours after the close**, once for all sessions every ten minutes at most, with the checks the close made (uncommitted work, unpushed commits, a stash) and three more: nobody still uses it (a process working or holding a file open inside it, a session that starts in it), the session has not run since, and nobody typed to it. A bare repository in its tmp keeps it too.
 - **Only closes from now on:** about 900 folders of sessions closed earlier are left to the nightly clean-up, as before.
+- **Until then the closed session takes no work:** not as `--moved-to`, not as a successor a message is sent on to, and not in the list of asleep ones.
 - **A folder that stays is named once** in the log and looked at again a day later. It costs about 2 GB of disk.
 
 ## 0.59.0 — 2026-12-25

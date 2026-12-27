@@ -818,8 +818,7 @@ def log_index():
                 d = r.get('dir')
                 if d == 'closed' and isinstance(r.get('toId'), str):
                     closed[r['toId']] = max(closed.get(r['toId'], at), at)
-                    if r.get('folderGoes'):
-                        folders.add(r['toId'])
+                    (folders.add if r.get('folderGoes') else folders.discard)(r['toId'])   # as its newest close says
                 elif d in MARKS and isinstance(r.get('fromId'), str):
                     sid = r['fromId']
                     if sid not in latest or at >= latest[sid].get('at', 0):
@@ -843,6 +842,12 @@ def closed_since(session_id, since):
     """Whether the hive logged `session_id` closed at or after `since` (s)."""
     at = log_index()['closed'].get(session_id)
     return at is not None and at >= since
+
+
+def crew_gone(st):
+    """Whether a job record is of a crew session the hive closed and nobody has run since. Its folder stays a day
+    (remove_closed_folders), but it takes no work and no message: to every reader it has gone."""
+    return crew_name(st.get('name')) and closed_since(st.get('sessionId'), when_ts(st.get('updatedAt') or '') - MOVED_ON_S)
 
 
 def retired(st, live, jobs=None, carried=None):
@@ -918,7 +923,7 @@ def asleep_sessions(reg, cwd):
             sid = st.get('sessionId')
             called = st.get('name') or name or sid[:8]
             if sid in seen or called in names or (marks.get(sid) or {}).get('dir') == 'done' \
-                    or not retired(st, live, carried=carried):
+                    or crew_gone(st) or not retired(st, live, carried=carried):
                 continue
             seen.add(sid)
             found.append((when_ts(st.get('updatedAt') or ''), called, what, st))
@@ -4838,18 +4843,31 @@ CANT_RUN = "can't run: login"
 FOLDER_DAY_SECONDS = 24 * 3600   # a closed crew session's job folder goes this long after its close (Aaron, e1226-68)
 
 
-def used_by(folder):
-    """A process of this user working from inside a folder (its working directory is there), as `name (pid)`, or None."""
+def used_by(folder, jobs=None):
+    """Who still uses a folder, or None: a live or asleep session that starts in it, or a process of this user's with its
+    working directory or an open file there. One that only names it in a command between two is not seen."""
     inside = os.path.realpath(folder)
+
+    def within(path):
+        path = os.path.realpath(path) if path else ''
+        return path == inside or path.startswith(inside + os.sep)
+    for r in [*registry().values(), *(st for _, st in (job_files() if jobs is None else jobs))]:
+        if os.path.dirname(r.get('_stateFile') or '') != folder and isinstance(r.get('cwd'), str) and within(r['cwd']):
+            return f"{r.get('name') or str(r.get('sessionId'))[:8]} starts in it"
     for pid in filter(str.isdigit, os.listdir('/proc') if os.path.isdir('/proc') else []):
-        try:
-            at = os.readlink(f'/proc/{pid}/cwd')
-            if at == inside or at.startswith(inside + os.sep):
+        with contextlib.suppress(OSError):   # another user's, or it ended meanwhile
+            if any(within_link(link, inside) for link in (f'/proc/{pid}/cwd', *glob.glob(f'/proc/{pid}/fd/*'))):
                 with open(f'/proc/{pid}/comm', errors='replace') as f:
-                    return f'{f.read().strip()} ({pid})'
-        except OSError:   # another user's, or it ended meanwhile
-            continue
+                    return f'{f.read().strip()} ({pid}) is working inside it'
     return None
+
+
+def within_link(link, inside):
+    try:
+        at = os.readlink(link)
+    except OSError:
+        return False
+    return at == inside or at.startswith(inside + os.sep)
 
 
 KEEPS_DIR_CAP = 20000   # folders job_keeps walks before it calls the tmp too large to check (and keeps the job)
@@ -4879,6 +4897,8 @@ def job_keeps(st):
             return f"{tmp.replace(HOME, '~', 1)} is too large to check"
         here = root.replace(HOME, '~', 1)
         clone, worktree = '.git' in dirs, '.git' in files
+        if 'HEAD' in files and {'objects', 'refs'} <= set(dirs):   # its commits may be nowhere else
+            return f'{here} is a bare repository'
         dirs[:] = [x for x in dirs if x != '.git']
         if not (clone or worktree):
             continue
@@ -4915,7 +4935,7 @@ def remove_job(st):
         return f'its job {job} was kept, since {keep}'
     busy = used_by(os.path.dirname(st.get('_stateFile') or '') or os.devnull)   # last, right before the removal
     if busy:
-        return f'its job {job} was kept, since {busy} is working inside it'
+        return f'its job {job} was kept, since {busy}'
     if not still_asleep(st):   # reopened or resumed during the scan: its folder is in use again
         return f'its job {job} was kept, since it woke while its tmp was being checked'
     try:
@@ -4933,40 +4953,56 @@ def remove_closed_folders(now=None):
     from before, or of a live session, never took the folder, and doesn't now. At the close nobody can tell whether another
     session still works in the folder; the uses seen came within six hours. Each one is checked again here: not one
     that ran, was reopened or was typed to since its close, nor one remove_job keeps. One kept is looked at again a day
-    later (its stamp in CLOSING), so its tmp is not walked at every sweep. Returns [(name, why it was kept or None)]."""
+    later (its stamp in CLOSING), so its tmp is not walked at every sweep, and its reason is logged when it is new. Returns [(name, why it was kept or None)]."""
     now = now or time.time()
-    jobs, live = job_files(), {r.get('sessionId') for r in registry().values()}
-    out = []
+    jobs, live, out = job_files(), {r.get('sessionId') for r in registry().values()}, []
     for _, st in jobs:
-        sid, name = st.get('sessionId') or '', st.get('name') or ''
-        at = log_index()['closed'].get(sid)
-        if sid not in log_index()['folders'] or now - at < FOLDER_DAY_SECONDS:
+        try:
+            looked = remove_closed_folder(st, jobs, live, now)
+        except Exception as e:   # one record's trouble skips only that one
+            print(f"hive.py: {st.get('_stateFile')} was not looked at ({type(e).__name__}: {e})", file=sys.stderr)
             continue
-        stamp = os.path.join(CLOSING, 'folder-' + re.sub(r'[^A-Za-z0-9-]', '_', sid))
-        with contextlib.suppress(OSError):
-            if now - os.path.getmtime(stamp) < FOLDER_DAY_SECONDS:
-                continue
-        if not retired(st, live, jobs=jobs) or not closed_since(sid, when_ts(st.get('updatedAt') or '') - MOVED_ON_S):
-            continue   # it runs, or ran again since its close
-        first = not os.path.exists(stamp)
+        if looked:
+            out.append(looked)
+    return out
+
+
+def remove_closed_folder(st, jobs, live, now):
+    """One job of remove_closed_folders: (name, why it was kept or None), or None when it is not due."""
+    sid, name = st.get('sessionId') or '', st.get('name') or ''
+    at = log_index()['closed'].get(sid)
+    if sid not in log_index()['folders'] or now - at < FOLDER_DAY_SECONDS:
+        return None
+    stamp, before = os.path.join(CLOSING, 'folder-' + re.sub(r'[^A-Za-z0-9-]', '_', sid)), None
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        if now - os.path.getmtime(stamp) < FOLDER_DAY_SECONDS:
+            return None
+        with open(stamp) as f:
+            before = json.load(f).get('why')
+    if not crew_gone(st) or not retired(st, live, jobs=jobs):
+        return None   # it runs, or ran again since its close
+
+    def stamped(why):
         os.makedirs(CLOSING, exist_ok=True)
-        with open(stamp, 'w') as f:   # before the look, which may outlast the next sweep's start
-            f.write(json.dumps({'at': now}))
-        path = transcript_of(sid) or st.get('linkScanPath')
-        if not path or not os.access(path, os.R_OK):
-            kept = "its transcript can't be read"
-        elif typed_since(transcript_rows(path), at):
-            kept = 'the user typed to it since'
-        else:
-            kept = remove_job(st)
-        if not kept:
-            with contextlib.suppress(OSError):
-                os.remove(stamp)
-        elif first:   # said once, not every day
+        with open(stamp, 'w') as f:
+            f.write(json.dumps({'at': now, 'why': why}))
+    stamped(before)   # before the look, which may outlast the next sweep's start
+    path = transcript_of(sid) or st.get('linkScanPath')
+    if not path or not os.access(path, os.R_OK):
+        kept = "its transcript can't be read"
+    elif typed_since(transcript_rows(path), at):
+        kept = 'the user typed to it since'
+    else:
+        kept = remove_job(st)
+    if not kept:
+        with contextlib.suppress(OSError):
+            os.remove(stamp)
+    else:
+        stamped(kept)
+        if kept != before:
             append(LOG, {'at': now, 'dir': 'note', 'from': name, 'fromId': sid, 'workspace': os.path.abspath(st.get('cwd') or HOME),
                          'text': f'a day after {name} was closed, its folder stays: {kept}'})
-        out.append((name, kept))
-    return out
+    return name, kept
 
 
 def still_asleep(st):
@@ -5086,7 +5122,8 @@ def moved_holder(moved, name, sid, reg):
         since = promises.Session(moved, i, woken=woken).ids(later=True)      # a wake gave it another since
         if not any(promises.same_id(x, y) for x in since for y in found):
             up = next((r for r in reg.values() for x in since if promises.same_id(r.get('sessionId'), x)), None)
-            st = next((st for _, st in jobs for x in since if promises.same_id(st.get('sessionId'), x) and retired(st, live, jobs=jobs)), None)
+            st = next((st for _, st in jobs for x in since if promises.same_id(st.get('sessionId'), x) and not crew_gone(st)
+                       and retired(st, live, jobs=jobs)), None)
             if up:
                 found[up['sessionId']] = up.get('name') or i[:8]
             elif st:
@@ -5606,7 +5643,8 @@ def carried_by(named, reg, kids=None):
         if best and best[1] == 'live':
             continue
         jobs = job_files() if jobs is None else jobs
-        if retired_named(name, reg, jobs):
+        asleep = retired_named(name, reg, jobs)
+        if asleep and not crew_gone(asleep):
             best = (name, 'asleep')
         elif now - (k.get('at') or 0) < STARTING_SECONDS:
             best = (name, 'starting')

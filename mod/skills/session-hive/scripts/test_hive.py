@@ -4514,6 +4514,54 @@ class CrewPileup(unittest.TestCase):
         self.assertEqual(self.removed(), ['aaaa0015'])
         self.assertTrue(any(f'sleep ({p.pid}) is working inside it' in x for x in self.stays()), self.stays())
 
+    def test_a_folder_another_session_starts_in_or_a_process_has_a_file_open_in_stays(self):
+        for n in (2, 3, 4):
+            self.asleep_crew(f'runner-builder-b{n}', f'aaaa001{n}', mark='done')
+            os.makedirs(os.path.join(self.home, '.claude', 'jobs', f'aaaa001{n}', 'tmp', 'wt'))
+            self.run_hive('close', '--name', f'runner-builder-b{n}')
+        self.hours_pass(25)
+        folder = lambda n: os.path.join(self.home, '.claude', 'jobs', f'aaaa001{n}', 'tmp', 'wt')
+        self.job('desk-7', 'aaaa0077', cwd=folder(2))
+        held = open(os.path.join(folder(3), 'out.log'), 'w')
+        self.addCleanup(held.close)
+        self.run_hive('crew-sweep')
+        self.assertEqual(self.removed(), ['aaaa0014'])
+        self.assertTrue(any('desk-7 starts in it' in x for x in self.stays()), self.stays())
+        self.assertTrue(any('is working inside it' in x for x in self.stays()), self.stays())
+
+    def test_a_broken_job_record_and_a_bare_repository_stop_only_themselves(self):
+        self.asleep_crew('runner-builder-b2', 'aaaa0012', mark='done')
+        self.asleep_crew('runner-builder-b3', 'aaaa0013', mark='done')
+        subprocess.run(['git', 'init', '-q', '--bare', os.path.join(self.home, '.claude', 'jobs', 'aaaa0012', 'tmp', 'r.git')],
+                       check=True)
+        for n in (2, 3):
+            self.run_hive('close', '--name', f'runner-builder-b{n}')
+        self.hours_pass(25)
+        broken = os.path.join(self.home, '.claude', 'jobs', '00000000')
+        os.makedirs(broken)
+        with open(os.path.join(broken, 'state.json'), 'w') as f:
+            json.dump({'state': 'done', 'sessionId': ['x'], 'name': 'runner-builder-zz'}, f)
+        self.run_hive('crew-sweep')
+        self.assertEqual(self.removed(), ['aaaa0013'])
+        self.assertIn('is a bare repository', self.stays()[0])
+
+    def test_a_later_close_that_takes_no_folder_keeps_it(self):
+        sid = self.asleep_crew('runner-builder-b2', 'aaaa0012', mark='done')
+        self.run_hive('close', '--name', 'runner-builder-b2')
+        self.add_log({'at': time.time(), 'dir': 'closed', 'from': 'work-aa', 'to': 'runner-builder-b2', 'toId': sid})
+        self.sweep(hours=25)
+        self.assertEqual(self.removed(), [])
+
+    def test_a_closed_crew_session_takes_no_work_while_its_folder_stays(self):
+        self.asleep_crew('runner-builder-b1', 'aaaa0011', mark='done')
+        self.run_hive('close', '--name', 'runner-builder-b1')
+        self.asleep_crew('runner-builder-b3', 'aaaa0013', lines=self.logged_out())
+        p = self.run_hive('close', '--name', 'runner-builder-b3', '--moved-to', 'runner-builder-b1', ok=False, full=True)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.asleep_crew('runner-builder-b4', 'aaaa0014')
+        self.run_hive('close', '--name', 'runner-builder-b3', '--moved-to', 'runner-builder-b4')
+        self.assertFalse([l for l in self.run_hive('peers', '--all').splitlines() if 'runner-builder-b3' in l and 'login' in l])
+
     def test_a_folder_kept_is_said_once_and_looked_at_again_a_day_later(self):
         self.asleep_crew('runner-builder-b2', 'aaaa0012', mark='done')
         wt = os.path.join(self.home, '.claude', 'jobs', 'aaaa0012', 'tmp', 'wt')
