@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased: only a Markdown file is a map
+**The hive no longer writes its `> Closed:` line into a file that isn't Markdown.** On 12-26 a hand-off's `map:` line named HIRE's `progress/walk-map.json`; the last session's debrief put the line at its top, and nothing could read the file until 12-28.
+- **A hand-off whose `map:` line names anything but a `.md` file is refused**, a link by what it leads to, and says what to do instead.
+- **A session whose earlier hand-off already named one** leaves the file as it was when it finishes: `done` says no line was written and why, and so does the log (a debrief sent with SendMessage shows it only in the log).
+- **Tested:** two new tests in `test_hive.py`.
+
 ## Unreleased: a closed session's folder goes a day later
 **Closing a crew session no longer deletes its job folder at once** (decision e1226-68). On 12-15 a landing lost the worktree it was running in when the session before it was closed. At the close nobody can tell whether a folder is still in use; every later use seen came within six hours.
 - **The sweep removes it 24 hours after the close**, once for all sessions every ten minutes at most, with the checks the close made (uncommitted work, unpushed commits, a stash) and three more: nobody still uses it (a process working or holding a file open inside it, a session that starts in it), the session has not run since, and nobody typed to it. A bare repository in its tmp keeps it too.

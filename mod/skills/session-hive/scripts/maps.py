@@ -106,6 +106,17 @@ def same(a, b):
     return os.path.realpath(a) == os.path.realpath(b) or (os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b))
 
 
+def not_markdown(path):
+    """Why a file is no map, or None: the hive writes into a map, and a line of its own breaks a JSON file for every
+    program that reads it. A link is what it leads to."""
+    real = os.path.realpath(os.path.expanduser(path))
+    return None if real.lower().endswith('.md') else f'{real} is not a Markdown file (.md)'
+
+
+class NotMarkdown(ValueError):
+    """A write refused: the file is no map, and is left as it was."""
+
+
 def closed(text):
     return next((ln.strip() for ln in text.splitlines()[:HEADER_LINES] if CLOSED.match(ln)), None)
 
@@ -293,7 +304,10 @@ def filled(path, text):
 
 
 def close(path, by, when):
-    """Write the map's `> Closed:` line under its header; False when it has one."""
+    """Write the map's `> Closed:` line under its header; False when it has one. Raises NotMarkdown for any other file."""
+    why = not_markdown(path)
+    if why:
+        raise NotMarkdown(why)
     with open(path, encoding='utf-8', newline='') as f:
         text = f.read()
     if closed(text):
@@ -310,7 +324,10 @@ def close(path, by, when):
 
 
 def write(path, text):
-    """Replace the map whole or not at all, its mode kept."""
+    """Replace the map whole or not at all, its mode kept. Raises NotMarkdown for any other file."""
+    why = not_markdown(path)
+    if why:
+        raise NotMarkdown(why)
     path = os.path.realpath(path)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.map-')
     try:

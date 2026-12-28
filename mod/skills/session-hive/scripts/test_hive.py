@@ -6169,6 +6169,42 @@ class HandOffChain(unittest.TestCase):
         with open(path) as f:
             self.assertIn('> Closed: ', f.read())
 
+    def a_json_map(self, name='goal/walk-map.json'):
+        """A file a program reads, with a line that would be a map's table row; (its path, its bytes)."""
+        path = self.a_map(name=name)
+        with open(path, 'wb') as f:
+            f.write(b'{"rows": [\r\n"one",\n"two"]}')
+        with open(path, 'rb') as f:
+            return path, f.read()
+
+    def test_the_closed_line_goes_only_into_a_markdown_map(self):
+        """12-26: 3x-walk-4's debrief put it at the top of progress/walk-map.json, and nothing could read that until 12-28."""
+        path, was = self.a_json_map()
+        link = os.path.join(self.home, 'goal', 'looks-like.md')
+        os.symlink(path, link)
+        for named in (path, link):
+            for how in (['done'], ['sent', '--to', 'work-bb']):
+                self.chain('Where things stand.', map=named)       # recorded by a hand-off before the spawn refused it
+                said = self.run_hive(*how, stdin='Debrief from sub-session work-aa: all done')
+                with open(path, 'rb') as f:
+                    self.assertEqual(f.read(), was, (named, how))
+                self.assertIn(f'No `> Closed:` line was written into {named}: ', said, how)
+                self.assertIn('is not a Markdown file', said, how)
+                self.assertIn(f'finished with the map {named}: not closed (', self.run_hive('log'))
+
+    def test_a_hand_off_may_not_name_a_map_that_is_not_markdown(self):
+        path, was = self.a_json_map()
+        link = os.path.join(self.home, 'goal', 'looks-like.md')
+        os.symlink(path, link)
+        for named in (path, link):
+            self.assertIn('is not a Markdown file', self.hand_off(f'map: `{named}`', ok=False))
+        self.assertEqual(self.spawns(), [])
+        with open(path, 'rb') as f:
+            self.assertEqual(f.read(), was)
+        self.chain('Where things stand.', map=path)
+        self.hand_off()
+        self.assertNotIn('mapNote', self.answer, 'never told to name again what would be refused')
+
     def test_a_hand_off_that_drops_the_map_it_started_from_is_told(self):
         path = self.a_map()
         self.chain('Where things stand.', map=path)

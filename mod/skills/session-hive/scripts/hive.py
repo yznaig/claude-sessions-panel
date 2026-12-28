@@ -2889,10 +2889,15 @@ def map_at_spawn(me, state, text):
     if not name:
         was = (own_record(me, children()) or {}).get('map')
         return None, None, (f'the hand-off this session started from named the map {was} and this one names none: add '
-                            f'`map: {was}` next time if the goal goes on' if was and os.path.isfile(was) else None)
+                            f'`map: {was}` next time if the goal goes on' if was and os.path.isfile(was) and not maps.not_markdown(was) else None)
     path, says = os.path.expanduser(name), f"the state file {state} names the map {name} (its `map:` line)"
     if not os.path.isabs(path):
         return f'{says}: give its whole path, since your successor reads a copy of this file kept elsewhere', None, None
+    why = maps.not_markdown(path)
+    if why:
+        return (f'{says}, but {why}. The hive writes into a map (its "What it holds" column, its `> Closed:` line), which '
+                'would break a file a program reads. Name the Markdown file that says where everything is, or take the '
+                '`map:` line out and name this file in the text'), None, None
     try:
         with open(path, encoding='utf-8', newline='') as f:
             held = f.read()
@@ -2955,8 +2960,9 @@ def close_map(me, a):
         try:
             if not maps.close(path, f"{me.get('name')}'s final debrief", time.strftime('%Y-%m-%d %H:%M')):
                 return
-        except (OSError, UnicodeError) as e:
+        except (OSError, UnicodeError, maps.NotMarkdown) as e:
             said['error'] = str(e)
+            print(f'No `> Closed:` line was written into {path}: {e}. The file is as it was.')
     append(LOG, {'at': time.time(), 'dir': 'map', **stamp_of(me, a), **said})
 
 
