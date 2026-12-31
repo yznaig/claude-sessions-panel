@@ -4369,7 +4369,7 @@ def holding_kids(me, text=''):
     kids = live_kid_records(me)
     if not kids:
         return [], []
-    sits = [k for k in kids if k.get('kind') == 'sit-down' and not has_finished((kid_session(k) or {}).get('sessionId'))]
+    sits = [k for k in kids if k.get('kind') == 'sit-down' and (mark_of((kid_session(k) or {}).get('sessionId')) or {}).get('dir') != 'done']
     said = named_running(text)
     return [k.get('name') for k in kids if k not in sits], [k.get('name') for k in sits if k.get('name') not in said]
 
@@ -4520,7 +4520,8 @@ def mark_sent(me, a, text, to):
     kind = mark_kind(text)
     if kind == 'done' and not own_open_tasks(me) and not any(holding_kids(me, text)):
         try:
-            pass_on(me, a, to, mark=lambda: set_mark(me, a, 'done', how='final debrief', to=to))
+            got = next((r.get('sessionId') for r in registry().values() if to and r.get('name') == to), None)
+            pass_on(me, a, to, mark=lambda: set_mark(me, a, 'done', how='final debrief', to=to, **({'toId': got} if got else {})))
         except OSError as e:
             print(f'hive.py: not marked ready to close: {ledger_trouble(e)}', file=sys.stderr)
             return
@@ -4652,8 +4653,8 @@ def may_close(me, target):
             and crew_name(me.get('name')) and crew_name(target.get('name'))):   # the crew only (e1208-24)
         return 'its successor'
     # Its parent finished or closed before it (e1230-71): who got its debrief, or would now.
-    got = (mark_of(target.get('sessionId')) or {}).get('to')
-    if kid and my_id and ((got and got == me.get('name')) or debrief_who(target, kid)[1] == my_id):
+    got = (mark_of(target.get('sessionId')) or {}).get('toId')
+    if kid and my_id and (got == my_id or debrief_who(target, kid)[1] == my_id):
         return 'the session its debrief goes to'
     return None
 
@@ -5940,9 +5941,9 @@ def parent_now(kid):
     pid = kid.get('parentId')
     if not pid or live_name(pid):
         return pid
-    same = [r for r in registry().values() if r.get('sessionId') and r.get('name') and r['name'] == kid.get('parent')]
-    rows, kids = (every_line(LOG), children()) if same else ([], [])
-    return next((r['sessionId'] for r in same if any(promises.same_id(i, pid) for i in known_as(r, rows, kids).ids())), pid)
+    rows, kids = every_line(LOG), children()
+    live = sorted((r for r in registry().values() if r.get('sessionId')), key=lambda r: r.get('name') != kid.get('parent'))
+    return next((r['sessionId'] for r in live if any(promises.same_id(i, pid) for i in known_as(r, rows, kids).ids())), pid)
 
 
 def workspace_desk(me):
@@ -6000,9 +6001,11 @@ def debrief_hop(me, kid, tried, parent='your parent', done=None):
         + [(kid.get('parent'), parent)]
     for name, who in asleep:
         st = retired_named(name) if name else None
+        if st and crew_gone(st):   # a closed crew session takes no message
+            st = None
         if st and has_finished(st['sessionId']):
             tried.append(f'{name}, {who}, has finished')
-            if done is not None and not crew_gone(st):   # a closed crew session takes no message
+            if done is not None:
                 done.append((name, st['sessionId']))
             if who == parent:
                 return None

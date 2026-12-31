@@ -1952,6 +1952,31 @@ class Hive(unittest.TestCase):
         self.run_hive('work', '--what', 'an edit', self_id='kid-0004')
         self.assertIn('Closed deep-0', self.run_hive('close', '--name', 'deep-0'))
 
+    def test_a_new_session_under_the_receivers_name_may_not_close(self):
+        self.line_of('sit-down')
+        self.add_log({'at': time.time(), 'dir': 'done', 'from': 'deep-0', 'fromId': 'deep-0000', 'workspace': '/work/repo',
+                      'how': 'final debrief', 'to': 'work-bb', 'toId': 'gone-0009'})
+        self.assertIn('is not a sub-session of work-bb', self.run_hive('close', '--name', 'deep-0', self_id='peer-0002',
+                                                                       ok=False, full=True).stderr)
+
+    def test_a_finished_sit_down_that_holds_a_desk_still_waits_to_be_closed(self):
+        self.line_of('sit-down')
+        self.run_hive('role', '--workspace', '/work/repo', '--area', 'phones', '--role', 'desk', self_id='deep-0000')
+        self.add_log({'at': time.time(), 'dir': 'done', 'from': 'deep-0', 'fromId': 'deep-0000', 'workspace': '/work/repo', 'how': 'final debrief'})
+        self.assertIn('close it (`close --name <name>`)',
+                      self.says('Debrief from sub-session kid-cc: done (still running: deep-0)').get('message', ''))
+
+    def test_a_parent_woken_under_a_new_id_and_name_is_found(self):
+        self.line_of('sit-down')
+        path = os.path.join(self.home, '.claude', 'session-hive', 'children.json')
+        with open(path) as f:
+            kids = json.load(f)
+        kids[1].update(parent='old-name', parentId='was-0009')
+        with open(path, 'w') as f:
+            json.dump(kids, f)
+        self.add_log({'at': time.time(), 'dir': 'woke', 'to': 'old-name', 'toId': 'was-0009', 'job': 'kid-0004'})
+        self.assertTrue(self.run_hive('debrief', self_id='deep-0000').startswith('kid-cc  (your parent'))
+
     def test_a_live_errand_started_with_a_state_file_holds(self):
         self.line_of('errand')
         path = os.path.join(self.home, '.claude', 'session-hive', 'children.json')
