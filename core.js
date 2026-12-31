@@ -329,14 +329,16 @@ class Provider {
   // The moon (away.js): you're away for a long stretch. Clicking a session, or its star, means you're back, unless an
   // away mode of your own has the moon: then a click is only told to it.
   async setAway(on, how) {
-    if (this.settingAway) return;       // a second press before the first has answered would read the old moon
-    this.settingAway = true;
     const command = awayCommand();
     try {
       if (command) await runAway(command, [on ? 'on' : 'back', '--how', how]);
       else writeAway(on, how);
     } catch (e) { vscode.window.showWarningMessage(`Claude Sessions: could not save the away state (${e.message}).`); }
-    finally { this.settingAway = false; }
+  }
+  // One press after another: each reads the moon the one before it left.
+  toggleAway() {
+    this.lastPress = (this.lastPress || Promise.resolve()).then(() => this.setAway(!readAway().away, 'moon'));
+    return this.lastPress;
   }
   back() {
     if (!readAway().away) return;
@@ -386,7 +388,7 @@ class Provider {
       case 'dismiss': await this.remove(m.id); break;
       case 'dismissCrew': this.removeCrew(m.ids); break;
       case 'sleep': await this.sleep(m.id); break;
-      case 'toggleAway': await this.setAway(!readAway().away, 'moon'); break;
+      case 'toggleAway': await this.toggleAway(); break;
       case 'toggleAll': this.toggleAll(); return;
       case 'toggleDismissed': this.showDismissed = !this.showDismissed; break;
       case 'ready': break;
