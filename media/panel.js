@@ -481,12 +481,13 @@
     const dis = el('button', state.showDismissed ? 'on' : '', 'Removed (' + gone.length + ')');
     dis.addEventListener('click', () => post({ type: 'toggleDismissed' }));
     bar.appendChild(dis);
-    // The moon: you're away for a long stretch or overnight. Clicking any session turns it off.
+    // The moon: you're away for a long stretch or overnight. Clicking any session turns it off, unless the moon is
+    // an away mode's own button (onlyMoon).
     const away = state.away && state.away.away;
     const moon = el('button', 'moon' + (away ? ' on' : ''), away ? '🌙 Away since ' + clock(state.away.since) : '🌙');
     moon.title = away
-      ? 'You are marked away. Click to mark yourself back; clicking any session does too.'
-      : 'Mark yourself away (a long stretch or overnight). Clicking any session marks you back.';
+      ? 'You are marked away. Click to mark yourself back' + (state.away.onlyMoon ? '. Only this button does: typing or clicking a session lets permission prompts show again.' : '; clicking any session does too.')
+      : 'Mark yourself away (a long stretch or overnight). ' + (state.away && state.away.onlyMoon ? 'Click again when you are back.' : 'Clicking any session marks you back.');
     moon.addEventListener('click', () => post({ type: 'toggleAway' }));
     const find = el('button', 'find' + (search.open ? ' on' : ''), '🔍');
     find.title = 'Search every session (Ctrl+Alt+F)';

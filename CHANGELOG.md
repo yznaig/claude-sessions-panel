@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased: the moon can be the button of an away mode of your own
+**When `away.json` names a `command`, the moon runs it** (`on` or `back`) and leaves the file to it, and a click on a session only tells it (`here --how click`) instead of ending away. With no command, the moon works as before.
+- **Tested:** one new panel test, with a stand-in command.
+
 ## Unreleased: only a Markdown file is a map
 **The hive no longer writes its `> Closed:` line into a file that isn't Markdown.** On 12-26 a hand-off's `map:` line named HIRE's `progress/walk-map.json`; the last session's debrief put the line at its top, and nothing could read the file until 12-28.
 - **A hand-off whose `map:` line names anything but a `.md` file is refused**, a link by what it leads to, and says what to do instead.

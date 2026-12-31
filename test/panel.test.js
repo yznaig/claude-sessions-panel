@@ -1102,6 +1102,30 @@ withHarness("moon: set in another window, it shows here on the next update", asy
   same(h.state.away, { away: true, since: 123 });
 });
 
+withHarness('moon: with an away mode of your own, it is that command\'s button and a click never ends it', async h => {
+  const fs = require('fs'), path = require('path');
+  const a = h.session('a');
+  const log = path.join(h.home, 'calls'), cmd = path.join(h.home, 'away-cmd');
+  fs.writeFileSync(cmd, `#!/bin/sh\necho "$@" >> '${log}'\n[ ! -e '${log}.fail' ] || { echo broken >&2; exit 1; }\n`, { mode: 0o755 });
+  fs.mkdirSync(path.dirname(awayFile(h)), { recursive: true });
+  const put = away => fs.writeFileSync(awayFile(h), JSON.stringify({ away, since: away ? 123 : null, command: [cmd, 'x'] }));
+  const calls = async n => {
+    for (let i = 0; i < 100 && (!fs.existsSync(log) || fs.readFileSync(log, 'utf8').trim().split('\n').length < n); i++) await new Promise(r => setTimeout(r, 20));
+    return fs.readFileSync(log, 'utf8').trim().split('\n');
+  };
+  put(false); h.start();
+  eq(h.state.away.onlyMoon, true, 'the tooltip says only the moon ends it');
+  await h.send({ type: 'toggleAway' });
+  same(await calls(1), ['x on --how moon']);
+  eq(readJson(awayFile(h)).away, false, 'the panel leaves the file to the command');
+  put(true);
+  await h.send({ type: 'focus', id: a.id });
+  same((await calls(2)).slice(1), ['x here --how click']);
+  eq(readJson(awayFile(h)).away, true, 'still away');
+  await h.send({ type: 'toggleAway' });
+  same((await calls(3)).slice(2), ['x back --how moon']);
+});
+
 // ---- stopping sessions: the X and auto-close ---------------------------------
 
 withHarness('X: removes an idle session and stops it, without asking; it comes back asleep', async h => {
