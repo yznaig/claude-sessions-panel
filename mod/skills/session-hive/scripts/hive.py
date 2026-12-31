@@ -4334,7 +4334,8 @@ def live_kid_records(me):
         return []
     try:
         return [k for k in children() if promises.same_id(k.get('parentId'), sid)
-                and not promises.same_id(k.get('successorOfId'), sid) and not k.get('successor') and kid_session(k)]
+                and not k.get('successor') and not (handed_on(k) and promises.same_id(k.get('successorOfId'), sid))
+                and kid_session(k)]
     except Exception as e:   # noqa: BLE001 (a check that can't run never holds a debrief)
         print(f'hive.py: live sub-sessions not read ({type(e).__name__})', file=sys.stderr)
         return []
@@ -4342,13 +4343,15 @@ def live_kid_records(me):
 
 def has_finished(session_id):
     """Whether a session is done with its work: its final debrief (or `done`) is its newest mark, or the hive closed it
-    since. Not one that handed its work on: its successor answers for that (`carried_by`)."""
+    since. Not one that handed its work on: its successor answers for that (`carried_by`). Nor the holder of a desk or
+    lead role: it answers for the role until another holds it."""
     if not session_id:
         return False
     m = mark_of(session_id) or {}
-    if m.get('handoff'):
+    if m.get('handoff') or str(m.get('how') or '').startswith('handed off to'):
         return False
-    return m.get('dir') == 'done' or closed_since(session_id, m.get('at') or 0)
+    return ((m.get('dir') == 'done' or closed_since(session_id, m.get('at') or 0))
+            and not lead_roles(roles_of(session_id)))
 
 
 STILL_RUNNING = re.compile(r'\(still running:([^()]*)\)', re.I)   # what a debrief says of the sit-downs it leaves behind
@@ -4648,7 +4651,9 @@ def may_close(me, target):
     if (handoff_record(mine) and mine['successorOf'] == target.get('name')
             and crew_name(me.get('name')) and crew_name(target.get('name'))):   # the crew only (e1208-24)
         return 'its successor'
-    if kid and my_id and debrief_who(target, kid)[1] == my_id:   # its parent finished or closed before it (e1230-71)
+    # Its parent finished or closed before it (e1230-71): who got its debrief, or would now.
+    got = (mark_of(target.get('sessionId')) or {}).get('to')
+    if kid and my_id and ((got and got == me.get('name')) or debrief_who(target, kid)[1] == my_id):
         return 'the session its debrief goes to'
     return None
 
@@ -4793,8 +4798,9 @@ def close_one(a, out):
         print(f"Not closed: {name} still has {', '.join(t['what'] for t in tasks)} open.", file=sys.stderr)
         return 1
     # A hand-off's sub-sessions debrief its successor. Its debrief spoke for the sit-downs live then, not for a later one.
-    kids = [] if handed else [k.get('name') for k in live_kid_records(target) if k.get('name') in holding_kids(target)[0]
-                              or (k.get('at') or 0) > (mark.get('at') or 0)]
+    kids = [] if handed else live_kid_records(target)
+    held = holding_kids(target)[0] if kids else []
+    kids = [k.get('name') for k in kids if k.get('name') in held or (k.get('at') or 0) > (mark.get('at') or 0)]
     if kids:
         print(f"Not closed: {name} still has its sub-session{'s' if len(kids) != 1 else ''} {', '.join(kids)} live "
               "(e1217-34, e1230-71).", file=sys.stderr)
@@ -5781,6 +5787,8 @@ def addressed(a, text):
     me = find_self(reg, a.self) or {}
     if not named or first_line(text, None).startswith(MOVED):
         return keep
+    if mark_kind(text) and own_kid(me) and debrief_to(me)[0] == named:   # never sent round in a circle (e1230-71)
+        return {**keep, **({} if any(r.get('name') == named and not on_codex(r) for r in reg.values()) else {'asleep': True})}
     crew = crew_route(named, reg)
     if crew:
         now, chain = crew
@@ -5927,11 +5935,21 @@ def parent_record(kid):
                      and k.get('name') == kid['parent']), None))
 
 
+def parent_now(kid):
+    """The id the session that started `kid` runs under now: its own, or the one it was reopened as."""
+    pid = kid.get('parentId')
+    if not pid or live_name(pid):
+        return pid
+    same = [r for r in registry().values() if r.get('sessionId') and r.get('name') and r['name'] == kid.get('parent')]
+    rows, kids = (every_line(LOG), children()) if same else ([], [])
+    return next((r['sessionId'] for r in same if any(promises.same_id(i, pid) for i in known_as(r, rows, kids).ids())), pid)
+
+
 def workspace_desk(me):
-    """(name, id) of the live or asleep holder of the desk role for the folder this session works in, or None."""
+    """(name, id) of the live or asleep holder of the Desk of the workspace this session works in, or None."""
     cwd = me.get('cwd')
-    desks = [r for r in roles_in(read_lines(LOG)) if (r.get('role') or '').lower() == DESK_ROLE and r.get('area')
-             and cwd and r.get('workspace') and same_workspace(r['workspace'], cwd)]
+    desks = [r for r in roles_in(read_lines(LOG)) if desk_role([r]) and is_the_desk(r) and cwd
+             and (os.path.abspath(cwd) + '/').startswith(os.path.abspath(r['workspace']).rstrip('/') + '/')]
     for r in sorted(desks, key=lambda r: (len(r['workspace']), r.get('at', 0)), reverse=True):
         held = current_holder(argparse.Namespace(workspace=r['workspace'], area=r['area'], role=r['role'])) or {}
         if not held.get('fromId') or held['fromId'] == me.get('sessionId'):
@@ -5953,19 +5971,26 @@ def debrief_hop(me, kid, tried, parent='your parent', done=None):
         held = current_holder(argparse.Namespace(**route))
         if held:
             now = live_name(held.get('fromId'))
-            if now:
+            if now and has_finished(held['fromId']):
+                tried.append(f"{now}, who holds {route['role']} for {route['area']}, has finished")
+                if done is not None:
+                    done.append((now, held['fromId']))
+                held = None
+            elif now:
                 return now, held['fromId'], f"holds {route['role']} for {route['area']}"
-            tried.append(f"{held.get('from')}, the last {route['role']} for {route['area']}, is gone")
-    now = live_name(kid.get('parentId'))
+            else:
+                tried.append(f"{held.get('from')}, the last {route['role']} for {route['area']}, is gone")
+    parent_id = parent_now(kid)
+    now = live_name(parent_id)
     if now:
         took = carried_by(now, registry())   # a parent that handed its work on: a message to it would be refused
         if took and took[0] != me.get('name'):
             return took[0], session_id_of(took[0], registry()), '; '.join([f'{parent} {now} handed its work to it'] + tried)
-        if not has_finished(kid['parentId']):
-            return now, kid['parentId'], '; '.join([parent] + tried)
+        if not has_finished(parent_id):
+            return now, parent_id, '; '.join([parent] + tried)
         tried.append(f'{now}, {parent}, has finished')
         if done is not None:
-            done.append((now, kid['parentId']))
+            done.append((now, parent_id))
         return None
     took = carried_by(kid.get('parent'), registry()) if kid.get('parent') else None   # gone, after handing its work on
     if took and took[0] != me.get('name'):
@@ -5975,11 +6000,13 @@ def debrief_hop(me, kid, tried, parent='your parent', done=None):
         + [(kid.get('parent'), parent)]
     for name, who in asleep:
         st = retired_named(name) if name else None
-        if st and who == parent and has_finished(st['sessionId']):
-            tried.append(f'{name}, {parent}, has finished')
-            if done is not None:
+        if st and has_finished(st['sessionId']):
+            tried.append(f'{name}, {who}, has finished')
+            if done is not None and not crew_gone(st):   # a closed crew session takes no message
                 done.append((name, st['sessionId']))
-            return None
+            if who == parent:
+                return None
+            continue
         if st:
             return name, st['sessionId'], f'{who}; asleep: Claude Code retired it after an hour at its prompt, and your debrief wakes it'
     tried.append(f"{kid.get('parent')}, {parent}, is gone")
@@ -6094,7 +6121,10 @@ def cmd_note(a):
         return 1
     append(LOG, {'at': time.time(), 'dir': 'note', **stamp_of(me, a), 'text': text})
     if kind == 'done':
-        pass_on(me, a, mark=lambda: set_mark(me, a, 'done', how='debrief note'))
+        gone = pass_on(me, a, mark=lambda: set_mark(me, a, 'done', how='debrief note'))
+        if gone:
+            print(f'{gone}, which what {me.get("name")} still owes goes to, is gone, and so is everyone after it: tell the user. '
+                  '`promises --all` keeps listing it.', file=sys.stderr)
     elif kind == 'paused':
         mark_sent(me, a, text, to=None)
     return 0

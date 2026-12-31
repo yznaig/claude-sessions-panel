@@ -1914,6 +1914,67 @@ class Hive(unittest.TestCase):
         self.run_hive('done', self_id='deep-0000')
         self.assertIn('Closed deep-0', self.run_hive('close', '--name', 'deep-0', self_id='peer-0002'))
 
+    def test_what_debrief_names_is_never_refused(self):
+        """Two sessions that took a role from each other: neither sends the debrief back to the other."""
+        self.line_of('sit-down')
+        role = ('--workspace', '/work/repo', '--area', 'hire', '--role', 'builder')
+        self.run_hive('role', *role)
+        self.run_hive('role', *role, self_id='kid-0004')
+        self.run_hive('done', '--still-running', 'deep-0', self_id='kid-0004')
+        text = 'Debrief from sub-session deep-0: done'
+        self.assertTrue(self.run_hive('debrief', self_id='deep-0000').startswith('work-aa '))
+        self.assertEqual(json.loads(self.run_hive('addressed', '--to', 'work-aa', stdin=text, self_id='deep-0000')), {'action': 'keep'})
+
+    def test_a_finished_holder_of_a_role_is_skipped_a_desk_is_not(self):
+        for role, to in (('builder', 'work-aa '), ('desk', 'kid-cc ')):
+            route = {'workspace': '/work/repo', 'area': 'hire', 'role': role}
+            self.line_of('sit-down')
+            path = os.path.join(self.home, '.claude', 'session-hive', 'children.json')
+            with open(path) as f:
+                kids = json.load(f)
+            kids[1]['route'] = route
+            with open(path, 'w') as f:
+                json.dump(kids, f)
+            self.run_hive('role', '--workspace', '/work/repo', '--area', 'hire', '--role', role, self_id='kid-0004')
+            self.add_log({'at': time.time(), 'dir': 'done', 'from': 'kid-cc', 'fromId': 'kid-0004', 'workspace': '/work/repo', 'how': 'final debrief'})
+            self.assertTrue(self.run_hive('debrief', self_id='deep-0000').startswith(to), role)
+
+    def test_a_session_that_handed_off_and_is_in_use_again_still_gets_it(self):
+        self.line_of('sit-down')
+        self.add_log({'at': time.time(), 'dir': 'done', 'from': 'kid-cc', 'fromId': 'kid-0004', 'workspace': '/work/repo',
+                      'how': 'handed off to next'})
+        self.assertEqual(self.run_hive('debrief', self_id='deep-0000').strip(), 'kid-cc  (your parent)')
+
+    def test_who_got_the_debrief_may_close_though_the_parent_is_back_at_work(self):
+        self.line_of('sit-down')
+        self.run_hive('done', '--still-running', 'deep-0', self_id='kid-0004')
+        self.run_hive('sent', '--to', 'work-aa', stdin='Debrief from sub-session deep-0: done', self_id='deep-0000')
+        self.run_hive('work', '--what', 'an edit', self_id='kid-0004')
+        self.assertIn('Closed deep-0', self.run_hive('close', '--name', 'deep-0'))
+
+    def test_a_live_errand_started_with_a_state_file_holds(self):
+        self.line_of('errand')
+        path = os.path.join(self.home, '.claude', 'session-hive', 'children.json')
+        with open(path) as f:
+            kids = json.load(f)
+        kids[1].update(successor=False, state='/x/state.md', successorOf='kid-cc', successorOfId='kid-0004')
+        with open(path, 'w') as f:
+            json.dump(kids, f)
+        self.assertIn('still live: deep-0', self.says('Debrief from sub-session kid-cc: done').get('message', ''))
+
+    def test_with_nobody_left_an_areas_own_desk_is_not_the_workspaces(self):
+        self.line_of('sit-down')
+        path = os.path.join(self.home, '.claude', 'session-hive', 'children.json')
+        with open(path) as f:
+            kids = json.load(f)
+        kids[0].update(parent='old-top', parentId='gone-0009')
+        with open(path, 'w') as f:
+            json.dump(kids, f)
+        self.run_hive('done', '--still-running', 'deep-0', self_id='kid-0004')
+        for ws, area in (('/work/repo', 'phones'), ('/work/repo/sub', 'sub')):
+            self.run_hive('role', '--workspace', ws, '--area', area, '--role', 'desk', self_id='peer-0002')
+        self.assertIn('kid-cc  (it has finished', self.run_hive('debrief', self_id='deep-0000'))
+
     def test_with_nobody_left_up_the_chain_the_workspaces_desk_gets_it_else_the_finished_parent(self):
         self.line_of('sit-down')
         path = os.path.join(self.home, '.claude', 'session-hive', 'children.json')
@@ -1924,7 +1985,7 @@ class Hive(unittest.TestCase):
             json.dump(kids, f)
         self.run_hive('done', '--still-running', 'deep-0', self_id='kid-0004')
         self.assertIn('kid-cc  (it has finished', self.run_hive('debrief', self_id='deep-0000'))
-        self.run_hive('role', *self.DESK, self_id='peer-0002')
+        self.run_hive('role', '--workspace', '/work/repo', '--area', 'repo', '--role', 'desk', self_id='peer-0002')
         self.assertIn('work-bb  (holds the desk role here', self.run_hive('debrief', self_id='deep-0000'))
 
     def test_debrief_uses_the_holders_name_now_after_a_rename(self):
