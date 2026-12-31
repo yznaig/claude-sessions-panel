@@ -6410,5 +6410,111 @@ class HandOffChain(unittest.TestCase):
         self.assertIn(f'named the map {path} and this one names none', self.answer['mapNote'])
 
 
+class Step(unittest.TestCase):
+    """A spawn in HIRE names the step of the build order it serves (e1230-47). Borrows Hive's fixtures, not its tests."""
+    (register, transcript, fake_claude, spawns, run_hive, log, spawn, kind_flags, state) = (
+        Hive.register, Hive.transcript, Hive.fake_claude, Hive.spawns, Hive.run_hive, Hive.log, Hive.spawn,
+        Hive.kind_flags, Hive.state)
+    default_kind = 'errand'
+    STEPS = ('TEST walk', 'Jake 1: phones')
+
+    def setUp(self):
+        Hive.setUp(self)
+        self.hire = os.path.join(self.home, 'hire')
+        os.makedirs(os.path.join(self.hire, 'docs', 'pass-off', 'priorities'))
+        self.register(os.getpid(), 'me-0001', 'work-aa', self.hire)
+        self.order()
+
+    def order(self, text=None):
+        path = os.path.join(self.hire, 'docs', 'pass-off', 'priorities', 'order.json')
+        if text is None:
+            text = json.dumps({'steps': [{'name': n} for n in self.STEPS]})
+        with open(path, 'wb') as f:
+            f.write(text if isinstance(text, bytes) else text.encode())
+
+    def kids(self):
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'children.json')) as f:
+            return {k['name']: k for k in json.load(f)}
+
+    def test_no_step_or_one_not_listed_is_refused_and_the_refusal_is_enough_to_retry(self):
+        for flags in ((), ('--step', 'Jake 9'), ('--step', 'none'), ('--step', 'none ()'), ('--step', '')):
+            r = self.spawn('a', *flags)
+            self.assertEqual(r['action'], 'refused', flags)
+            for words in ('--step "<name>"', '"TEST walk"', '"Jake 1: phones"', '--step "none (why)"'):
+                self.assertIn(words, r['reason'], flags)
+        self.assertEqual(self.spawns(), [])
+
+    def test_a_listed_step_or_none_with_a_reason_starts_and_is_kept_on_the_record(self):
+        for name, step in (('a', 'Jake 1: phones'), ('b', 'none (hive upkeep)')):
+            self.assertEqual(self.spawn(name, '--step', step)['action'], 'started')
+            self.assertEqual(self.kids()[name]['step'], step)
+
+    def test_an_order_that_does_not_read_or_holds_no_step_stops_no_spawn(self):
+        path = os.path.join(self.hire, 'docs', 'pass-off', 'priorities', 'order.json')
+        bad = ('', '{', '[]', '{"steps": []}', '{"steps": {}}', '{"steps": [1]}', '{"steps": [{"name": 7}]}',
+               '{"steps": null}', b'\xff\xfe\x00', '[' * 100000)
+        for n, text in enumerate(bad):
+            self.order(text)
+            self.assertEqual(self.spawn(f's{n}')['action'], 'started', text[:20])
+        os.remove(path)
+        self.assertEqual(self.spawn('gone')['action'], 'started')
+        os.mkdir(path)
+        self.assertEqual(self.spawn('a-folder')['action'], 'started')
+
+    def test_a_folder_outside_hire_is_never_refused(self):
+        self.register(os.getpid(), 'me-0001', 'work-aa', '/work/repo')
+        self.assertEqual(self.spawn('a')['action'], 'started')
+
+    def test_the_switch_in_config_json_turns_the_check_off(self):
+        hive = os.path.join(self.home, '.claude', 'session-hive')
+        os.makedirs(hive, exist_ok=True)
+        with open(os.path.join(hive, 'config.json'), 'w') as f:
+            json.dump({'stepCheck': False}, f)
+        self.assertEqual(self.spawn('a')['action'], 'started')
+        self.assertEqual(json.loads(self.run_hive('steps')), {'off': True})
+
+    def as_child(self, step):
+        hive = os.path.join(self.home, '.claude', 'session-hive')
+        os.makedirs(hive, exist_ok=True)
+        with open(os.path.join(hive, 'children.json'), 'w') as f:
+            json.dump([{'name': 'work-aa', 'sessionId': 'me-0001', 'parent': 'work-bb', 'parentId': 'peer-0002',
+                        'kind': 'errand', **({'step': step} if step else {})}], f)
+
+    def test_a_successor_keeps_the_step_with_nothing_typed(self):
+        for was in ('Jake 1: phones', 'a step since renamed'):
+            self.as_child(was)
+            self.assertEqual(self.spawn('next', '--successor')['action'], 'started', was)
+            self.assertEqual(self.kids()['next']['step'], was)
+
+    def test_a_successor_of_a_session_with_no_step_starts_too(self):
+        self.assertEqual(self.spawn('next', '--successor')['action'], 'started')
+        self.assertNotIn('step', self.kids()['next'])
+
+    def test_steps_names_the_live_sessions_on_each(self):
+        self.as_child('Jake 1: phones')
+        self.assertEqual(json.loads(self.run_hive('steps', self_id=None)),
+                         {'steps': {'Jake 1: phones': ['work-aa']}})
+
+    def test_a_successors_mistyped_step_is_said_and_the_one_it_takes_over_is_kept(self):
+        self.as_child('TEST walk')
+        r = self.spawn('next', '--successor', '--step', 'phones')
+        self.assertIn('"phones" is no step', r['stepNote'])
+        self.assertEqual(self.kids()['next']['step'], 'TEST walk')
+
+    def test_a_session_that_sent_its_final_debrief_is_on_no_step(self):
+        self.as_child('TEST walk')
+        for n, (mark, left) in enumerate((('done', {}), ('paused', {'TEST walk': ['work-aa']}))):
+            with open(os.path.join(self.home, '.claude', 'session-hive', 'log.ndjson'), 'a') as f:
+                f.write(json.dumps({'at': time.time() + n, 'dir': mark, 'fromId': 'me-0001'}) + '\n')
+            self.assertEqual(json.loads(self.run_hive('steps', self_id=None)), {'steps': left}, mark)
+
+    def test_steps_follows_a_session_auto_resume_woke_under_a_new_id(self):
+        self.as_child('TEST walk')
+        self.register(os.getpid(), 'woken-0009', 'work-zz', self.hire)
+        with open(os.path.join(self.home, '.claude', 'session-hive', 'log.ndjson'), 'a') as f:
+            f.write(json.dumps({'at': time.time(), 'dir': 'woke', 'toId': 'me-0001', 'job': 'woken-0009'}) + '\n')
+        self.assertEqual(json.loads(self.run_hive('steps', self_id=None)), {'steps': {'TEST walk': ['work-zz']}})
+
+
 if __name__ == '__main__':
     unittest.main()

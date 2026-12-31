@@ -11,7 +11,11 @@
                                   --restore, keep the text on stdin for its next prompt: it could not be handed over)
   claim  --path FILE              record that this session is editing FILE, or refuse once if another live
                                   session has been editing it within the hour
+  steps                           {"steps": {step: [live sessions on it]}}, or {"off": true}
   spawn  --kind errand|sit-down --name NAME [--on codex [--model M] [--effort E]] [--unattended]
+         [--step NAME|'none (why)']   required in a workspace on WORKSPACE_ORDERS (HIRE: priorities/order.json) while
+                                  that file reads, a successor excepted: it keeps the step it takes over. Off:
+                                  "stepCheck": false in config.json
          [--successor --state FILE]   start a sub-session of
                                   this one (brief on stdin); any session may, a sub-session too (e1217-34): its
                                   debrief goes to the session that started it, or on up the chain once that one closed
@@ -247,6 +251,10 @@ WORKSPACE_LOGINS = {
         'python3', '-I', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hire_login.py')),
 }
 DEFAULT_LOGIN_ROLES = ('desk',)   # the 2x desk's holding choice (12-24), the user's to change: () moves Desks over too
+# A spawn in one of these workspaces names the step of its build order that it serves, or `none (why)` (e1230-47); the
+# workspace owns the file, `{"steps": [{"name": …}, …]}`.
+WORKSPACE_ORDERS = {os.path.expanduser('~/hire'): os.path.expanduser('~/hire/docs/pass-off/priorities/order.json')}
+NO_STEP = re.compile(r'none\s*\(.*\w.*\)', re.S)
 LOGIN_CHOOSER_SECONDS = 5
 DEFAULT_CONFIG = os.path.join(HOME, '.claude')
 MOVED_CONFIG = os.path.join(HOME, '.claude-moved')   # closed sessions history.py took out of the user's history: no login
@@ -3245,8 +3253,48 @@ def unmatched_words(me, block):
     return [q for q in quotes if not typed_has(known, q)]
 
 
+def step_check_off():
+    """Whether config.json turns the step check off (`"stepCheck": false`)."""
+    try:
+        with open(CONFIG) as f:
+            return json.load(f).get('stepCheck') is False
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def order_steps(cwd):
+    """The step names of the build order of the workspace `cwd` is in, first step first; None with no order to go by:
+    a folder of no listed workspace, the check switched off, or any failure reading it, so none stops a spawn."""
+    try:
+        at = os.path.realpath(cwd) + '/'
+        path = next((p for ws, p in WORKSPACE_ORDERS.items() if at.startswith(os.path.realpath(ws) + '/')), None)
+        if not path or step_check_off() or not os.path.isfile(path):
+            return None
+        with open(path, encoding='utf-8') as f:
+            names = [s['name'] for s in json.load(f)['steps']]
+        return names if names and all(isinstance(n, str) and n.strip() for n in names) else None
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def step_asked(cwd, step, successor):
+    """(the step to record, or None; why the spawn is refused, or None) for `--step` in `cwd` (e1230-47). A successor
+    is never refused: with no step it can name, it keeps the one of the session it takes over."""
+    names = order_steps(cwd)
+    if names is None:
+        return step or None, None
+    if step in names or NO_STEP.fullmatch(step or ''):
+        return step, None
+    if successor:
+        return None, None
+    return None, (('name the step of the build order this session serves' if not step else
+                   f'"{step}" is no step of the build order')
+                  + ': spawn again with --step "<name>", the name one of ' + ', '.join(f'"{n}"' for n in names)
+                  + ', or with --step "none (why)" when it serves none of them')
+
+
 def start_child(me, name, brief, unattended=False, successor=False, kind=None, state=None, on=None, model=None,
-                effort=None):
+                effort=None, step=None):
     """Start a sub-session of `me`. A sit-down opens in a Claude Code tab when a Claude Sessions panel has its
     folder open and the user isn't away, else in the background (and in the background when the tab doesn't
     come up); an errand or a successor always starts in the background. Returns {"action": "started", "name",
@@ -3265,6 +3313,12 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
     kind = None if successor else kind
     if not successor and kind not in KINDS:
         return {'action': 'refused', 'reason': 'name the kind: --kind errand or --kind sit-down', 'test': list(VERB_TEST)}
+    typed = step
+    step, why = step_asked(me.get('cwd') or os.getcwd(), step, successor)
+    if why:
+        return {'action': 'refused', 'reason': why}
+    step_note = (f'"{typed}" is no step of the build order, so the step this session had is kept, if it had one'
+                 if typed and not step else None)
     words_block, words_none = (None, False) if successor else his_words(brief)
     words_warning = None
     if not successor:
@@ -3438,6 +3492,10 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         kid = {'name': name, 'parent': parent_name, 'parentId': parent_id, 'unattended': unattended,
                'at': started, 'cwd': cwd, 'route': route, 'successor': successor, 'kind': kind,
                **({'lean': lean} if lean else {})}
+        if asked_successor:
+            step = step or (mine or {}).get('step')
+        if step:
+            kid['step'] = step
         if state:
             kid.update(state=state, successorOf=my_name, successorOfId=me.get('sessionId'),
                        **({'handoff': True} if asked_successor else {}),   # a stand-in's record says `successor` false
@@ -3536,6 +3594,8 @@ def start_child(me, name, brief, unattended=False, successor=False, kind=None, s
         out['keptNote'] = kept_note
     if words_warning:
         out['wordsWarning'] = words_warning   # His words quotes the hive could not find as his (e1209-92)
+    if step_note:
+        out['stepNote'] = step_note
     if map_note:
         out['mapNote'] = map_note
     if closed:
@@ -4124,7 +4184,33 @@ def cmd_spawn(a):
     if not brief:
         return answer({'action': 'refused', 'reason': 'no brief on stdin'})
     return answer(start_child(me, a.name, brief, unattended=a.unattended, successor=a.successor, kind=a.kind,
-                              state=a.state, on=a.on, model=a.model, effort=a.effort))
+                              state=a.state, on=a.on, model=a.model, effort=a.effort, step=a.step))
+
+
+def cmd_steps(a):
+    """{"steps": {step: [the live sessions on it]}}, or {"off": true} with the step check switched off."""
+    if step_check_off():
+        print(json.dumps({'off': True}))
+        return 0
+    on, every = {}, children()
+    kids = [k for k in every if k.get('step')]
+    rows = every_line(LOG) if kids else []   # read once: the Desk's status line waits on this
+    woken = wakes_known(rows, every) if kids else []
+    marks = {}   # session id -> its latest done, paused or cleared record
+    for m in sorted((m for m in rows if m.get('dir') in MARKS and m.get('fromId')), key=lambda m: m.get('at', 0)):
+        marks[m['fromId']] = m
+    for r in registry().values():
+        if marks.get(r.get('sessionId'), {}).get('dir') == 'done':   # finished: it waits only to be closed
+            continue
+        ids = [r['sessionId']] if r.get('sessionId') else []
+        for i in ids:   # grows: auto-resume wakes one under a new id and leaves its record as it was
+            ids += [was for was, now in woken if promises.same_id(now, i) and was not in ids]
+        kid = next((k for i in ids for k in kids
+                    if promises.same_id(k.get('sessionId'), i) or promises.same_id(k.get('bgId'), i)), None)
+        if kid:
+            on.setdefault(kid['step'], []).append(r.get('name'))
+    print(json.dumps({'steps': {k: sorted(v, key=str) for k, v in on.items()}}))
+    return 0
 
 
 def print_decisions(a):
@@ -6506,6 +6592,9 @@ def main():
     p.add_argument('--on', choices=('claude', 'codex'), help='what it runs on (claude)')
     p.add_argument('--model', help='with --on codex: its model')
     p.add_argument('--effort', help='with --on codex: its reasoning effort')
+    p.add_argument('--step', help="the step of the workspace's build order the new session serves, or 'none (why)'; "
+                   "required in a workspace on WORKSPACE_ORDERS, except with --successor, which keeps its own")
+    sub.add_parser('steps')
     p = sub.add_parser('pickup'); p.add_argument('--token', required=True)
     sub.add_parser('resumed')
     p = sub.add_parser('log'); p.add_argument('--hours', type=float, default=24)
@@ -6540,7 +6629,7 @@ def main():
         if any(r.get('name') == a.script for r in registry().values()):
             ap.error(f'--script {a.script}: a live session has that name')
     return {'peers': cmd_peers, 'receive': cmd_receive, 'held': cmd_held, 'sent': cmd_sent, 'send': cmd_send, 'inbox': cmd_inbox, 'claim': cmd_claim,
-            'spawn': cmd_spawn, 'pickup': cmd_pickup, 'resumed': cmd_resumed, 'log': cmd_log, 'decide': cmd_decide, 'standing-line': cmd_standing_line, 'role': cmd_role, 'who': cmd_who, 'debrief': cmd_debrief, 'crew': cmd_crew, 'crew-sweep': cmd_crew_sweep, 'turn-end': cmd_turn_end,
+            'spawn': cmd_spawn, 'steps': cmd_steps, 'pickup': cmd_pickup, 'resumed': cmd_resumed, 'log': cmd_log, 'decide': cmd_decide, 'standing-line': cmd_standing_line, 'role': cmd_role, 'who': cmd_who, 'debrief': cmd_debrief, 'crew': cmd_crew, 'crew-sweep': cmd_crew_sweep, 'turn-end': cmd_turn_end,
             'check': cmd_check, 'addressed': cmd_addressed, 'wake': cmd_wake, 'reread': cmd_reread, 'done': cmd_done, 'paused': cmd_paused, 'waiting-on': cmd_waiting_on, 'work': cmd_work, 'close': cmd_close, 'note': cmd_note, 'promise': cmd_promise, 'promises': cmd_promises, 'since': cmd_since}[a.cmd](a)
 
 

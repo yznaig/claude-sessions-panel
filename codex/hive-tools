@@ -56,10 +56,11 @@ TOOLS = {
                'brief': text('what to do, what is known, where to look. When it carries a request of the user\'s, quote '
                              'their words under a `His words:` line'),
                'on': {'type': 'string', 'enum': ['claude', 'codex'], 'description': 'claude unless said otherwise'},
-               'model': text('codex only: a model id'), 'effort': text('codex only: the reasoning effort')},
+               'model': text('codex only: a model id'), 'effort': text('codex only: the reasoning effort'),
+               'step': text("the step of the folder's build order it serves, or 'none (why)'; a refusal lists the steps")},
               ['name', 'kind', 'brief'], ASKS_FIRST,
               lambda a: (['spawn', '--name', a['name'], '--kind', a['kind'], '--on', a.get('on') or 'claude']
-                         + [x for k in ('model', 'effort') if a.get(k) for x in ('--' + k, a[k])], a['brief'])),
+                         + [x for k in ('model', 'effort', 'step') if a.get(k) for x in ('--' + k, a[k])], a['brief'])),
     'close': ('Close a sub-session of yours that sent its final debrief and is idle. Refused, with the reason, for any '
               'other. Tell the user in one line.',
               {'name': text("the sub-session's name")}, ['name'], WRITES, lambda a: (['close', '--name', a['name']], '')),

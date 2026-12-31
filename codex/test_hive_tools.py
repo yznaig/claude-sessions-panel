@@ -40,6 +40,20 @@ class Tools(unittest.TestCase):
         self.assertEqual([t['name'] for t in tools if t['annotations'].get('destructiveHint')], ['spawn'])
         self.assertEqual(self.ask('server/discover')['error']['code'], -32601)
 
+    def test_codex_can_name_the_step_a_spawn_serves(self):
+        os.makedirs(self.home + '/hire/docs/pass-off/priorities')
+        with open(self.home + '/hire/docs/pass-off/priorities/order.json', 'w') as f:
+            json.dump({'steps': [{'name': 'TEST walk'}]}, f)
+        with open(f'{self.home}/.claude/codex-sessions/{ME}.json') as f:
+            me = json.load(f)
+        with open(f'{self.home}/.claude/codex-sessions/{ME}.json', 'w') as f:
+            json.dump({**me, 'cwd': self.home + '/hire'}, f)
+        self.reader()   # a stand-in `claude`, so a spawn that got past the check reaches no real one
+        said = self.call('spawn', name='a', kind='errand', brief='Look.')[0]
+        self.assertIn('--step "<name>"', json.loads(said.splitlines()[0])['reason'])
+        said = self.call('spawn', name='a', kind='errand', brief='Look.', step='TEST walk')[0]
+        self.assertNotIn('TEST walk', said)
+
     def test_a_tool_runs_as_the_session_that_called(self):
         said, ok = self.call('peers')
         self.assertTrue(ok, said)
