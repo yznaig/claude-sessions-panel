@@ -770,7 +770,7 @@ class Hive(unittest.TestCase):
         self.assertEqual((kid['parent'], kid['parentId'], kid['route']), ('work-bb', 'peer-0002', None))
         header = self.spawns()[0]['argv'][4].split('## Brief')[0]
         self.assertIn("an errand sub-session that work-bb started with the user's yes", header)
-        self.assertIn('send a one-line debrief with SendMessage to work-bb.', header)
+        self.assertIn('send a one-line debrief with SendMessage to work-bb (once it has finished, to the one `python3 -I ', header)
         self.assertNotIn('cannot start sub-sessions', header)
         p = subprocess.Popen(['sleep', '60'])
         self.addCleanup(lambda: (p.kill(), p.wait()))
@@ -1789,7 +1789,7 @@ class Hive(unittest.TestCase):
         self.run_hive('role', *self.DESK, self_id='peer-0002')   # the role is someone else's
         self.spawn('notice drafts')
         header = self.spawns()[0]['argv'][4].split('## Brief')[0]
-        self.assertIn('send a one-line debrief with SendMessage to work-aa.', header)
+        self.assertIn('send a one-line debrief with SendMessage to work-aa (once it has finished, ', header)
         self.assertNotIn('whoever holds', header)
 
     def test_a_role_handed_on_is_no_longer_the_old_holders_route(self):
@@ -1814,6 +1814,118 @@ class Hive(unittest.TestCase):
         self.assertEqual(self.debrief().strip(), 'work-aa  (holds desk for hire)')
         self.run_hive('role', *self.DESK, self_id='peer-0002')   # the Desk hands off
         self.assertEqual(self.debrief().strip(), 'work-bb  (holds desk for hire)')
+
+    # --- a session that finishes while a sit-down it started still runs (e1230-71) ---
+
+    def line_of(self, *kinds, top_route=None):
+        """work-aa started kid-cc (live), which started a live sub-session of each kind: deep-0, deep-1, …"""
+        self.kid(top_route)
+        path = os.path.join(self.home, '.claude', 'session-hive', 'children.json')
+        with open(path) as f:
+            kids = json.load(f)
+        for i, kind in enumerate(kinds):
+            p = subprocess.Popen(['sleep', '60'])
+            self.addCleanup(lambda p=p: (p.kill(), p.wait()))
+            self.register(p.pid, f'deep-000{i}', f'deep-{i}', '/work/repo')
+            kids.append({'name': f'deep-{i}', 'parent': 'kid-cc', 'parentId': 'kid-0004', 'sessionId': f'deep-000{i}',
+                         'at': time.time(), 'route': None, 'kind': kind})
+        with open(path, 'w') as f:
+            json.dump(kids, f)
+
+    def says(self, text, who='kid-0004', to='work-aa'):
+        return json.loads(self.run_hive('check', '--to', to, stdin=text, self_id=who))
+
+    def test_a_live_sit_down_is_asked_about_once_named_it_holds_nothing(self):
+        self.line_of('sit-down')
+        v = self.says('Debrief from sub-session kid-cc: done, deep-0 goes on')
+        self.assertEqual(v['action'], 'refuse', 'its name in passing is no answer')
+        self.assertIn('Does your own task still need what it will bring?', v['message'])
+        self.assertIn('Paused from sub-session kid-cc: waiting on', v['message'])
+        self.assertIn('(still running: deep-0)', v['message'])
+        text = 'Debrief from sub-session kid-cc: done; deep-0 asks the user about Zoom (still running: deep-0)'
+        self.assertEqual(self.says(text)['action'], 'allow')
+        self.run_hive('sent', '--to', 'work-aa', stdin=text, self_id='kid-0004')
+        self.assertIn('Closed kid-cc', self.run_hive('close', '--name', 'kid-cc'))
+
+    def test_a_live_errand_holds_whatever_the_debrief_says(self):
+        self.line_of('sit-down', 'errand', None)
+        v = self.says('Debrief from sub-session kid-cc: done (still running: deep-0, deep-1, deep-2)')
+        self.assertEqual(v['action'], 'refuse')
+        self.assertIn('2 sub-sessions you started are still live: deep-1, deep-2 (e1217-34)', v['message'])
+
+    def test_every_live_sit_down_must_be_named(self):
+        self.line_of('sit-down', 'sit-down')
+        v = self.says('Debrief from sub-session kid-cc: done (still running: deep-0)')
+        self.assertIn('1 sit-down you started is still live: deep-1', v['message'])
+        self.assertEqual(self.says('Debrief from sub-session kid-cc: done (still running: deep-0, deep-1)')['action'], 'allow')
+
+    def test_a_finished_sit_down_is_closed_not_left_behind(self):
+        self.line_of('sit-down')
+        self.run_hive('done', self_id='deep-0000')
+        v = self.says('Debrief from sub-session kid-cc: done (still running: deep-0)')
+        self.assertIn('close it (`close --name <name>`)', v['message'])
+
+    def test_done_and_a_debrief_note_take_the_same_answer(self):
+        self.line_of('sit-down')
+        p = self.run_hive('done', self_id='kid-0004', ok=False, full=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn('Not marked yet: 1 sit-down', p.stderr)
+        self.assertIn('ready to close', self.run_hive('done', '--still-running', 'deep-0', self_id='kid-0004'))
+        self.run_hive('work', '--what', 'an edit', self_id='kid-0004')
+        self.assertEqual(self.run_hive('note', 'Debrief from sub-session kid-cc: done', self_id='kid-0004', ok=False, full=True).returncode, 1)
+        self.run_hive('note', 'Debrief from sub-session kid-cc: done (still running: deep-0)', self_id='kid-0004')
+        self.assertIn('Closed kid-cc', self.run_hive('close', '--name', 'kid-cc'))
+
+    def test_a_sit_down_started_after_the_debrief_holds_the_close(self):
+        self.line_of('sit-down')
+        self.add_log({'at': time.time() - 60, 'dir': 'done', 'from': 'kid-cc', 'fromId': 'kid-0004',
+                      'workspace': '/work/repo', 'how': 'final debrief'})
+        self.assertIn('still has its sub-session deep-0 live', self.run_hive('close', '--name', 'kid-cc', ok=False, full=True).stderr)
+
+    def test_a_debrief_skips_a_finished_parent_and_the_one_that_gets_it_may_close(self):
+        self.line_of('sit-down')
+        self.assertEqual(self.run_hive('debrief', self_id='deep-0000').strip(), 'kid-cc  (your parent)')
+        self.assertIn('is not a sub-session of work-aa', self.run_hive('close', '--name', 'deep-0', ok=False, full=True).stderr)
+        self.run_hive('done', '--still-running', 'deep-0', self_id='kid-0004')
+        self.assertEqual(self.run_hive('debrief', self_id='deep-0000').strip(),
+                         'work-aa  (it started kid-cc; up the chain: kid-cc, your parent, has finished)')
+        for text in ('Debrief from sub-session deep-0: done', 'Paused from sub-session deep-0: waiting on Jake'):
+            v = json.loads(self.run_hive('addressed', '--to', 'kid-cc', stdin=text, self_id='deep-0000'))
+            self.assertEqual((v['action'], v['holder']), ('refuse', 'work-aa'))
+        v = json.loads(self.run_hive('addressed', '--to', 'kid-cc', stdin='Which page?', self_id='deep-0000'))
+        self.assertEqual(v['action'], 'keep', 'a question goes as addressed')
+        self.run_hive('done', self_id='deep-0000')
+        self.assertIn('is not a sub-session of work-bb', self.run_hive('close', '--name', 'deep-0', self_id='peer-0002',
+                                                                       ok=False, full=True).stderr)
+        self.assertIn('Closed deep-0 (the session its debrief goes to', self.run_hive('close', '--name', 'deep-0'))
+
+    def test_a_parent_back_at_work_gets_the_debrief_again(self):
+        self.line_of('sit-down')
+        self.run_hive('done', '--still-running', 'deep-0', self_id='kid-0004')
+        self.run_hive('work', '--what', 'an edit', self_id='kid-0004')
+        self.assertEqual(self.run_hive('debrief', self_id='deep-0000').strip(), 'kid-cc  (your parent)')
+
+    def test_up_a_finished_chain_the_desks_holder_now_gets_it_and_closes(self):
+        self.run_hive('role', *self.DESK)
+        self.line_of('sit-down', top_route={'workspace': '/work/repo', 'area': 'hire', 'role': 'desk'})
+        self.run_hive('done', '--still-running', 'deep-0', self_id='kid-0004')
+        self.run_hive('role', *self.DESK, self_id='peer-0002')
+        self.assertIn('work-bb  (holds desk for hire', self.run_hive('debrief', self_id='deep-0000'))
+        self.run_hive('done', self_id='deep-0000')
+        self.assertIn('Closed deep-0', self.run_hive('close', '--name', 'deep-0', self_id='peer-0002'))
+
+    def test_with_nobody_left_up_the_chain_the_workspaces_desk_gets_it_else_the_finished_parent(self):
+        self.line_of('sit-down')
+        path = os.path.join(self.home, '.claude', 'session-hive', 'children.json')
+        with open(path) as f:
+            kids = json.load(f)
+        kids[0].update(parent='old-top', parentId='gone-0009')
+        with open(path, 'w') as f:
+            json.dump(kids, f)
+        self.run_hive('done', '--still-running', 'deep-0', self_id='kid-0004')
+        self.assertIn('kid-cc  (it has finished', self.run_hive('debrief', self_id='deep-0000'))
+        self.run_hive('role', *self.DESK, self_id='peer-0002')
+        self.assertIn('work-bb  (holds the desk role here', self.run_hive('debrief', self_id='deep-0000'))
 
     def test_debrief_uses_the_holders_name_now_after_a_rename(self):
         self.kid({'workspace': '/work/repo', 'area': 'hire', 'role': 'desk'})
@@ -2721,7 +2833,7 @@ class Hive(unittest.TestCase):
                       'workspace': '/work/repo', 'how': 'final debrief'})
         shut = self.run_hive('close', '--name', 'kid-cc', ok=False, full=True)
         self.assertEqual(shut.returncode, 1)
-        self.assertIn('kid-cc still has its sub-session grand live (e1217-34)', shut.stderr)
+        self.assertIn('kid-cc still has its sub-session grand live (e1217-34', shut.stderr)
         g.kill()
         g.wait()
         self.assertEqual(json.loads(self.run_hive('check', '--to', 'work-aa', stdin='Debrief from sub-session kid-cc: '

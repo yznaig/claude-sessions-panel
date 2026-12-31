@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased: a finished session no longer waits for a sit-down it started
+**A session whose own work is done can close while a sit-down it started still runs.** Its debrief is held once, to ask whether its own task still needs the sit-down; if not, it goes out ending `(still running: <name>)`. A live errand still holds it open.
+- **A debrief skips a parent that has finished,** and goes to the next session up that is still working, or the workspace's Desk. That session may close the sub-session too.
+
 ## 0.60.0 — 2026-12-30: the moon can be the button of an away mode of your own
 **When `away.json` names a `command`, the moon runs it** (`on` or `back`) and leaves the file to it, and a click on a session only tells it (`here --how click`) instead of ending away. With no command, the moon works as before.
 - **Tested:** one new panel test, with a stand-in command.

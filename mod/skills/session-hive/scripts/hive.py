@@ -83,8 +83,9 @@
                                   A script runs `hive.py --script NAME wake --to X`: that reaches a live X too, and
                                   a "hold" is kept for X, never to be sent again
   check  [--to NAME]              for a message about to be sent (text on stdin): refuses a final debrief while
-                                  this session has a background task open, naming each
-  done                            mark this session ready to close again after follow-up work (same check)
+                                  this session has a background task open or an errand it started is live, naming
+                                  each; a live sit-down holds it only until the debrief says `(still running: NAME)`
+  done   [--still-running NAME]   mark this session ready to close again after follow-up work (same check)
   close  --name NAME              close a sub-session of this one (or of the role this session holds) that is ready
                                   to close: its final debrief went out with no task open, and it is idle
                                   (`claude stop` for a background session, archived for a Codex one, else SIGTERM to
@@ -296,7 +297,7 @@ Other sessions are live on this machine (a row marked Codex is a Codex one, mess
 - **Side threads:** when a thread drifts from your main job and will run long, start a sub-session: at once for approved work, on the user's yes for new work; tell them in one line, naming the kind. `spawn --kind errand|sit-down --name <name>`, brief on stdin: what to do, what is known, where to look, and the user's request or limits verbatim in a `His words:` block. An errand does the job and reports; in a sit-down the user does the work ("for me to review"). `--on codex` runs it on Codex.{reader}
 - **Long sessions hand off on their own:** from {boundary} tokens, at a boundary, ask whether the next piece of work fits before {ceiling}; past {handoff}, finish the thread in hand and start nothing new; at {ceiling}, hand off whatever is left. Exits, in order: close (new work starts fresh); an errand for a tightly scoped remainder that needs no steering; else a successor: commit, write a state file, `spawn --successor --state <file> --name <name>`, and tell the user in one line. Never ask whether it is time. The state file's required parts are in the skill, and `spawn` refuses a file missing its How-we-work block or skills line.
 - **Promises:** record whatever you put off, yours or handed to you, the moment you do: `promise "<one job, whole>"`. The hive lists open ones to each successor and reads none from your prose; `promise --done "Done: <id> …"` closes one.
-- **Closing:** a sub-session of yours (or of the role you hold) that sent its final debrief and shows ready to close is yours to close: `close --name <name>`; say so after, in one line.
+- **Closing:** a sub-session of yours (or of the role you hold, or one whose debrief came to you) that sent its final debrief and shows ready to close is yours to close: `close --name <name>`; say so after, in one line.
 Refresh this list any time: `peers`."""
 
 COMMANDS = 'Commands below are `python3 -I {script} <command>`.'
@@ -1519,9 +1520,9 @@ def send_as(me, a, to, text):
     if tasks:
         return refusal(tasks, 'this debrief', me.get('name') or '<name>',
                        'stop the ones you no longer need (Ctrl-C to a command, an interrupt to a subagent)'), False
-    kids = live_own_kids(me) if mark_kind(text) == 'done' else []
-    if kids:
-        return kids_refusal(kids, 'this debrief', me.get('name') or '<name>'), False
+    held = kids_refusal(*holding_kids(me, text), 'this debrief', me.get('name') or '<name>') if mark_kind(text) == 'done' else None
+    if held:
+        return held, False
     v = addressed(a, text)
     if v['action'] == 'refuse':
         return v['message'], False
@@ -1629,7 +1630,7 @@ def debrief_ask(name, parent, route, script, tools=False):
               f"`python3 -I {script} debrief` names them (it reads `who --workspace {route['workspace']} "
               f"--area {route['area']} --role {route['role']}`, and falls back to {parent}, who holds it now)")
     else:
-        to = f"to {parent}"
+        to = f"to {parent} (once it has finished, to the one `python3 -I {script} debrief` names)"
     return (f"send a one-line debrief with SendMessage {to}. First line `Debrief from sub-session {name}: …`, and "
             "nothing after it: what is done and where it lives, plus any question for the user word for word. "
             "Details go in the area's files, not the message")
@@ -4325,36 +4326,75 @@ def own_open_tasks(me, rows=None):
     return tasks
 
 
-def live_own_kids(me):
-    """The names of the sub-sessions this session started that are still live (e1217-34): while one is, this session
-    is not ready to close, so no debrief lands on a closed session. A successor it handed its work to doesn't count."""
+def live_kid_records(me):
+    """The children.json records of the sub-sessions this session started that are still live. A successor it handed
+    its work to doesn't count."""
     sid = me.get('sessionId')
     if not sid:
         return []
     try:
-        return [k.get('name') for k in children() if promises.same_id(k.get('parentId'), sid)
+        return [k for k in children() if promises.same_id(k.get('parentId'), sid)
                 and not promises.same_id(k.get('successorOfId'), sid) and not k.get('successor') and kid_session(k)]
     except Exception as e:   # noqa: BLE001 (a check that can't run never holds a debrief)
         print(f'hive.py: live sub-sessions not read ({type(e).__name__})', file=sys.stderr)
         return []
 
 
-def kids_refusal(kids, what, name):
-    return (f"[session hive] Not sent: {what} says you are done, but {len(kids)} sub-session"
-            f"{'s' if len(kids) != 1 else ''} you started {'are' if len(kids) != 1 else 'is'} still live: "
-            f"{', '.join(kids)} (e1217-34). Wait for its debrief and close it (`close --name <name>`), then send it "
-            f"again; if you are stopping to wait on it, send the paused form: first line `{PAUSED} {name}: waiting on "
-            "<what>`.")
+def has_finished(session_id):
+    """Whether a session is done with its work: its final debrief (or `done`) is its newest mark, or the hive closed it
+    since. Not one that handed its work on: its successor answers for that (`carried_by`)."""
+    if not session_id:
+        return False
+    m = mark_of(session_id) or {}
+    if m.get('handoff'):
+        return False
+    return m.get('dir') == 'done' or closed_since(session_id, m.get('at') or 0)
 
 
-def not_ready(me, what):
+STILL_RUNNING = re.compile(r'\(still running:([^()]*)\)', re.I)   # what a debrief says of the sit-downs it leaves behind
+
+
+def named_running(text):
+    return {n.strip(' `*') for part in STILL_RUNNING.findall(text or '') for n in part.split(',')}
+
+
+def holding_kids(me, text=''):
+    """(those that hold this session open, the sit-downs it has not spoken for) among its live sub-sessions (e1230-71).
+    An errand holds it, and so does a sit-down that has finished and only needs closing. A sit-down still at work does
+    not, once the debrief names it as still running: the hive can't know whether this session's own task needs it, so
+    it asks, and that is the answer."""
+    kids = live_kid_records(me)
+    if not kids:
+        return [], []
+    sits = [k for k in kids if k.get('kind') == 'sit-down' and not has_finished((kid_session(k) or {}).get('sessionId'))]
+    said = named_running(text)
+    return [k.get('name') for k in kids if k not in sits], [k.get('name') for k in sits if k.get('name') not in said]
+
+
+def kids_refusal(held, sits, what, name):
+    """Why a debrief waits on live sub-sessions, or None when none is in its way."""
+    paused = f'send the paused form: first line `{PAUSED} {name}: waiting on <what>`.'
+    n = held or sits
+    if not n:
+        return None
+    are = f"{len(n)} {'sub-session' if held else 'sit-down'}{'s' if len(n) != 1 else ''} you started " \
+          f"{'are' if len(n) != 1 else 'is'} still live: {', '.join(n)}"
+    if held:
+        return (f"[session hive] Not sent: {what} says you are done, but {are} (e1217-34). Wait for its debrief and close "
+                f"it (`close --name <name>`), then send it again; if you are stopping to wait on it, {paused}")
+    return (f"[session hive] Not sent yet: {are}. Does your own task still need what it will bring? If it does, {paused} "
+            f"If not, you need not wait for it (e1230-71): send this again, ending `(still running: {', '.join(n)})` with "
+            "a few words before that on what each is for (`done` takes `--still-running NAME`). It then debriefs the next "
+            "session up that is still working.")
+
+
+def not_ready(me, what, text=''):
     """Why this session's final debrief (or `done`) may not mark it ready to close now, or None: a background task it
-    started is open, or a sub-session it started is live."""
+    started is open, or a sub-session it started holds it (`holding_kids`)."""
     tasks = own_open_tasks(me)
     if tasks:
         return refusal(tasks, what, me.get('name') or '<name>')
-    kids = live_own_kids(me)
-    return kids_refusal(kids, what, me.get('name') or '<name>') if kids else None
+    return kids_refusal(*holding_kids(me, text), what, me.get('name') or '<name>')
 
 
 def refusal(tasks, what, name, stop='stop the ones you no longer need with TaskStop'):
@@ -4459,13 +4499,13 @@ def cmd_check(a):
         return 0
     me = find_self(registry(), a.self) or {'sessionId': a.self}
     tasks = own_open_tasks(me)
-    kids = [] if tasks else live_own_kids(me)
-    if tasks or kids:
+    held, sits = ([], []) if tasks else holding_kids(me, text)
+    if tasks or held or sits:
         append(LOG, {'at': time.time(), 'dir': 'refused', **stamp_of(me, a), 'to': a.to or '',
                      'first': short(first_line(text, None), 160),
-                     'open': [t['what'] for t in tasks] or [f'sub-session {k}' for k in kids]})
+                     'open': [t['what'] for t in tasks] or [f'sub-session {k}' for k in held or sits]})
         print(json.dumps({'action': 'refuse', 'message': refusal(tasks, 'this debrief', me.get('name') or '<name>')
-                          if tasks else kids_refusal(kids, 'this debrief', me.get('name') or '<name>')}))
+                          if tasks else kids_refusal(held, sits, 'this debrief', me.get('name') or '<name>')}))
     else:
         print(json.dumps({'action': 'allow'}))
     return 0
@@ -4475,7 +4515,7 @@ def mark_sent(me, a, text, to):
     """After a debrief or paused note was delivered: the session's mark. A debrief marks it ready to close
     only when no task is open (the check before sending refuses it otherwise; this covers a check that failed)."""
     kind = mark_kind(text)
-    if kind == 'done' and not own_open_tasks(me) and not live_own_kids(me):
+    if kind == 'done' and not own_open_tasks(me) and not any(holding_kids(me, text)):
         try:
             pass_on(me, a, to, mark=lambda: set_mark(me, a, 'done', how='final debrief', to=to))
         except OSError as e:
@@ -4492,9 +4532,9 @@ def mark_sent(me, a, text, to):
 def cmd_done(a):
     """Marks this session ready to close again, after follow-up work, with the debrief's open-task check."""
     me = writer(a)
-    why = not_ready(me, '`done`')
+    why = not_ready(me, '`done`', f"(still running: {', '.join(a.still_running or [])})")
     if why:
-        print(why.replace('Not sent', 'Not marked').replace('then send it again', 'then run `done` again'),
+        print(why.replace('Not sent yet', 'Not marked yet').replace('Not sent', 'Not marked').replace('then send it again', 'then run `done` again'),
               file=sys.stderr)
         return 1
     why = finish(me, a, lambda: set_mark(me, a, 'done', how='hive.py done'))
@@ -4591,8 +4631,8 @@ def cmd_work(a):
 
 
 def may_close(me, target):
-    """Why `me` may close `target`, or None: its parent, the holder of the role its parent started it under, or
-    the successor it handed its work to."""
+    """Why `me` may close `target`, or None: its parent, the holder of the role its parent started it under, the
+    successor it handed its work to, or, its parent finished, the session its debrief goes to now."""
     my_id, kid = me.get('sessionId'), parent_of(target)
     if kid and kid.get('parentId') == my_id:
         return 'its parent'
@@ -4608,6 +4648,8 @@ def may_close(me, target):
     if (handoff_record(mine) and mine['successorOf'] == target.get('name')
             and crew_name(me.get('name')) and crew_name(target.get('name'))):   # the crew only (e1208-24)
         return 'its successor'
+    if kid and my_id and debrief_who(target, kid)[1] == my_id:   # its parent finished or closed before it (e1230-71)
+        return 'the session its debrief goes to'
     return None
 
 
@@ -4750,10 +4792,12 @@ def close_one(a, out):
     if tasks:
         print(f"Not closed: {name} still has {', '.join(t['what'] for t in tasks)} open.", file=sys.stderr)
         return 1
-    kids = [] if handed else live_own_kids(target)   # a hand-off's sub-sessions debrief its successor
+    # A hand-off's sub-sessions debrief its successor. Its debrief spoke for the sit-downs live then, not for a later one.
+    kids = [] if handed else [k.get('name') for k in live_kid_records(target) if k.get('name') in holding_kids(target)[0]
+                              or (k.get('at') or 0) > (mark.get('at') or 0)]
     if kids:
         print(f"Not closed: {name} still has its sub-session{'s' if len(kids) != 1 else ''} {', '.join(kids)} live "
-              "(e1217-34).", file=sys.stderr)
+              "(e1217-34, e1230-71).", file=sys.stderr)
         return 1
     # The last safe point: the same process, still quiet, and (for a hand-off) still off screen.
     now = next((r for r in registry().values() if r.get('sessionId') == target.get('sessionId')), None)
@@ -5702,6 +5746,19 @@ def closed_crew(named, reg):
     return at, lead, (held or {})
 
 
+def past_finished(me, named, reg):
+    """debrief_who's answer when a sub-session's debrief or paused note is addressed to its finished parent, `named`, and
+    another session gets it now; else None. Its first message named that parent, before it finished."""
+    kid = own_kid(me)
+    if not kid or named not in (kid.get('parent'), live_name(kid.get('parentId'))):
+        return None
+    now = next((r for r in reg.values() if r.get('name') == named), None) or retired_named(named, reg) or {}
+    if not has_finished(now.get('sessionId') or kid.get('parentId')):
+        return None
+    to = debrief_who(me, kid)
+    return to if to[0] and to[0] != named else None
+
+
 def cmd_addressed(a):
     print(json.dumps(addressed(a, sys.stdin.read())))
     return 0
@@ -5753,6 +5810,9 @@ def addressed(a, text):
                     'starting': ' (it is still starting: if it is not reachable yet, send again in a minute)'}[how]
             return not_sent(me, a, named, new_name, text,
                             f"{named} handed its work to {new_name}, who carries it now", tail)
+        on = past_finished(me, named, reg) if mark_kind(text) else None
+        if on:
+            return not_sent(me, a, named, on[0], text, f"{named} has finished its work; your debrief goes to {on[0]} ({on[2]})")
         # A closed crew session is not woken by a message, unless the message hands it a job (`[new job]`).
         shut = None if first_line(text, None).startswith(NEW_JOB) else closed_crew(named, reg)
         if shut:
@@ -5834,12 +5894,12 @@ def debrief_who(me, kid):
     if desk or kid.get('successor'):
         held = f"holds the {desk.get('role')} role for {desk.get('area')}" if desk else f"is {kid.get('parent')}'s successor"
         return None, None, f"hive.py: {me.get('name')} {held}, so it owes {kid.get('parent')} no debrief."
-    tried, seen, first = [], set(), kid
+    tried, seen, first, done = [], set(), kid, []
     key = lambda k: (k.get('name'), k.get('parentId'), k.get('at'))
     while kid:   # any session may start its own (e1217-34): a parent gone, its debrief goes on up the chain
         seen.add(key(kid))
         here = []
-        found = debrief_hop(me, kid, here, 'your parent' if kid is first else f"it started {kid.get('name')}")
+        found = debrief_hop(me, kid, here, 'your parent' if kid is first else f"it started {kid.get('name')}", done)
         if found:
             name, sid, why = found
             if kid is not first:
@@ -5850,6 +5910,11 @@ def debrief_who(me, kid):
         if not up or key(up) in seen or up.get('successor'):   # a successor's predecessor handed off; it takes no debrief
             break
         kid = up
+    desk = workspace_desk(me)   # nobody up the chain is still at work
+    if desk:
+        return (*desk, 'holds the desk role here; up the chain: ' + '; '.join(tried))
+    if done:
+        return (*done[0], 'it has finished, and so has everyone else up the chain: ' + '; '.join(tried))
     return None, None, ('hive.py: no one to send the debrief to: ' + '; '.join(tried) + ". Put it in the area's files and "
                         'tell the user.')
 
@@ -5862,9 +5927,26 @@ def parent_record(kid):
                      and k.get('name') == kid['parent']), None))
 
 
-def debrief_hop(me, kid, tried, parent='your parent'):
+def workspace_desk(me):
+    """(name, id) of the live or asleep holder of the desk role for the folder this session works in, or None."""
+    cwd = me.get('cwd')
+    desks = [r for r in roles_in(read_lines(LOG)) if (r.get('role') or '').lower() == DESK_ROLE and r.get('area')
+             and cwd and r.get('workspace') and same_workspace(r['workspace'], cwd)]
+    for r in sorted(desks, key=lambda r: (len(r['workspace']), r.get('at', 0)), reverse=True):
+        held = current_holder(argparse.Namespace(workspace=r['workspace'], area=r['area'], role=r['role'])) or {}
+        if not held.get('fromId') or held['fromId'] == me.get('sessionId'):
+            continue
+        now = live_name(held['fromId'])
+        st = None if now else retired_named(held.get('from'))
+        if now or st:
+            return now or held['from'], held['fromId'] if now else st['sessionId']
+    return None
+
+
+def debrief_hop(me, kid, tried, parent='your parent', done=None):
     """(name, id, why) of the one to debrief for `kid`'s parent: the live holder of its role, the live parent or the
     successor it handed its work to, else either of them asleep; None when all are gone (`tried` says why).
+    A parent that has finished gets none (e1230-71): it goes in `done`, for when no one else is left.
     `parent`: how the why names that parent."""
     route, held = kid.get('route'), None
     if route:
@@ -5879,7 +5961,12 @@ def debrief_hop(me, kid, tried, parent='your parent'):
         took = carried_by(now, registry())   # a parent that handed its work on: a message to it would be refused
         if took and took[0] != me.get('name'):
             return took[0], session_id_of(took[0], registry()), '; '.join([f'{parent} {now} handed its work to it'] + tried)
-        return now, kid['parentId'], '; '.join([parent] + tried)
+        if not has_finished(kid['parentId']):
+            return now, kid['parentId'], '; '.join([parent] + tried)
+        tried.append(f'{now}, {parent}, has finished')
+        if done is not None:
+            done.append((now, kid['parentId']))
+        return None
     took = carried_by(kid.get('parent'), registry()) if kid.get('parent') else None   # gone, after handing its work on
     if took and took[0] != me.get('name'):
         return took[0], session_id_of(took[0], registry()), '; '.join(
@@ -5888,6 +5975,11 @@ def debrief_hop(me, kid, tried, parent='your parent'):
         + [(kid.get('parent'), parent)]
     for name, who in asleep:
         st = retired_named(name) if name else None
+        if st and who == parent and has_finished(st['sessionId']):
+            tried.append(f'{name}, {parent}, has finished')
+            if done is not None:
+                done.append((name, st['sessionId']))
+            return None
         if st:
             return name, st['sessionId'], f'{who}; asleep: Claude Code retired it after an hour at its prompt, and your debrief wakes it'
     tried.append(f"{kid.get('parent')}, {parent}, is gone")
@@ -5996,7 +6088,7 @@ def cmd_note(a):
     # A debrief or paused line left as a note (when SendMessage could not reach the lead) marks the session as the
     # message would have, with the same open-task check, so its parent can still close it.
     kind = mark_kind(raw) if me and mark_kind(raw) and own_kid(me) else None   # its first line as written; only a sub-session is marked
-    why = not_ready(me, 'this debrief note') if kind == 'done' else None
+    why = not_ready(me, 'this debrief note', raw) if kind == 'done' else None
     if why:
         print(why, file=sys.stderr)
         return 1
@@ -6360,7 +6452,8 @@ def main():
     p.add_argument('--usage', type=float, help='the five-hour usage window, percent')
     p = sub.add_parser('reread'); p.add_argument('--transcript', help="a session's transcript (default: the one "
                    "this successor's predecessor left, from its spawn record)")
-    sub.add_parser('done')
+    p = sub.add_parser('done'); p.add_argument('--still-running', action='append', metavar='NAME',
+                                              help='a live sit-down of yours that your own task does not need')
     p = sub.add_parser('paused'); p.add_argument('--until', help='the landing it waits for: a D-number or a kit item id')
     p.add_argument('--what', help='what it waits on, in words (default: its paused note\'s)')
     p = sub.add_parser('waiting-on'); p.add_argument('id', help='a D-number or kit item id that just landed')
