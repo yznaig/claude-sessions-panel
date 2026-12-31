@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased: the moon can be the button of an away mode of your own
+## 0.60.0 — 2026-12-30: the moon can be the button of an away mode of your own
 **When `away.json` names a `command`, the moon runs it** (`on` or `back`) and leaves the file to it, and a click on a session only tells it (`here --how click`) instead of ending away. With no command, the moon works as before.
 - **Tested:** one new panel test, with a stand-in command.
 
