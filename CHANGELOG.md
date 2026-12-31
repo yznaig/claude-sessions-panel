@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased: the conversation comes back after away mode closed VS Code
+**The panel opens the conversation away mode asks for in `~/.claude/sessions-panel/reopen.json`** (HIRE decision e1230-89), in the sidebar when that is where Claude opens. A request older than 5 minutes, or for another window's folder, is left alone.
+- **Tested:** two new panel tests.
+
 ## Unreleased: a finished session no longer waits for a sit-down it started
 **A session whose own work is done can close while a sit-down it started still runs.** Its debrief is held once, to ask whether its own task still needs the sit-down; if not, it goes out ending `(still running: <name>)`. A live errand still holds it open.
 - **A debrief skips a parent that has finished,** and goes to the next session up that is still working, or the workspace's Desk. That session may close the sub-session too.

@@ -69,6 +69,7 @@ Focusing a session calls the Claude Code extension's own `claude-vscode.editor.o
 | `window.js` | Which sessions belong to this window. |
 | `headless.js` | The empty folder the panel's own `claude -p` runs start in (Ask Claude, recaps, Wake). |
 | `away.js` | The moon's file: read and write `away.json`. |
+| `reopen.js` | The conversation command-hq's away mode wants back on screen after it closed VS Code. |
 | `spawns.js` | Hive sub-sessions as tabs: this window's requests to open, and the file that tells the hive which folders the window has open. |
 | `recap.js` | The one-line recaps: which sessions need a new one, the model's prompt and answer, one call at a time, kept in globalState. |
 | `origins.js` | Who started each session, for the search: reads what the mod's `origin.py` decided, and puts a moved session back before it opens. |

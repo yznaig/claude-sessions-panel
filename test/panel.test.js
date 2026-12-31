@@ -3458,3 +3458,37 @@ withHarness('an unnamed Codex session is not crew because its prompt starts like
   h.start(); c.set('idle', { named: false }); h.step();
   eq(h.row('cx').crew, false); eq(h.row('cx').attention, 'ready');
 });
+
+// ---- the conversation away mode asks to have back (reopen.js) -----------------
+
+const reopen = require('../reopen');
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+function ask(home, sessionId, cwd, at) {
+  fs.mkdirSync(path.dirname(reopen.file(home)), { recursive: true });
+  fs.writeFileSync(reopen.file(home), JSON.stringify({ sessionId, cwd, at }));
+}
+
+withHarness('the conversation asked for after away mode reopened VS Code is opened once', async h => {
+  h.start();
+  ask(h.home, 'abc-1', h.proj, Date.now());
+  h.advance(Date.now() - h.now);
+  await wait(1500);
+  same(h.executed.filter(a => a[0] === 'claude-vscode.editor.open').map(a => a[1]), ['abc-1']);
+  eq(fs.existsSync(reopen.file(h.home)), false);
+});
+
+test('a request that is old, for another window or not a session id is left alone', () => {
+  const home = fs.mkdtempSync(path.join(require('os').tmpdir(), 'csp-reopen-'));
+  const owns = cwd => cwd === '/mine';
+  eq(reopen.asked(home, owns, 10e6), null);
+  for (const [id, cwd, at] of [['a', '/mine', 10e6 - reopen.FRESH_MS], ['a', '/theirs', 10e6], ['a; rm', '/mine', 10e6]]) {
+    ask(home, id, cwd, at);
+    eq(reopen.asked(home, owns, 10e6), null);
+  }
+  ask(home, 'a', '/mine', 10e6);
+  eq(reopen.asked(home, owns, 10e6), 'a');
+  reopen.done(home);
+  eq(reopen.asked(home, owns, 10e6), null);
+  fs.rmSync(home, { recursive: true, force: true });
+});

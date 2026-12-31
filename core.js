@@ -84,6 +84,7 @@ const { readAway, writeAway, awayCommand, runAway } = require('./away');
 const { SearchIndex, askPrompt, readAnswer } = require('./search');
 const { Origins } = require('./origins');
 const spawns = require('./spawns');
+const reopen = require('./reopen');
 const move = require('./move');
 const { headlessCwd } = require('./headless');
 const windowFolders = () => (vscode.workspace.workspaceFolders || []).map(f => f.uri.fsPath);
@@ -1195,10 +1196,19 @@ function start(host) {
     }
   };
   announce();
+  // Away mode closed VS Code and opened it again: the conversation that was on screen is asked for in a file.
+  let reopening = false;
+  const reopenAsked = () => {
+    const id = !reopening && reopen.asked(os.homedir(), scope.owns, Date.now());
+    if (!id) return;
+    reopening = true;
+    Promise.resolve(openSession(id)).then(() => reopen.done(os.homedir()), () => { /* Claude Code isn't up yet: next second */ })
+      .finally(() => { reopening = false; });
+  };
   const spawnDir = path.join(spawns.hiveDir(os.homedir()), 'spawn');
   let spawnWatcher = null;
   try { fs.mkdirSync(spawnDir, { recursive: true }); spawnWatcher = fs.watch(spawnDir, { persistent: false }, openRequested); } catch { /* the poll covers it */ }
-  const spawnPoll = setInterval(openRequested, 1000); // a missed watch event costs a second, not the tab
+  const spawnPoll = setInterval(() => { openRequested(); reopenAsked(); }, 1000); // a missed watch event costs a second, not the tab
   openRequested();
   subs.push(vscode.workspace.onDidChangeWorkspaceFolders(announce));
   subs.push(vscode.workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration('claudeSessions.subSessionTabs')) announce(); }));
