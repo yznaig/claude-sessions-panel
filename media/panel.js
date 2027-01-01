@@ -481,14 +481,17 @@
     const dis = el('button', state.showDismissed ? 'on' : '', 'Removed (' + gone.length + ')');
     dis.addEventListener('click', () => post({ type: 'toggleDismissed' }));
     bar.appendChild(dis);
-    // The moon: you're away for a long stretch or overnight. Clicking any session turns it off, unless the moon is
-    // an away mode's own button (onlyMoon).
+    // The moon: you're away for a long stretch or overnight. Clicking any session turns it off, unless an away mode
+    // with its own switch keeps it: then it is a light and can't be pressed.
     const away = state.away && state.away.away;
-    const moon = el('button', 'moon' + (away ? ' on' : ''), away ? '🌙 Away since ' + clock(state.away.since) : '🌙');
-    moon.title = away
-      ? 'You are marked away. Click to mark yourself back' + (state.away.onlyMoon ? '. Only this button does: typing or clicking a session lets permission prompts show again.' : '; clicking any session does too.')
-      : 'Mark yourself away (a long stretch or overnight). ' + (state.away && state.away.onlyMoon ? 'Click again when you are back.' : 'Clicking any session marks you back.');
-    moon.addEventListener('click', () => post({ type: 'toggleAway' }));
+    const light = state.away && state.away.light;
+    const moon = el(light ? 'span' : 'button', 'moon' + (away ? ' on' : ''), away ? '🌙 Away since ' + clock(state.away.since) : '🌙');
+    moon.title = light
+      ? `Away mode is ${away ? 'on' : 'off'}. This only shows it; away mode has its own switch.`
+      : away
+        ? 'You are marked away. Click to mark yourself back; clicking any session does too.'
+        : 'Mark yourself away (a long stretch or overnight). Clicking any session marks you back.';
+    if (!light) moon.addEventListener('click', () => post({ type: 'toggleAway' }));
     const find = el('button', 'find' + (search.open ? ' on' : ''), '🔍');
     find.title = 'Search every session (Ctrl+Alt+F)';
     find.addEventListener('click', () => (search.open ? closeSearch() : openSearch()));

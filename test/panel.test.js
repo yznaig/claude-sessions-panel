@@ -1102,7 +1102,7 @@ withHarness("moon: set in another window, it shows here on the next update", asy
   same(h.state.away, { away: true, since: 123 });
 });
 
-withHarness('moon: with an away mode of your own, it is that command\'s button and a click never ends it', async h => {
+withHarness('moon: with an away mode of your own it is only a light: a press does nothing, a click is told and never ends it', async h => {
   const fs = require('fs'), path = require('path');
   const a = h.session('a');
   const log = path.join(h.home, 'calls'), cmd = path.join(h.home, 'away-cmd');
@@ -1114,16 +1114,13 @@ withHarness('moon: with an away mode of your own, it is that command\'s button a
     return fs.readFileSync(log, 'utf8').trim().split('\n');
   };
   put(false); h.start();
-  eq(h.state.away.onlyMoon, true, 'the tooltip says only the moon ends it');
+  eq(h.state.away.light, true, 'drawn as a light, not a button');
   await h.send({ type: 'toggleAway' });
-  same(await calls(1), ['x on --how moon']);
-  eq(readJson(awayFile(h)).away, false, 'the panel leaves the file to the command');
+  eq(readJson(awayFile(h)).away, false, 'a press from an older view changes nothing');
   put(true);
   await h.send({ type: 'focus', id: a.id });
-  same((await calls(2)).slice(1), ['x here --how click']);
+  same(await calls(1), ['x here --how click']);
   eq(readJson(awayFile(h)).away, true, 'still away');
-  await h.send({ type: 'toggleAway' });
-  same((await calls(3)).slice(2), ['x back --how moon']);
 });
 
 // ---- stopping sessions: the X and auto-close ---------------------------------

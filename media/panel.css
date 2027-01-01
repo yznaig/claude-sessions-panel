@@ -173,6 +173,9 @@ h4 { margin: 10px 0 4px; font-weight: 600; color: var(--vscode-descriptionForegr
 #bar button.moon { border-color: transparent; opacity: 0.6; }
 #bar button.moon:hover { opacity: 1; }
 #bar button.moon.on { opacity: 1; border-color: var(--vscode-charts-purple, #b180d7); background: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 18%, transparent); }
+/* an away mode with its own switch: the moon is a light, so no border, no fill and no pointer */
+#bar span.moon { opacity: 0.45; padding: 1px 7px; font-size: 0.9em; cursor: default; }
+#bar span.moon.on { opacity: 1; color: var(--vscode-charts-purple, #b180d7); }
 
 /* the dot color menu */
 .menu .swatches { display: grid; grid-template-columns: repeat(12, 18px); gap: 6px; padding: 4px 12px 6px; }

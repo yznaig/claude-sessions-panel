@@ -6,8 +6,8 @@
 //     "changedAt": 1793000000000, "how": "moon" }
 //
 // The file can also name a `command`, written there by an away mode of your own (a list: program, then arguments).
-// Then the moon is that command's button: a press runs it with `on` or `back`, a click on a session with
-// `here --how click`, and the panel no longer writes the file. The command does, and decides what a click means.
+// Then the moon is only a light: that away mode has its own switch and writes the file, and the panel tells it of a
+// click on a session (`here --how click`), which it may take as being back.
 //
 // `since` is when it went on (null when off). `how` says what last changed it: "moon" (the button)
 // or "clicked a session" (you came back and opened one, which turns it off). No file means not away.
@@ -22,7 +22,7 @@ function awayFile() { return path.join(os.homedir(), '.claude', 'sessions-panel'
 function readAway() {
   try {
     const a = JSON.parse(fs.readFileSync(awayFile(), 'utf8'));
-    return { away: !!a.away, since: a.away ? a.since || null : null, ...(isCommand(a.command) ? { onlyMoon: true } : {}) };
+    return { away: !!a.away, since: a.away ? a.since || null : null, ...(isCommand(a.command) ? { light: true } : {}) };
   } catch { return { away: false, since: null }; }
 }
 
