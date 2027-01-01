@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased: the moon is a light when your away mode has its own switch
+## 0.61.0 — 2027-01-01: the moon is a light when your away mode has its own switch
 **When `away.json` names a `command`, the moon only shows away or not** (HIRE decision e1231-23): it can't be pressed, and the command's own switch turns away mode on and off. With no command, it is still the button.
 - **Tested:** the panel test for a command, rewritten.
 
-## Unreleased: the conversation comes back after away mode closed VS Code
+## 0.61.0 — 2027-01-01: the conversation comes back after away mode closed VS Code
 **The panel opens the conversation away mode asks for in `~/.claude/sessions-panel/reopen.json`** (HIRE decision e1230-89), in the sidebar when that is where Claude opens. A request older than 5 minutes, or for another window's folder, is left alone.
 - **Tested:** two new panel tests.
 
